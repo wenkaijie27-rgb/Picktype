@@ -873,7 +873,20 @@ def _strip_think_tags(raw: str) -> str:
 
 def _is_specialist_mt_model(model_id: Optional[str]) -> bool:
     low = (model_id or "").lower()
-    return any(tok in low for tok in ("hy-mt", "hy_mt", "hunyuan", "translategemma"))
+    return any(
+        tok in low
+        for tok in (
+            "hy-mt",
+            "hy_mt",
+            "hunyuan",
+            "translategemma",
+            "nllb",
+            "madlad",
+            "m2m100",
+            "opus-mt",
+            "seamless",
+        )
+    )
 
 
 def _is_prompt_leakage(src: str, out: str) -> bool:
@@ -2078,3 +2091,47 @@ def proofread_subtitle_lines(
         return result
     except Exception:
         return lines
+
+
+def polish_markdown_chunk(
+    text: str,
+    system_prompt: str,
+    model_id: Optional[str] = None,
+) -> dict:
+    """Use a general local MLX instruction LLM to clean Markdown formatting without translating/rewriting."""
+    if not text or not text.strip():
+        return {"polished_text": text, "model": (model_id or "").strip()}
+
+    eff_model = (model_id or "").strip() or DEFAULT_TRANSLATION_MODEL
+    if _is_specialist_mt_model(eff_model):
+        raise ValueError(
+            "Specialist translation model cannot be used for Markdown layout polishing; choose a general LLM."
+        )
+
+    model, tokenizer = _get_mlx_mt(eff_model)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": text},
+    ]
+    if hasattr(tokenizer, "apply_chat_template"):
+        try:
+            prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+    else:
+        prompt = f"{system_prompt}\n\n{text}\n"
+
+    max_tokens = min(8192, max(256, int(len(text) * 1.8) + 128))
+    with _mt_lock:
+        raw = _mlx_generate_cached(model, tokenizer, prompt, max_tokens)
+    cleaned = _strip_think_tags(str(raw)).strip()
+    return {"polished_text": cleaned, "model": eff_model}

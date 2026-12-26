@@ -74,9 +74,89 @@ public struct MarkdownBlock: Equatable, Sendable {
     }
 }
 
+public enum PolishBackendResolution: Equatable, Sendable {
+    case localGeneralLLM(modelID: String)
+    case byokAPI(model: String)
+    case unavailableSpecialistOnly(currentModel: String)
+    case unavailableNoAPIKey
+}
+
 // MARK: - Pure Markdown / PDF / BYOK Helpers
 
 public enum DocumentMarkdownPipeline {
+    private static let specialistMTTokens: [String] = [
+        "hy-mt", "hy_mt", "hunyuan", "translategemma",
+        "nllb", "madlad", "m2m100", "opus-mt", "seamless",
+    ]
+
+    /// Returns true for dedicated translation-only models that ignore formatting/proofread instructions.
+    public static func isSpecialistTranslationModel(_ modelID: String) -> Bool {
+        let low = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.isEmpty { return false }
+        if low == ModelCatalog.appleTranslationID.lowercased() { return true }
+        return specialistMTTokens.contains(where: { low.contains($0) })
+    }
+
+    /// Resolves which backend can safely perform AI layout polishing without invoking specialist MT models.
+    @MainActor
+    public static func resolvePolishBackend(
+        settings: AppSettings,
+        isLite: Bool,
+        hasAPIKey: Bool
+    ) -> PolishBackendResolution {
+        if isLite {
+            return hasAPIKey ? .byokAPI(model: settings.customAPIModel) : .unavailableNoAPIKey
+        }
+        if settings.translationEngine == .customAPI && hasAPIKey {
+            return .byokAPI(model: settings.customAPIModel)
+        }
+        let explicitProofread = settings.selectedProofreadModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localModel = explicitProofread.isEmpty
+            ? ModelResolver.modelArgument(.translateLocal, settings: settings)
+            : explicitProofread
+        if !localModel.isEmpty && !isSpecialistTranslationModel(localModel) {
+            return .localGeneralLLM(modelID: localModel)
+        }
+        if hasAPIKey {
+            return .byokAPI(model: settings.customAPIModel)
+        }
+        let displayModel = localModel.isEmpty ? settings.selectedTranslationModel : localModel
+        return .unavailableSpecialistOnly(currentModel: displayModel)
+    }
+
+    /// Calls Picktype's dedicated `/api/polish_markdown` endpoint backed by a general local LLM.
+    public static func callLocalMLXPolish(
+        baseURL: URL,
+        modelID: String,
+        systemPrompt: String,
+        chunk: String
+    ) async throws -> String {
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/polish_markdown"))
+        BackendAuth.authorize(&request)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 120
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let payload: [String: Any] = [
+            "text": chunk,
+            "system_prompt": systemPrompt,
+            "model_id": modelID,
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let detail = String(data: data.prefix(240), encoding: .utf8) ?? ""
+            throw DocumentConverterError.pdfRenderFailed("Polish API \(code): \(detail)")
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let polished = obj["polished_text"] as? String else {
+            throw DocumentConverterError.pdfRenderFailed("Polish API response missing polished_text")
+        }
+        return polished.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public static func polishSystemPrompt(_ lang: AppLanguage) -> String {
         L10n.t(
             "你是专业的文档排版精修助手。请仅修复原文因 PDF 抽取或 OCR 产生的错误断行、多余空格、错乱标题层级和损坏的 Markdown 表格结构；保持原意与所有专有名词不变，绝不删减内容，绝不改动代码块（```），直接返回精修后的 Markdown 正文，不要添加任何解释。",

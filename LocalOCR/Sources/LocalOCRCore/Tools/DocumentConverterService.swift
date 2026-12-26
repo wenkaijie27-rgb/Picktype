@@ -126,6 +126,15 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
     public var epubTitle: String = ""
     public var epubAuthor: String = ""
     public var epubCoverPath: String = ""
+    public var epubAutoDetectChapters: Bool = true
+    public var epubChapterRule: ChapterRulePreset = .auto
+    public var epubCustomChapterRegex: String = ""
+    public var epubParagraphMode: PlainTextParagraphMode = .auto
+    public var epubFirstLineIndent: Bool = true
+    public var epubOptimizeCover: Bool = true
+    public var epubVerticalWriting: Bool = false
+    public var epubLanguageOverride: String = ""
+    public var epubExcludedChapterLines: [Int] = []
     public var outputDirectory: String = ""
     // Layer 3 Document Intelligence options
     public var parseFramework: DocumentParseFramework = .auto
@@ -148,6 +157,8 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case outputFormat, pdfEngine, stylePreset, paperSize, fontSizePt, marginMillimeters
         case includeTOC, tocDepth, extractMedia, useGFM, epubTitle, epubAuthor, epubCoverPath, outputDirectory
+        case epubAutoDetectChapters, epubChapterRule, epubCustomChapterRegex, epubParagraphMode
+        case epubFirstLineIndent, epubOptimizeCover, epubVerticalWriting, epubLanguageOverride, epubExcludedChapterLines
         case parseFramework, skipHeadersFooters, aiPolishLayout, translateMode, useCustomTargetLanguage, targetLanguage
     }
 
@@ -166,6 +177,15 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
         epubTitle = try c.decodeIfPresent(String.self, forKey: .epubTitle) ?? ""
         epubAuthor = try c.decodeIfPresent(String.self, forKey: .epubAuthor) ?? ""
         epubCoverPath = try c.decodeIfPresent(String.self, forKey: .epubCoverPath) ?? ""
+        epubAutoDetectChapters = try c.decodeIfPresent(Bool.self, forKey: .epubAutoDetectChapters) ?? true
+        epubChapterRule = try c.decodeIfPresent(ChapterRulePreset.self, forKey: .epubChapterRule) ?? .auto
+        epubCustomChapterRegex = try c.decodeIfPresent(String.self, forKey: .epubCustomChapterRegex) ?? ""
+        epubParagraphMode = try c.decodeIfPresent(PlainTextParagraphMode.self, forKey: .epubParagraphMode) ?? .auto
+        epubFirstLineIndent = try c.decodeIfPresent(Bool.self, forKey: .epubFirstLineIndent) ?? true
+        epubOptimizeCover = try c.decodeIfPresent(Bool.self, forKey: .epubOptimizeCover) ?? true
+        epubVerticalWriting = try c.decodeIfPresent(Bool.self, forKey: .epubVerticalWriting) ?? false
+        epubLanguageOverride = try c.decodeIfPresent(String.self, forKey: .epubLanguageOverride) ?? ""
+        epubExcludedChapterLines = try c.decodeIfPresent([Int].self, forKey: .epubExcludedChapterLines) ?? []
         outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? ""
         parseFramework = try c.decodeIfPresent(DocumentParseFramework.self, forKey: .parseFramework) ?? .auto
         skipHeadersFooters = try c.decodeIfPresent(Bool.self, forKey: .skipHeadersFooters) ?? true
@@ -363,6 +383,30 @@ public struct DocumentProbeInfo: Equatable, Sendable {
     public var sourceExtension: String
     public var estimatedWordCount: Int?
     public var isPackageBundle: Bool
+    public var cjkCharCount: Int = 0
+    public var latinWordCount: Int = 0
+    public var detectedEncoding: String? = nil
+    public var estimatedChapterCount: Int? = nil
+
+    public init(
+        fileSizeBytes: Int64,
+        sourceExtension: String,
+        estimatedWordCount: Int? = nil,
+        isPackageBundle: Bool = false,
+        cjkCharCount: Int = 0,
+        latinWordCount: Int = 0,
+        detectedEncoding: String? = nil,
+        estimatedChapterCount: Int? = nil
+    ) {
+        self.fileSizeBytes = fileSizeBytes
+        self.sourceExtension = sourceExtension
+        self.estimatedWordCount = estimatedWordCount
+        self.isPackageBundle = isPackageBundle
+        self.cjkCharCount = cjkCharCount
+        self.latinWordCount = latinWordCount
+        self.detectedEncoding = detectedEncoding
+        self.estimatedChapterCount = estimatedChapterCount
+    }
 
     public var formattedSize: String {
         if fileSizeBytes > 0 && fileSizeBytes < 1024 {
@@ -372,9 +416,34 @@ public struct DocumentProbeInfo: Equatable, Sendable {
     }
 
     public var formattedSummary: String {
+        localizedSummary(.zhHans)
+    }
+
+    public func localizedSummary(_ lang: AppLanguage) -> String {
         var parts: [String] = [sourceExtension.uppercased(), formattedSize]
-        if let wc = estimatedWordCount, wc > 0 {
-            parts.append("~\(wc)w")
+        if cjkCharCount > latinWordCount * 2 && cjkCharCount > 0 {
+            if cjkCharCount >= 10_000 {
+                parts.append(L10n.t(
+                    String(format: "%.1f 万字", Double(cjkCharCount) / 10_000.0),
+                    String(format: "%.1fk chars", Double(cjkCharCount) / 1_000.0),
+                    lang
+                ))
+            } else {
+                parts.append(L10n.t("\(cjkCharCount) 字", "\(cjkCharCount) chars", lang))
+            }
+        } else if let wc = estimatedWordCount, wc > 0 {
+            if wc >= 1000 {
+                parts.append(L10n.t(
+                    String(format: "%.1fk 词", Double(wc) / 1_000.0),
+                    String(format: "%.1fk words", Double(wc) / 1_000.0),
+                    lang
+                ))
+            } else {
+                parts.append("~\(wc)w")
+            }
+        }
+        if let ch = estimatedChapterCount, ch > 0 {
+            parts.append(L10n.t("~\(ch) 章", "~\(ch) ch", lang))
         }
         return parts.joined(separator: " · ")
     }
@@ -1054,7 +1123,12 @@ public final class DocumentConverterService {
         options: DocumentConversionOptions,
         cssURL: URL? = nil,
         mediaExtractDir: URL? = nil,
-        typstPath: String? = nil
+        typstPath: String? = nil,
+        displayTitleOverride: String? = nil,
+        authorOverride: String? = nil,
+        languageCode: String? = nil,
+        epubSplitLevel: Int? = nil,
+        coverImageOverride: URL? = nil
     ) -> [String] {
         var args: [String] = [inputURL.path, "-o", outputURL.path]
 
@@ -1078,16 +1152,39 @@ public final class DocumentConverterService {
             }
         case .epub:
             args.append(contentsOf: ["-t", "epub3", "--standalone"])
-            let title = options.epubTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedTitle = title.isEmpty ? inputURL.deletingPathExtension().lastPathComponent : title
+            let titleOpt = options.epubTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let overrideTitle = (displayTitleOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = !titleOpt.isEmpty
+                ? titleOpt
+                : (!overrideTitle.isEmpty
+                    ? overrideTitle
+                    : PlainTextBookStructurer.extractFilenameMetadata(from: inputURL).title)
             args.append(contentsOf: ["--metadata", "title=\(resolvedTitle)"])
-            let author = options.epubAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !author.isEmpty {
-                args.append(contentsOf: ["--metadata", "author=\(author)"])
+
+            let authorOpt = options.epubAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+            let overrideAuthor = (authorOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedAuthor = !authorOpt.isEmpty ? authorOpt : overrideAuthor
+            if !resolvedAuthor.isEmpty {
+                args.append(contentsOf: ["--metadata", "author=\(resolvedAuthor)"])
             }
-            let cover = options.epubCoverPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cover.isEmpty && FileManager.default.fileExists(atPath: (cover as NSString).expandingTildeInPath) {
-                args.append(contentsOf: ["--epub-cover-image", (cover as NSString).expandingTildeInPath])
+
+            let langOpt = options.epubLanguageOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedLang = !langOpt.isEmpty ? langOpt : (languageCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !resolvedLang.isEmpty {
+                args.append(contentsOf: ["--metadata", "lang=\(resolvedLang)"])
+            }
+
+            if let epubSplitLevel, epubSplitLevel >= 1 {
+                args.append(contentsOf: ["--split-level=\(min(3, epubSplitLevel))"])
+            }
+
+            if let coverImageOverride, FileManager.default.fileExists(atPath: coverImageOverride.path) {
+                args.append(contentsOf: ["--epub-cover-image", coverImageOverride.path])
+            } else {
+                let cover = options.epubCoverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cover.isEmpty && FileManager.default.fileExists(atPath: (cover as NSString).expandingTildeInPath) {
+                    args.append(contentsOf: ["--epub-cover-image", (cover as NSString).expandingTildeInPath])
+                }
             }
             if let cssURL {
                 args.append(contentsOf: ["--css", cssURL.path])
@@ -1115,6 +1212,96 @@ public final class DocumentConverterService {
         }
 
         return args
+    }
+
+    /// Theme-respecting EPUB 3 stylesheet: never hardcodes page size, background, text color, or fixed pt font size.
+    public nonisolated static func buildEPUBCSS(options: DocumentConversionOptions, language: String) -> String {
+        let isCJK = language.lowercased().hasPrefix("zh") || language.lowercased().hasPrefix("ja")
+        let indentCSS = (options.epubFirstLineIndent && isCJK)
+            ? "p { text-indent: 2em; margin: 0.38em 0; text-align: justify; }"
+            : "p { text-indent: 0; margin: 0.65em 0; }"
+        let verticalCSS = options.epubVerticalWriting
+            ? """
+              html {
+                  writing-mode: vertical-rl;
+                  -webkit-writing-mode: vertical-rl;
+                  -epub-writing-mode: vertical-rl;
+              }
+              """
+            : ""
+        let headingAlign = options.stylePreset == .academic ? "center" : "left"
+
+        return """
+        \(verticalCSS)
+        body {
+            line-height: 1.75;
+            margin: 0 0.6em;
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+        }
+        h1, h2, h3, h4 {
+            text-align: \(headingAlign);
+            text-indent: 0;
+            line-height: 1.35;
+            break-after: avoid;
+            page-break-after: avoid;
+        }
+        h1 { font-size: 1.45em; margin: 1.2em 0 0.8em; }
+        h2 { font-size: 1.22em; margin: 1.1em 0 0.6em; }
+        h3 { font-size: 1.08em; margin: 0.9em 0 0.4em; }
+        \(indentCSS)
+        blockquote, li, td, th, figure, figcaption, .titlepage p, h1 + p.subtitle {
+            text-indent: 0;
+        }
+        section.titlepage {
+            text-align: center;
+            margin-top: 25%;
+        }
+        section.titlepage p { text-indent: 0; text-align: center; }
+        blockquote {
+            margin: 0.8em 1em;
+            padding-left: 0.9em;
+            border-left: 3px solid rgba(127, 127, 127, 0.4);
+            opacity: 0.9;
+        }
+        img {
+            max-width: 100%;
+            height: auto;
+            display: block;
+            margin: 0.8em auto;
+        }
+        pre {
+            border: 1px solid rgba(127, 127, 127, 0.35);
+            background: rgba(127, 127, 127, 0.12);
+            border-radius: 6px;
+            padding: 0.7em 0.9em;
+            overflow-x: auto;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        code {
+            font-family: "SF Mono", Menlo, Monaco, monospace;
+            font-size: 0.9em;
+            background: rgba(127, 127, 127, 0.12);
+            padding: 0.08em 0.3em;
+            border-radius: 4px;
+        }
+        pre code { background: transparent; padding: 0; }
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            margin: 1em 0;
+            font-size: 0.94em;
+        }
+        th, td {
+            border: 1px solid rgba(127, 127, 127, 0.35);
+            padding: 0.4em 0.6em;
+            text-align: left;
+            vertical-align: top;
+        }
+        th { background: rgba(127, 127, 127, 0.14); font-weight: 600; }
+        hr { border: none; border-top: 1px solid rgba(127, 127, 127, 0.35); margin: 1.4em 0; }
+        """
     }
 
     public nonisolated static func buildCSS(options: DocumentConversionOptions) -> String {
@@ -1776,6 +1963,7 @@ public final class DocumentConverterService {
             try await executeDirectLayer12(
                 route: plan.route,
                 inputURL: inputURL,
+                originalInputURL: inputURL,
                 outputURL: outputURL,
                 options: options,
                 tempDir: tempDir,
@@ -1803,6 +1991,11 @@ public final class DocumentConverterService {
         let ext = inputURL.pathExtension.lowercased()
         let isLite = context?.isLite ?? true
         var effectiveRoute = initialRoute
+        let fileMeta = PlainTextBookStructurer.extractFilenameMetadata(from: inputURL)
+        var detectedTitle: String? = fileMeta.title
+        var detectedAuthor: String? = fileMeta.author
+        var detectedLanguage: String? = nil
+        var detectedSplitLevel: Int? = nil
 
         // Stage 1: Extract Markdown
         var markdown = ""
@@ -1821,7 +2014,7 @@ public final class DocumentConverterService {
                 arguments: [scriptPath, "--framework", initialRoute.rawValue, "--file", inputURL.path, "--out", outMD.path],
                 toolName: initialRoute.rawValue
             )
-            markdown = (try? String(contentsOf: outMD, encoding: .utf8)) ?? ""
+            markdown = (try? TextEncodingDetector.readTextFile(at: outMD).text) ?? ""
 
         case .picktypeVLM:
             markdown = try await extractWithPicktypeVLM(
@@ -1874,6 +2067,33 @@ public final class DocumentConverterService {
             ))
         }
 
+        // Parse YAML frontmatter for Markdown sources.
+        if ext == "md" || ext == "markdown" {
+            let fm = PlainTextBookStructurer.parseYAMLFrontmatter(markdown)
+            if let t = fm.title { detectedTitle = t }
+            if let a = fm.author { detectedAuthor = a }
+            if let l = fm.lang { detectedLanguage = l }
+            markdown = fm.body
+        }
+
+        // Structure plain text into chapters before optional polishing/translation/EPUB export.
+        if ext == "txt" && options.outputFormat == .epub && options.epubAutoDetectChapters {
+            let structured = PlainTextBookStructurer.structureToMarkdown(
+                rawText: markdown,
+                rulePreset: options.epubChapterRule,
+                customRegex: options.epubCustomChapterRegex,
+                paragraphMode: options.epubParagraphMode,
+                excludedLineIndices: Set(options.epubExcludedChapterLines)
+            )
+            markdown = structured.markdown
+            detectedLanguage = structured.analysis.detectedLanguage
+            if !structured.analysis.chapters.isEmpty {
+                detectedSplitLevel = structured.analysis.hasVolumes ? 2 : 1
+            }
+        } else if detectedLanguage == nil {
+            detectedLanguage = PlainTextBookStructurer.detectDocumentLanguage(markdown)
+        }
+
         // Stage 2: Optional AI Layout Polishing
         if options.aiPolishLayout, let context {
             let docBP = PipelineBlueprintFactory.documentConvert(
@@ -1918,6 +2138,8 @@ public final class DocumentConverterService {
                 context: context,
                 lang: lang
             )
+            let targetLang = options.useCustomTargetLanguage ? options.targetLanguage : context.settings.translationTargetLang
+            detectedLanguage = Self.epubLanguageTag(for: targetLang)
         }
 
         if Task.isCancelled || cancelledItemIDs.contains(itemID) {
@@ -1959,12 +2181,17 @@ public final class DocumentConverterService {
         try await executeDirectLayer12(
             route: exportPlan.route,
             inputURL: processedMD,
+            originalInputURL: inputURL,
             outputURL: outputURL,
             options: options,
             tempDir: tempDir,
             pandocPath: pandocPath,
             typstPath: typstPath,
-            textutilPath: textutilPath
+            textutilPath: textutilPath,
+            displayTitleOverride: detectedTitle,
+            authorOverride: detectedAuthor,
+            languageOverride: detectedLanguage,
+            epubSplitLevelOverride: detectedSplitLevel
         )
         return effectiveRoute
     }
@@ -2003,7 +2230,7 @@ public final class DocumentConverterService {
         textutilPath: String?
     ) async throws -> String {
         if ext == "md" || ext == "markdown" || ext == "txt" {
-            return try String(contentsOf: inputURL, encoding: .utf8)
+            return try TextEncodingDetector.readTextFile(at: inputURL).text
         }
         let interimMD = tempDir.appendingPathComponent("interim.md")
         var mdOpts = DocumentConversionOptions()
@@ -2049,7 +2276,28 @@ public final class DocumentConverterService {
         guard !chunks.isEmpty else { return markdown }
         let sysPrompt = DocumentMarkdownPipeline.polishSystemPrompt(lang)
         let apiKey = (KeychainStore.loadAPIKey() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let useBYOK = context.isLite || context.settings.translationEngine == .customAPI || (!apiKey.isEmpty && context.mlxManager == nil)
+        let backend = DocumentMarkdownPipeline.resolvePolishBackend(
+            settings: context.settings,
+            isLite: context.isLite,
+            hasAPIKey: !apiKey.isEmpty
+        )
+
+        switch backend {
+        case .unavailableSpecialistOnly(let model):
+            throw DocumentConverterError.pdfRenderFailed(L10n.t(
+                "当前仅选用了专用翻译模型（\(model)），排版精修需要通用语言模型（如 Qwen3）或云端接口。",
+                "Only a dedicated translation model (\(model)) is selected. Layout polish requires a general LLM (e.g. Qwen3) or cloud API.",
+                lang
+            ))
+        case .unavailableNoAPIKey:
+            throw DocumentConverterError.pdfRenderFailed(L10n.t(
+                "请先在翻译设置中填写自定义接口密钥以启用排版精修。",
+                "Configure a cloud API key in Translation Settings to enable AI layout polish.",
+                lang
+            ))
+        case .localGeneralLLM, .byokAPI:
+            break
+        }
 
         var polished: [String] = []
         polished.reserveCapacity(chunks.count)
@@ -2058,44 +2306,49 @@ public final class DocumentConverterService {
                 throw DocumentConverterError.cancelled
             }
             markItemStatus(itemID, .converting(stage: L10n.t("排版精修 \(idx + 1)/\(chunks.count)…", "Polishing \(idx + 1)/\(chunks.count)…", lang)))
-            if useBYOK {
-                guard !apiKey.isEmpty else {
-                    throw DocumentConverterError.pdfRenderFailed(L10n.t(
-                        "请先在设置中填写自定义接口密钥以启用排版精修",
-                        "Configure an API key in Translation Settings to enable AI layout polish",
-                        lang
-                    ))
-                }
-                let cleaned = try await DocumentMarkdownPipeline.callBYOKChatCompletion(
+
+            let candidate: String
+            switch backend {
+            case .byokAPI:
+                candidate = try await DocumentMarkdownPipeline.callBYOKChatCompletion(
                     baseURL: context.settings.customAPIBaseURL,
                     model: context.settings.customAPIModel,
                     apiKey: apiKey,
                     systemPrompt: sysPrompt,
                     userContent: chunk
                 )
-                polished.append(cleaned.isEmpty ? chunk : cleaned)
-            } else if let mlxManager = context.mlxManager {
-                let opts = TranslationRequestOptions(
-                    persona: .custom,
-                    customPersonaPrompt: sysPrompt,
-                    glossary: nil,
-                    mlxModel: ModelResolver.modelArgument(.translateLocal, settings: context.settings),
-                    apiBaseURL: context.settings.customAPIBaseURL,
-                    apiKey: apiKey,
-                    apiModel: context.settings.customAPIModel,
-                    usePersistentCache: false
+            case .localGeneralLLM(let modelID):
+                guard let mlxManager = context.mlxManager else {
+                    candidate = chunk
+                    break
+                }
+                let baseURL = try await mlxManager.ensureRunning()
+                candidate = try await DocumentMarkdownPipeline.callLocalMLXPolish(
+                    baseURL: baseURL,
+                    modelID: modelID,
+                    systemPrompt: sysPrompt,
+                    chunk: chunk
                 )
-                let res = try await context.translationService.translate(
-                    text: chunk,
-                    targetLang: lang == .en ? .en : .zhHans,
-                    engine: .localMLX,
-                    mlxManager: mlxManager,
-                    options: opts
-                )
-                let cleaned = res.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                polished.append(cleaned.isEmpty ? chunk : cleaned)
+            case .unavailableSpecialistOnly, .unavailableNoAPIKey:
+                candidate = chunk
+            }
+
+            let cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                polished.append(chunk)
+                continue
+            }
+            let fidelity = PlainTextBookStructurer.evaluatePolishFidelity(original: chunk, polished: cleaned)
+            if fidelity.accepted {
+                polished.append(cleaned)
             } else {
                 polished.append(chunk)
+                DiagnosticSessionStore.shared.record(
+                    level: .warning,
+                    domain: .uiUpdatesAndLAN,
+                    source: "DocumentConverterService",
+                    message: "Polish fidelity guard rejected chunk \(idx + 1)/\(chunks.count) (\(fidelity.reason ?? "drift"), delta=\(String(format: "%.2f", fidelity.charDeltaRatio)), sim=\(String(format: "%.2f", fidelity.bigramSimilarity))); kept original."
+                )
             }
         }
         return polished.joined(separator: "\n\n")
@@ -2157,21 +2410,105 @@ public final class DocumentConverterService {
         )
     }
 
+    private nonisolated static func epubLanguageTag(for lang: TranslationLanguage) -> String {
+        switch lang {
+        case .zhHans: return "zh-CN"
+        case .zhHant: return "zh-TW"
+        case .en: return "en-US"
+        case .ja: return "ja"
+        case .ko: return "ko"
+        default: return lang.rawValue
+        }
+    }
+
     private func executeDirectLayer12(
         route: DocumentRouteKind,
         inputURL: URL,
+        originalInputURL: URL,
         outputURL: URL,
         options: DocumentConversionOptions,
         tempDir: URL,
         pandocPath: String?,
         typstPath: String?,
-        textutilPath: String?
+        textutilPath: String?,
+        displayTitleOverride: String? = nil,
+        authorOverride: String? = nil,
+        languageOverride: String? = nil,
+        epubSplitLevelOverride: Int? = nil
     ) async throws {
         let ext = inputURL.pathExtension.lowercased()
-        let stem = inputURL.deletingPathExtension().lastPathComponent
+        let fileMeta = PlainTextBookStructurer.extractFilenameMetadata(from: originalInputURL)
+        let stem = originalInputURL.deletingPathExtension().lastPathComponent
+        var effectiveInputURL = inputURL
+        var inputFormatOverride: String? = nil
+        var resolvedTitle = displayTitleOverride ?? fileMeta.title
+        var resolvedAuthor = authorOverride ?? fileMeta.author
+        var resolvedLang = (languageOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedSplitLevel = epubSplitLevelOverride
+
+        // Preprocess plain text & Markdown metadata for direct EPUB / encoding-safe conversions.
+        if ext == "txt" {
+            let decoded = try TextEncodingDetector.readTextFile(at: inputURL)
+            if options.outputFormat == .epub && options.epubAutoDetectChapters {
+                let structured = PlainTextBookStructurer.structureToMarkdown(
+                    rawText: decoded.text,
+                    rulePreset: options.epubChapterRule,
+                    customRegex: options.epubCustomChapterRegex,
+                    paragraphMode: options.epubParagraphMode,
+                    excludedLineIndices: Set(options.epubExcludedChapterLines)
+                )
+                let structuredURL = tempDir.appendingPathComponent("structured.md")
+                try structured.markdown.write(to: structuredURL, atomically: true, encoding: .utf8)
+                effectiveInputURL = structuredURL
+                inputFormatOverride = "markdown"
+                if resolvedLang.isEmpty { resolvedLang = structured.analysis.detectedLanguage }
+                if resolvedSplitLevel == nil && !structured.analysis.chapters.isEmpty {
+                    resolvedSplitLevel = structured.analysis.hasVolumes ? 2 : 1
+                }
+            } else {
+                let utf8URL = tempDir.appendingPathComponent("decoded.txt")
+                try decoded.text.write(to: utf8URL, atomically: true, encoding: .utf8)
+                effectiveInputURL = utf8URL
+                if resolvedLang.isEmpty {
+                    resolvedLang = PlainTextBookStructurer.detectDocumentLanguage(decoded.text)
+                }
+            }
+        } else if (ext == "md" || ext == "markdown"), options.outputFormat == .epub {
+            if let decoded = try? TextEncodingDetector.readTextFile(at: inputURL) {
+                let fm = PlainTextBookStructurer.parseYAMLFrontmatter(decoded.text)
+                if let t = fm.title, (displayTitleOverride ?? "").isEmpty { resolvedTitle = t }
+                if let a = fm.author, (authorOverride ?? "").isEmpty { resolvedAuthor = a }
+                if resolvedLang.isEmpty {
+                    resolvedLang = fm.lang ?? PlainTextBookStructurer.detectDocumentLanguage(fm.body)
+                }
+                if resolvedSplitLevel == nil {
+                    let hasH1 = fm.body.range(of: #"(?m)^#\s+"#, options: .regularExpression) != nil
+                    let hasH2 = fm.body.range(of: #"(?m)^##\s+"#, options: .regularExpression) != nil
+                    if hasH1 || hasH2 {
+                        resolvedSplitLevel = (hasH1 && hasH2) ? 2 : 1
+                    }
+                }
+            }
+        }
+        if options.outputFormat == .epub && resolvedLang.isEmpty {
+            resolvedLang = "zh-CN"
+        }
+
         let cssURL = tempDir.appendingPathComponent("style.css")
-        let css = Self.buildCSS(options: options)
+        let css = options.outputFormat == .epub
+            ? Self.buildEPUBCSS(options: options, language: resolvedLang)
+            : Self.buildCSS(options: options)
         try css.write(to: cssURL, atomically: true, encoding: .utf8)
+
+        let optimizedCoverURL: URL? = {
+            guard options.outputFormat == .epub, options.epubOptimizeCover else { return nil }
+            let rawCover = options.epubCoverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawCover.isEmpty else { return nil }
+            let coverSrc = URL(fileURLWithPath: (rawCover as NSString).expandingTildeInPath)
+            guard FileManager.default.fileExists(atPath: coverSrc.path) else { return nil }
+            let dest = tempDir.appendingPathComponent("cover_opt.jpg")
+            return PlainTextBookStructurer.optimizeCoverImage(at: coverSrc, into: dest)
+        }()
 
         let mediaExtractDir: URL? = {
             guard options.extractMedia, (options.outputFormat == .md || options.outputFormat == .html) else {
@@ -2184,17 +2521,23 @@ public final class DocumentConverterService {
         case .pandoc:
             guard let pandocPath else { throw DocumentConverterError.toolMissing("pandoc") }
             let args = Self.buildPandocArguments(
-                inputURL: inputURL,
+                inputURL: effectiveInputURL,
                 outputURL: outputURL,
+                inputFormatOverride: inputFormatOverride,
                 options: options,
                 cssURL: (options.outputFormat == .html || options.outputFormat == .epub) ? cssURL : nil,
-                mediaExtractDir: mediaExtractDir
+                mediaExtractDir: mediaExtractDir,
+                displayTitleOverride: resolvedTitle,
+                authorOverride: resolvedAuthor,
+                languageCode: resolvedLang.isEmpty ? nil : resolvedLang,
+                epubSplitLevel: resolvedSplitLevel,
+                coverImageOverride: optimizedCoverURL
             )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
 
         case .textutil:
             guard let textutilPath else { throw DocumentConverterError.toolMissing("textutil") }
-            let args = ["-convert", options.outputFormat.fileExtension, "-output", outputURL.path, inputURL.path]
+            let args = ["-convert", options.outputFormat.fileExtension, "-output", outputURL.path, effectiveInputURL.path]
             try await runProcess(executable: textutilPath, arguments: args, toolName: "textutil")
 
         case .textutilThenPandoc:
@@ -2203,7 +2546,7 @@ public final class DocumentConverterService {
             let interimHTML = tempDir.appendingPathComponent("interim.html")
             try await runProcess(
                 executable: textutilPath,
-                arguments: ["-convert", "html", "-output", interimHTML.path, inputURL.path],
+                arguments: ["-convert", "html", "-output", interimHTML.path, effectiveInputURL.path],
                 toolName: "textutil"
             )
             let args = Self.buildPandocArguments(
@@ -2213,25 +2556,30 @@ public final class DocumentConverterService {
                 options: options,
                 cssURL: (options.outputFormat == .html || options.outputFormat == .epub) ? cssURL : nil,
                 mediaExtractDir: mediaExtractDir,
-                typstPath: options.outputFormat == .pdf ? typstPath : nil
+                typstPath: options.outputFormat == .pdf ? typstPath : nil,
+                displayTitleOverride: resolvedTitle,
+                authorOverride: resolvedAuthor,
+                languageCode: resolvedLang.isEmpty ? nil : resolvedLang,
+                epubSplitLevel: resolvedSplitLevel,
+                coverImageOverride: optimizedCoverURL
             )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
 
         case .nativeMarkdown:
-            let mdText = try String(contentsOf: inputURL, encoding: .utf8)
+            let mdText = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
             if options.outputFormat == .txt {
                 try mdText.write(to: outputURL, atomically: true, encoding: .utf8)
             } else {
-                let fragment = Self.fallbackMarkdownToHTML(mdText, title: stem)
-                let htmlDoc = Self.wrapHTMLDocument(bodyHTML: fragment, title: stem, css: css)
+                let fragment = Self.fallbackMarkdownToHTML(mdText, title: resolvedTitle)
+                let htmlDoc = Self.wrapHTMLDocument(bodyHTML: fragment, title: resolvedTitle, css: css)
                 try htmlDoc.write(to: outputURL, atomically: true, encoding: .utf8)
             }
 
         case .nativeMarkdownThenTextutil:
             guard let textutilPath else { throw DocumentConverterError.toolMissing("textutil") }
-            let mdText = try String(contentsOf: inputURL, encoding: .utf8)
-            let fragment = Self.fallbackMarkdownToHTML(mdText, title: stem)
-            let htmlDoc = Self.wrapHTMLDocument(bodyHTML: fragment, title: stem, css: css)
+            let mdText = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
+            let fragment = Self.fallbackMarkdownToHTML(mdText, title: resolvedTitle)
+            let htmlDoc = Self.wrapHTMLDocument(bodyHTML: fragment, title: resolvedTitle, css: css)
             let tempHTML = tempDir.appendingPathComponent("rendered.html")
             try htmlDoc.write(to: tempHTML, atomically: true, encoding: .utf8)
             let args = ["-convert", options.outputFormat.fileExtension, "-output", outputURL.path, tempHTML.path]
@@ -2241,7 +2589,7 @@ public final class DocumentConverterService {
             guard let pandocPath else { throw DocumentConverterError.toolMissing("pandoc") }
             guard let typstPath else { throw DocumentConverterError.toolMissing("typst") }
             let args = Self.buildPandocArguments(
-                inputURL: inputURL,
+                inputURL: effectiveInputURL,
                 outputURL: outputURL,
                 options: options,
                 typstPath: typstPath
@@ -2252,7 +2600,7 @@ public final class DocumentConverterService {
             let tempHTML = tempDir.appendingPathComponent("print.html")
             let tempMediaDir = tempDir.appendingPathComponent("media", isDirectory: true)
             if ext == "html" || ext == "htm" {
-                let rawHTML = try String(contentsOf: inputURL, encoding: .utf8)
+                let rawHTML = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
                 let styled: String
                 if rawHTML.lowercased().contains("<html") {
                     styled = rawHTML.replacingOccurrences(
@@ -2261,12 +2609,12 @@ public final class DocumentConverterService {
                         options: .caseInsensitive
                     )
                 } else {
-                    styled = Self.wrapHTMLDocument(bodyHTML: rawHTML, title: stem, css: css)
+                    styled = Self.wrapHTMLDocument(bodyHTML: rawHTML, title: resolvedTitle, css: css)
                 }
                 try styled.write(to: tempHTML, atomically: true, encoding: .utf8)
                 try await Self.renderHTMLFileToPDF(
                     htmlFileURL: tempHTML,
-                    readAccessURL: inputURL.deletingLastPathComponent(),
+                    readAccessURL: originalInputURL.deletingLastPathComponent(),
                     outputURL: outputURL,
                     options: options
                 )
@@ -2275,7 +2623,7 @@ public final class DocumentConverterService {
                 htmlOpts.outputFormat = .html
                 htmlOpts.extractMedia = true
                 let args = Self.buildPandocArguments(
-                    inputURL: inputURL,
+                    inputURL: effectiveInputURL,
                     outputURL: tempHTML,
                     options: htmlOpts,
                     cssURL: cssURL,
@@ -2289,14 +2637,14 @@ public final class DocumentConverterService {
                     options: options
                 )
             } else if ext == "md" || ext == "markdown" || ext == "txt" {
-                let raw = try String(contentsOf: inputURL, encoding: .utf8)
+                let raw = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
                 let fragment: String
                 if ext == "txt" {
                     fragment = "<pre style=\"white-space: pre-wrap; border: none; background: transparent; padding: 0;\">\(Self.escapeHTML(raw))</pre>"
                 } else {
-                    fragment = Self.fallbackMarkdownToHTML(raw, title: stem)
+                    fragment = Self.fallbackMarkdownToHTML(raw, title: resolvedTitle)
                 }
-                let doc = Self.wrapHTMLDocument(bodyHTML: fragment, title: stem, css: css)
+                let doc = Self.wrapHTMLDocument(bodyHTML: fragment, title: resolvedTitle, css: css)
                 try doc.write(to: tempHTML, atomically: true, encoding: .utf8)
                 try await Self.renderHTMLFileToPDF(
                     htmlFileURL: tempHTML,
@@ -2308,10 +2656,10 @@ public final class DocumentConverterService {
                 let interimHTML = tempDir.appendingPathComponent("interim.html")
                 try await runProcess(
                     executable: textutilPath,
-                    arguments: ["-convert", "html", "-output", interimHTML.path, inputURL.path],
+                    arguments: ["-convert", "html", "-output", interimHTML.path, effectiveInputURL.path],
                     toolName: "textutil"
                 )
-                let rawHTML = (try? String(contentsOf: interimHTML, encoding: .utf8)) ?? ""
+                let rawHTML = (try? TextEncodingDetector.readTextFile(at: interimHTML).text) ?? ""
                 let injected = rawHTML.replacingOccurrences(
                     of: "</head>",
                     with: "<style>\n\(css)\n</style>\n</head>",
@@ -2433,17 +2781,34 @@ public final class DocumentConverterService {
         let isBundle = (ext == "rtfd")
         let size = fileSize(at: url)
         var wordCount: Int? = nil
-        if !isBundle && size > 0 && size < 4_000_000,
+        var cjkCount = 0
+        var latinCount = 0
+        var encodingName: String? = nil
+        var chapterCount: Int? = nil
+        if !isBundle && size > 0 && size < 20_000_000,
            ["md", "markdown", "txt", "html", "htm", "tex"].contains(ext),
-           let text = try? String(contentsOf: url, encoding: .utf8) {
-            let tokens = text.split { $0.isWhitespace || $0.isNewline }.count
-            wordCount = max(0, tokens)
+           let decoded = try? TextEncodingDetector.readTextFile(at: url) {
+            encodingName = decoded.encodingName
+            let stats = PlainTextBookStructurer.analyzeTextStats(decoded.text)
+            cjkCount = stats.cjkChars
+            latinCount = stats.latinWords
+            wordCount = max(0, stats.totalUnits)
+            if ext == "txt" {
+                let analysis = PlainTextBookStructurer.analyzeChapters(rawText: decoded.text)
+                if !analysis.chapters.isEmpty {
+                    chapterCount = analysis.chapters.count
+                }
+            }
         }
         return DocumentProbeInfo(
             fileSizeBytes: size,
             sourceExtension: ext,
             estimatedWordCount: wordCount,
-            isPackageBundle: isBundle
+            isPackageBundle: isBundle,
+            cjkCharCount: cjkCount,
+            latinWordCount: latinCount,
+            detectedEncoding: encodingName,
+            estimatedChapterCount: chapterCount
         )
     }
 }

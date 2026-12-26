@@ -72,6 +72,7 @@ from translator import (
     DEFAULT_TRANSLATION_MODEL,
     clear_tm_cache,
     get_tm_stats,
+    polish_markdown_chunk,
     proofread_subtitle_lines,
     set_translation_compute_device,
     translate_subtitle_file,
@@ -1694,6 +1695,25 @@ async def api_proofread_subtitles(req: ProofreadSubtitlesRequest) -> dict:
         req.model_id,
     )
     return {"lines": updated}
+
+
+class PolishMarkdownRequest(BaseModel):
+    text: str
+    system_prompt: str
+    model_id: Optional[str] = None
+
+
+@app.post("/api/polish_markdown")
+async def api_polish_markdown(req: PolishMarkdownRequest) -> dict:
+    try:
+        return await anyio.to_thread.run_sync(
+            polish_markdown_chunk,
+            req.text,
+            req.system_prompt,
+            req.model_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ---------------------------------------------------------------------------

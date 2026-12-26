@@ -13,6 +13,15 @@ public final class DocumentConverterUIState {
     public var newPresetName = ""
     public var isDropTargeted = false
     public var statusNote: String? = nil
+    // EPUB Chapter Preview state (zero @State in view)
+    public var showChapterPreviewSheet = false
+    public var previewChapters: [DetectedChapter] = []
+    public var previewHasVolumes = false
+    public var previewSourceFilename = ""
+    public var previewDetectedEncoding = ""
+    public var previewDetectedLanguage = ""
+    public var previewError: String? = nil
+    public var excludedChapterLines: Set<Int> = []
 
     public init() {}
 
@@ -25,6 +34,43 @@ public final class DocumentConverterUIState {
             options.epubAuthor = keepAuthor
         }
         selectedPresetID = preset.id
+    }
+
+    public func syncExcludedChaptersToOptions() {
+        options.epubExcludedChapterLines = Array(excludedChapterLines).sorted()
+    }
+
+    public func refreshChapterPreview(from service: DocumentConverterService, lang: AppLanguage) {
+        guard let first = service.items.first(where: {
+            let e = $0.inputURL.pathExtension.lowercased()
+            return e == "txt" || e == "md" || e == "markdown"
+        }) else {
+            previewChapters = []
+            previewHasVolumes = false
+            previewSourceFilename = ""
+            previewDetectedEncoding = ""
+            previewDetectedLanguage = ""
+            previewError = L10n.t("队列中没有可预览章节的 TXT 或 Markdown 文件", "No TXT or Markdown file in queue to preview", lang)
+            return
+        }
+        previewSourceFilename = first.inputURL.lastPathComponent
+        do {
+            let decoded = try TextEncodingDetector.readTextFile(at: first.inputURL)
+            previewDetectedEncoding = decoded.encodingName
+            let analysis = PlainTextBookStructurer.analyzeChapters(
+                rawText: decoded.text,
+                rulePreset: options.epubChapterRule,
+                customRegex: options.epubCustomChapterRegex
+            )
+            previewChapters = analysis.chapters
+            previewHasVolumes = analysis.hasVolumes
+            previewDetectedLanguage = analysis.detectedLanguage
+            previewError = nil
+        } catch {
+            previewChapters = []
+            previewHasVolumes = false
+            previewError = error.localizedDescription
+        }
     }
 }
 
@@ -108,6 +154,25 @@ public struct DocumentConverterWorkbenchView: View {
                 uiState.options.targetLanguage = settings.translationTargetLang
             }
             service.refreshToolAvailability(ocrBasePath: isLite ? nil : settings.ocrBasePath)
+        }
+        .sheet(isPresented: $uiState.showChapterPreviewSheet) {
+            chapterPreviewSheet
+        }
+    }
+
+    private var polishBackendStatus: PolishBackendResolution {
+        let hasKey = !(KeychainStore.loadAPIKey() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return DocumentMarkdownPipeline.resolvePolishBackend(
+            settings: settings,
+            isLite: isLite,
+            hasAPIKey: hasKey
+        )
+    }
+
+    private var isPolishBackendAvailable: Bool {
+        switch polishBackendStatus {
+        case .localGeneralLLM, .byokAPI: return true
+        case .unavailableSpecialistOnly, .unavailableNoAPIKey: return false
         }
     }
 
@@ -421,30 +486,47 @@ public struct DocumentConverterWorkbenchView: View {
                     }
                 }
 
+                let polishBackend = polishBackendStatus
+                let polishReady = isPolishBackendAvailable
                 HStack(spacing: DS.Space.s) {
                     Toggle(
                         t("AI 排版精修", "AI layout polish"),
-                        isOn: $uiState.options.aiPolishLayout
+                        isOn: Binding(
+                            get: { polishReady && uiState.options.aiPolishLayout },
+                            set: { uiState.options.aiPolishLayout = $0 }
+                        )
                     )
                     .toggleStyle(.checkbox)
+                    .disabled(!polishReady)
                     Spacer(minLength: DS.Space.xs)
-                    if isLite {
-                        let hasKey = !(KeychainStore.loadAPIKey() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        if !hasKey {
-                            Button(t("前往翻译设置…", "Translation Settings…")) {
-                                onOpenTranslationSettings?()
-                            }
-                            .controlSize(.mini)
+                    if !polishReady, let onOpenTranslationSettings {
+                        Button(t("前往设置…", "Settings…")) {
+                            onOpenTranslationSettings()
                         }
+                        .controlSize(.mini)
                     }
                 }
-                Text(
-                    isLite
-                        ? t("使用已配置的云端接口修复断行与标题", "Fix wraps and headings via configured cloud API")
-                        : t("修复断行、标题层级与表格结构", "Fix line wraps, headings, and table structure")
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                switch polishBackend {
+                case .localGeneralLLM(let modelID):
+                    let display = ModelCatalog.entry(id: modelID)?.localizedName(lang) ?? URL(fileURLWithPath: modelID).lastPathComponent
+                    Text(t("使用本地通用模型（\(display)）修复断行与表格", "Uses local LLM (\(display)) to fix wraps and tables"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .byokAPI:
+                    Text(t("使用已配置的云端接口修复断行与标题", "Uses configured cloud API to fix wraps and headings"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .unavailableSpecialistOnly:
+                    StatusLine(
+                        t("当前仅配专用翻译模型，需通用语言模型（如 Qwen3）或云端接口", "Dedicated MT model selected; choose a general LLM (e.g. Qwen3) or cloud API"),
+                        kind: .warning
+                    )
+                case .unavailableNoAPIKey:
+                    StatusLine(
+                        t("请先在翻译设置填写云端接口密钥以启用排版精修", "Add a cloud API key in Translation Settings to enable layout polish"),
+                        kind: .warning
+                    )
+                }
 
                 Divider()
 
@@ -558,7 +640,7 @@ public struct DocumentConverterWorkbenchView: View {
                 if uiState.options.outputFormat == .epub {
                     Divider()
                     SettingsRow(t("电子书标题", "EPUB title")) {
-                        TextField(t("留空使用原文件名", "Defaults to filename"), text: $uiState.options.epubTitle)
+                        TextField(t("留空自动使用书名（去副本号）", "Auto from filename"), text: $uiState.options.epubTitle)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 240)
                     }
@@ -589,6 +671,73 @@ public struct DocumentConverterWorkbenchView: View {
                             }
                         }
                     }
+
+                    HStack(spacing: DS.Space.s) {
+                        Toggle(
+                            t("自动识别章节与目录", "Auto-detect chapters & TOC"),
+                            isOn: $uiState.options.epubAutoDetectChapters
+                        )
+                        .toggleStyle(.checkbox)
+                        Spacer(minLength: DS.Space.xs)
+                        let hasPreviewable = service.items.contains {
+                            let e = $0.inputURL.pathExtension.lowercased()
+                            return e == "txt" || e == "md" || e == "markdown"
+                        }
+                        Button(t("预览章节…", "Preview Chapters…")) {
+                            uiState.refreshChapterPreview(from: service, lang: lang)
+                            uiState.showChapterPreviewSheet = true
+                        }
+                        .controlSize(.small)
+                        .disabled(!hasPreviewable || !uiState.options.epubAutoDetectChapters)
+                    }
+
+                    if uiState.options.epubAutoDetectChapters {
+                        SettingsRow(t("章节规则", "Chapter rule")) {
+                            Picker("", selection: $uiState.options.epubChapterRule) {
+                                ForEach(ChapterRulePreset.allCases) { rule in
+                                    Text(rule.localizedLabel(lang)).tag(rule)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 170)
+                        }
+                        if uiState.options.epubChapterRule == .custom {
+                            SettingsRow(t("自定义正则", "Custom regex")) {
+                                TextField(#"^第\d+章.*"#, text: $uiState.options.epubCustomChapterRegex)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption.monospaced())
+                                    .frame(width: 240)
+                            }
+                        }
+                        SettingsRow(t("分段方式", "Paragraph mode")) {
+                            Picker("", selection: $uiState.options.epubParagraphMode) {
+                                ForEach(PlainTextParagraphMode.allCases) { mode in
+                                    Text(mode.localizedLabel(lang)).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 230)
+                        }
+                    }
+
+                    Toggle(
+                        t("中文首行缩进 2 字", "CJK first-line indent (2em)"),
+                        isOn: $uiState.options.epubFirstLineIndent
+                    )
+                    .toggleStyle(.checkbox)
+
+                    Toggle(
+                        t("封面自动优化（长边 ≤ 1600px）", "Optimize cover image (≤ 1600px)"),
+                        isOn: $uiState.options.epubOptimizeCover
+                    )
+                    .toggleStyle(.checkbox)
+
+                    Toggle(
+                        t("竖排阅读模式（繁体/古籍）", "Vertical reading layout"),
+                        isOn: $uiState.options.epubVerticalWriting
+                    )
+                    .toggleStyle(.checkbox)
                 }
 
                 Divider()
@@ -666,7 +815,7 @@ public struct DocumentConverterWorkbenchView: View {
 
                 HStack(spacing: DS.Space.s) {
                     if let probe = item.probe {
-                        Text(probe.formattedSummary)
+                        Text(probe.localizedSummary(lang))
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
@@ -774,13 +923,19 @@ public struct DocumentConverterWorkbenchView: View {
                 .controlSize(.regular)
             } else {
                 Button {
+                    var effOpts = uiState.options
+                    if !isPolishBackendAvailable {
+                        effOpts.aiPolishLayout = false
+                    }
+                    uiState.syncExcludedChaptersToOptions()
+                    effOpts.epubExcludedChapterLines = uiState.options.epubExcludedChapterLines
                     let ctx = DocumentConversionRuntimeContext(
                         settings: settings,
                         isLite: isLite,
                         mlxManager: mlxManager,
                         lexiconStore: lexiconStore
                     )
-                    service.startConversion(options: uiState.options, context: ctx, lang: lang, playSound: settings.playSound)
+                    service.startConversion(options: effOpts, context: ctx, lang: lang, playSound: settings.playSound)
                 } label: {
                     Label(t("开始转换", "Start Conversion"), systemImage: "play.fill")
                 }
@@ -816,7 +971,9 @@ public struct DocumentConverterWorkbenchView: View {
             onToggleNode: { stage, enabled in
                 switch stage {
                 case .docPolish:
-                    uiState.options.aiPolishLayout = enabled
+                    if isPolishBackendAvailable || !enabled {
+                        uiState.options.aiPolishLayout = enabled
+                    }
                 case .docTranslate:
                     uiState.options.translateMode = enabled ? .bilingual : .off
                 default:
@@ -829,13 +986,19 @@ public struct DocumentConverterWorkbenchView: View {
                 if service.items.isEmpty {
                     chooseFiles()
                 } else {
+                    var effOpts = uiState.options
+                    if !isPolishBackendAvailable {
+                        effOpts.aiPolishLayout = false
+                    }
+                    uiState.syncExcludedChaptersToOptions()
+                    effOpts.epubExcludedChapterLines = uiState.options.epubExcludedChapterLines
                     let ctx = DocumentConversionRuntimeContext(
                         settings: settings,
                         isLite: isLite,
                         mlxManager: mlxManager,
                         lexiconStore: lexiconStore
                     )
-                    service.startConversion(options: uiState.options, context: ctx, lang: lang, playSound: settings.playSound)
+                    service.startConversion(options: effOpts, context: ctx, lang: lang, playSound: settings.playSound)
                 }
             },
             onStop: { service.cancelAll() }
@@ -903,6 +1066,140 @@ public struct DocumentConverterWorkbenchView: View {
         if panel.runModal() == .OK, let url = panel.url {
             uiState.options.epubCoverPath = url.path
         }
+    }
+
+    // MARK: - Chapter Preview Sheet
+
+    private var chapterPreviewSheet: some View {
+        VStack(alignment: .leading, spacing: DS.Space.m) {
+            HStack(alignment: .center, spacing: DS.Space.m) {
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text(t("章节结构预览", "Chapter Structure Preview"))
+                        .font(.headline)
+                    let activeCount = uiState.previewChapters.filter { !uiState.excludedChapterLines.contains($0.id) }.count
+                    Text(
+                        uiState.previewSourceFilename.isEmpty
+                            ? t("未选择文本文件", "No text file selected")
+                            : t(
+                                "\(uiState.previewSourceFilename) · \(uiState.previewDetectedEncoding) · 已选 \(activeCount)/\(uiState.previewChapters.count) 章",
+                                "\(uiState.previewSourceFilename) · \(uiState.previewDetectedEncoding) · \(activeCount)/\(uiState.previewChapters.count) chapters"
+                            )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer()
+                Button(t("完成", "Done")) {
+                    uiState.syncExcludedChaptersToOptions()
+                    uiState.showChapterPreviewSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: DS.Space.m) {
+                Picker(t("规则", "Rule"), selection: $uiState.options.epubChapterRule) {
+                    ForEach(ChapterRulePreset.allCases) { rule in
+                        Text(rule.localizedLabel(lang)).tag(rule)
+                    }
+                }
+                .frame(width: 190)
+                .onChange(of: uiState.options.epubChapterRule) { _, _ in
+                    uiState.excludedChapterLines.removeAll()
+                    uiState.refreshChapterPreview(from: service, lang: lang)
+                }
+
+                if uiState.options.epubChapterRule == .custom {
+                    TextField(#"^第\d+章.*"#, text: $uiState.options.epubCustomChapterRegex)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospaced())
+                    Button(t("重算", "Apply")) {
+                        uiState.excludedChapterLines.removeAll()
+                        uiState.refreshChapterPreview(from: service, lang: lang)
+                    }
+                    .controlSize(.small)
+                }
+
+                Spacer()
+
+                if !uiState.excludedChapterLines.isEmpty {
+                    Button(t("恢复全部", "Restore All")) {
+                        uiState.excludedChapterLines.removeAll()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Divider()
+
+            if let err = uiState.previewError {
+                StatusLine(err, kind: .warning)
+                Spacer()
+            } else if uiState.previewChapters.isEmpty {
+                VStack(spacing: DS.Space.s) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text(t("当前规则未识别到章节标题，可尝试切换规则或自定义正则", "No chapters matched. Try another rule or custom regex."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: DS.Space.xs) {
+                        ForEach(uiState.previewChapters) { chapter in
+                            let included = !uiState.excludedChapterLines.contains(chapter.id)
+                            HStack(spacing: DS.Space.s) {
+                                Toggle("", isOn: Binding(
+                                    get: { included },
+                                    set: { keep in
+                                        if keep {
+                                            uiState.excludedChapterLines.remove(chapter.id)
+                                        } else {
+                                            uiState.excludedChapterLines.insert(chapter.id)
+                                        }
+                                    }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .labelsHidden()
+
+                                Text("L\(chapter.lineNumber)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 52, alignment: .trailing)
+
+                                Text(chapter.title)
+                                    .font(chapter.level == 1 && uiState.previewHasVolumes ? .callout.weight(.bold) : .callout.weight(.medium))
+                                    .foregroundStyle(included ? .primary : .secondary)
+                                    .strikethrough(!included)
+                                    .lineLimit(1)
+                                    .padding(.leading, chapter.level > 1 ? DS.Space.l : 0)
+
+                                Spacer(minLength: DS.Space.s)
+
+                                Text(chapter.previewSnippet)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 200, alignment: .trailing)
+                            }
+                            .padding(.horizontal, DS.Space.s)
+                            .padding(.vertical, DS.Space.xs)
+                            .background(
+                                Color.primary.opacity(included ? DS.Surface.fill : 0),
+                                in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous)
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .macOSScrollGutter(leading: DS.Space.xs, bottom: DS.Space.s)
+            }
+        }
+        .padding(DS.Space.l)
+        .frame(width: 620, height: 480)
     }
 
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {

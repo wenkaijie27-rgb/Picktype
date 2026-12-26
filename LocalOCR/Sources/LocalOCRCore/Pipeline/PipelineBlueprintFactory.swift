@@ -337,6 +337,24 @@ public enum PipelineBlueprintFactory {
     ) -> PipelineBlueprint {
         let activeLang = lang ?? settings.appLanguage
         let translateOn = options.translateMode != .off
+        let hasAPIKey = !(KeychainStore.loadAPIKey() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let polishBackend = DocumentMarkdownPipeline.resolvePolishBackend(
+            settings: settings,
+            isLite: isLite,
+            hasAPIKey: hasAPIKey
+        )
+        let (polishReady, polishLabel): (Bool, String) = {
+            switch polishBackend {
+            case .localGeneralLLM(let modelID):
+                return (true, modelName(for: .translateLocal, modelID: modelID, lang: activeLang))
+            case .byokAPI(let model):
+                return (true, model.isEmpty ? L10n.t("云端接口", "Cloud API", activeLang) : model)
+            case .unavailableSpecialistOnly:
+                return (false, L10n.t("需通用模型", "Needs general LLM", activeLang))
+            case .unavailableNoAPIKey:
+                return (false, L10n.t("需配置密钥", "Needs API key", activeLang))
+            }
+        }()
 
         let nodes: [PipelineNodeSpec] = [
             PipelineNodeSpec(
@@ -357,15 +375,15 @@ public enum PipelineBlueprintFactory {
                 id: .docPolish,
                 titleZh: "排版精修", titleEn: "Layout Polish",
                 summaryZh: "修复断行、层级与表格格式", summaryEn: "Clean line wraps & headings",
-                detailZh: "调用语言模型清理扫描件或网页转换后的多余换行、错乱标题和表格。",
-                detailEn: "Uses a language model to fix broken paragraphs, headings, and messy tables.",
+                detailZh: "调用通用语言模型或云端接口清理扫描件和网页的多余换行、错乱标题和表格。",
+                detailEn: "Uses a general LLM or cloud API to fix broken paragraphs, headings, and messy tables.",
                 bypassEffectZh: "直接保留原始解析结构。", bypassEffectEn: "Keeps raw parsed Markdown structure.",
                 systemImage: "sparkles",
                 category: .model,
                 isOptional: true,
-                engineLabel: isLite ? L10n.t("云端接口", "Cloud API", activeLang) : L10n.t("本地/云端精修", "Local / Cloud", activeLang),
-                isReady: true,
-                isEnabled: options.aiPolishLayout
+                engineLabel: polishLabel,
+                isReady: polishReady,
+                isEnabled: options.aiPolishLayout && polishReady
             ),
             PipelineNodeSpec(
                 id: .docTranslate,

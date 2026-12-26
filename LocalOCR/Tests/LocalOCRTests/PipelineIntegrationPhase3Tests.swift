@@ -60,6 +60,12 @@ struct PipelineIntegrationPhase3Tests {
         var docOpts = DocumentConversionOptions()
         docOpts.aiPolishLayout = true
         docOpts.translateMode = .bilingual
+        // Specialist MT model (default HY-MT1.5) must gate off AI layout polish
+        let docBPBlocked = PipelineBlueprintFactory.documentConvert(settings: settings, options: docOpts, isLite: false, pandocReady: true, typstReady: false)
+        #expect(docBPBlocked.isStageEnabled(.docPolish) == false)
+        #expect(docBPBlocked.isStageEnabled(.docTranslate) == true)
+        // General instruction LLM unlocks AI layout polish
+        settings.selectedProofreadModel = "mlx-community/Qwen3-4B-4bit"
         let docBP = PipelineBlueprintFactory.documentConvert(settings: settings, options: docOpts, isLite: false, pandocReady: true, typstReady: false)
         #expect(docBP.isStageEnabled(.docPolish) == true)
         #expect(docBP.isStageEnabled(.docTranslate) == true)

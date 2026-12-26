@@ -25,6 +25,9 @@ DATA = {
     # Internal backend stage keyword matchers (BatchOCRManager.resolveStageID / SubtitleManager VAD check)
     "解包", "准备", "排队", "气泡", "版面", "文字区域", "小字", "补读",
     "擦字", "补画", "合成", "翻译", "精翻", "导出", "打包", "已完成", "人声",
+    # Internal CJK traditional vs simplified language-detection character sets (PlainTextBookStructurer)
+    "們這來個說時會為經學國發實與點動還開關書語體寫畫見現長門問間體總結",
+    "们这来个说时会为经学国发实与点动还开关书语体写画见现长门问间体总结",
 }
 
 
