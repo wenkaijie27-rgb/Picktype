@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 import Observation
 
@@ -22,6 +23,36 @@ public enum MediaOutputContainer: String, CaseIterable, Identifiable, Codable, S
         self == .gif || self == .webp
     }
 
+    public var supportedVideoEncoders: [MediaVideoEncoder] {
+        switch self {
+        case .mp4: [.autoHardware, .hevcHardware, .cpuX264, .cpuX265, .cpuAV1, .streamCopy]
+        case .mov: [.autoHardware, .hevcHardware, .proResHardware, .cpuX264, .cpuX265, .streamCopy]
+        case .mkv: [.autoHardware, .hevcHardware, .cpuX264, .cpuX265, .cpuAV1, .vp9, .streamCopy]
+        case .webm: [.vp9, .cpuAV1, .streamCopy]
+        case .gif, .webp, .m4a, .mp3, .flac, .wav, .opus, .ogg: [.none]
+        }
+    }
+
+    public var supportedAudioCodecs: [MediaAudioCodec] {
+        switch self {
+        case .mp4: [.aac, .mp3, .opus, .copy, .none]
+        case .mov: [.aac, .pcm, .copy, .none]
+        case .mkv: [.aac, .opus, .flac, .mp3, .vorbis, .pcm, .copy, .none]
+        case .webm: [.opus, .vorbis, .copy, .none]
+        case .m4a: [.aac, .copy]
+        case .mp3: [.mp3]
+        case .flac: [.flac]
+        case .wav: [.pcm]
+        case .opus: [.opus]
+        case .ogg: [.vorbis, .opus]
+        case .gif, .webp: [.none]
+        }
+    }
+
+    public var supportsCoverArt: Bool {
+        self == .mp3 || self == .m4a || self == .flac
+    }
+
     public func localizedLabel(_ lang: AppLanguage) -> String {
         switch self {
         case .mp4: "MP4"
@@ -43,9 +74,11 @@ public enum MediaOutputContainer: String, CaseIterable, Identifiable, Codable, S
 public enum MediaVideoEncoder: String, CaseIterable, Identifiable, Codable, Sendable {
     case autoHardware
     case hevcHardware
+    case proResHardware
     case cpuX264
     case cpuX265
     case cpuAV1
+    case vp9
     case streamCopy
     case none
 
@@ -55,9 +88,11 @@ public enum MediaVideoEncoder: String, CaseIterable, Identifiable, Codable, Send
         switch self {
         case .autoHardware: L10n.t("H.264 硬件加速", "H.264 Hardware", lang)
         case .hevcHardware: L10n.t("H.265 硬件加速", "HEVC Hardware", lang)
+        case .proResHardware: L10n.t("Apple ProRes 422", "Apple ProRes 422", lang)
         case .cpuX264: L10n.t("H.264 软件编码", "H.264 Software (x264)", lang)
         case .cpuX265: L10n.t("H.265 软件编码", "HEVC Software (x265)", lang)
         case .cpuAV1: L10n.t("AV1 软件编码", "AV1 Software (SVT-AV1)", lang)
+        case .vp9: L10n.t("VP9 (WebM)", "VP9 (WebM)", lang)
         case .streamCopy: L10n.t("直接复制（不重编码）", "Stream Copy (Remux)", lang)
         case .none: L10n.t("无视频", "No Video", lang)
         }
@@ -68,6 +103,7 @@ public enum MediaQualityMode: String, CaseIterable, Identifiable, Codable, Senda
     case crf
     case vbr
     case cbr
+    case targetSize
 
     public var id: String { rawValue }
 
@@ -76,6 +112,48 @@ public enum MediaQualityMode: String, CaseIterable, Identifiable, Codable, Senda
         case .crf: L10n.t("恒定画质", "Constant Quality (CRF)", lang)
         case .vbr: L10n.t("动态码率 (VBR)", "Variable Bitrate (VBR)", lang)
         case .cbr: L10n.t("固定码率 (CBR)", "Constant Bitrate (CBR)", lang)
+        case .targetSize: L10n.t("按目标体积", "Target Size", lang)
+        }
+    }
+}
+
+public enum MediaSubtitleStrategy: String, CaseIterable, Identifiable, Codable, Sendable {
+    case preserve
+    case strip
+
+    public var id: String { rawValue }
+
+    public func localizedLabel(_ lang: AppLanguage) -> String {
+        switch self {
+        case .preserve: L10n.t("保留兼容字幕", "Keep Compatible", lang)
+        case .strip: L10n.t("移除字幕轨", "Strip Subtitles", lang)
+        }
+    }
+}
+
+public enum MediaVideoRotation: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case none = 0
+    case cw90 = 90
+    case r180 = 180
+    case ccw90 = 270
+
+    public var id: Int { rawValue }
+
+    public var ffmpegFilter: String? {
+        switch self {
+        case .none: nil
+        case .cw90: "transpose=1"
+        case .r180: "transpose=2,transpose=2"
+        case .ccw90: "transpose=2"
+        }
+    }
+
+    public func localizedLabel(_ lang: AppLanguage) -> String {
+        switch self {
+        case .none: L10n.t("不旋转", "None", lang)
+        case .cw90: L10n.t("顺时针 90°", "90° CW", lang)
+        case .r180: "180°"
+        case .ccw90: L10n.t("逆时针 90°", "90° CCW", lang)
         }
     }
 }
@@ -134,7 +212,7 @@ public enum MediaFrameRatePreset: String, CaseIterable, Identifiable, Codable, S
 }
 
 public enum MediaAudioCodec: String, CaseIterable, Identifiable, Codable, Sendable {
-    case aac, mp3, flac, opus, pcm, copy, none
+    case aac, mp3, flac, opus, vorbis, pcm, copy, none
 
     public var id: String { rawValue }
 
@@ -144,6 +222,7 @@ public enum MediaAudioCodec: String, CaseIterable, Identifiable, Codable, Sendab
         case .mp3: "MP3"
         case .flac: L10n.t("FLAC 无损", "FLAC", lang)
         case .opus: "Opus"
+        case .vorbis: "Vorbis (OGG)"
         case .pcm: "PCM (WAV)"
         case .copy: L10n.t("直接复制音轨", "Copy Audio", lang)
         case .none: L10n.t("静音（去音轨）", "Mute / Strip Audio", lang)
@@ -157,12 +236,20 @@ public struct MediaConversionOptions: Codable, Equatable, Sendable {
     public var qualityMode: MediaQualityMode = .crf
     public var crfValue: Int = 23
     public var videoBitrateMbps: Double = 6.0
+    public var targetSizeMB: Double = 25.0
     public var resolution: MediaResolutionPreset = .original
     public var customWidth: Int = 1920
     public var customHeight: Int = 1080
+    public var avoidUpscaling: Bool = true
+    public var videoRotation: MediaVideoRotation = .none
+    public var flipHorizontal: Bool = false
     public var frameRate: MediaFrameRatePreset = .original
     public var hdrToSDR: Bool = false
     public var stripAudio: Bool = false
+    public var preserveAllAudioTracks: Bool = true
+    public var preserveChapters: Bool = true
+    public var preserveCoverArt: Bool = true
+    public var subtitleStrategy: MediaSubtitleStrategy = .preserve
     public var trimStartSeconds: Double? = nil
     public var trimEndSeconds: Double? = nil
     public var audioCodec: MediaAudioCodec = .aac
@@ -170,10 +257,63 @@ public struct MediaConversionOptions: Codable, Equatable, Sendable {
     public var audioSampleRate: Int = 0
     public var audioChannels: Int = 0
     public var loudnessNormalize: Bool = false
+    public var loudnessTwoPass: Bool = false
+    public var voiceDenoise: Bool = false
+    public var gifColors: Int = 256
+    public var gifLoopCount: Int = 0
+    public var webpQuality: Int = 75
+    public var maxConcurrency: Int = 1
     public var outputDirectory: String = ""
     public var sendToSubtitlesAfterConvert: Bool = false
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case container, videoEncoder, qualityMode, crfValue, videoBitrateMbps, targetSizeMB
+        case resolution, customWidth, customHeight, avoidUpscaling, videoRotation, flipHorizontal
+        case frameRate, hdrToSDR, stripAudio, preserveAllAudioTracks, preserveChapters, preserveCoverArt
+        case subtitleStrategy, trimStartSeconds, trimEndSeconds, audioCodec, audioBitrateKbps
+        case audioSampleRate, audioChannels, loudnessNormalize, loudnessTwoPass, voiceDenoise
+        case gifColors, gifLoopCount, webpQuality, maxConcurrency, outputDirectory, sendToSubtitlesAfterConvert
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        container = try c.decodeIfPresent(MediaOutputContainer.self, forKey: .container) ?? .mp4
+        videoEncoder = try c.decodeIfPresent(MediaVideoEncoder.self, forKey: .videoEncoder) ?? .autoHardware
+        qualityMode = try c.decodeIfPresent(MediaQualityMode.self, forKey: .qualityMode) ?? .crf
+        crfValue = try c.decodeIfPresent(Int.self, forKey: .crfValue) ?? 23
+        videoBitrateMbps = try c.decodeIfPresent(Double.self, forKey: .videoBitrateMbps) ?? 6.0
+        targetSizeMB = try c.decodeIfPresent(Double.self, forKey: .targetSizeMB) ?? 25.0
+        resolution = try c.decodeIfPresent(MediaResolutionPreset.self, forKey: .resolution) ?? .original
+        customWidth = try c.decodeIfPresent(Int.self, forKey: .customWidth) ?? 1920
+        customHeight = try c.decodeIfPresent(Int.self, forKey: .customHeight) ?? 1080
+        avoidUpscaling = try c.decodeIfPresent(Bool.self, forKey: .avoidUpscaling) ?? true
+        videoRotation = try c.decodeIfPresent(MediaVideoRotation.self, forKey: .videoRotation) ?? .none
+        flipHorizontal = try c.decodeIfPresent(Bool.self, forKey: .flipHorizontal) ?? false
+        frameRate = try c.decodeIfPresent(MediaFrameRatePreset.self, forKey: .frameRate) ?? .original
+        hdrToSDR = try c.decodeIfPresent(Bool.self, forKey: .hdrToSDR) ?? false
+        stripAudio = try c.decodeIfPresent(Bool.self, forKey: .stripAudio) ?? false
+        preserveAllAudioTracks = try c.decodeIfPresent(Bool.self, forKey: .preserveAllAudioTracks) ?? true
+        preserveChapters = try c.decodeIfPresent(Bool.self, forKey: .preserveChapters) ?? true
+        preserveCoverArt = try c.decodeIfPresent(Bool.self, forKey: .preserveCoverArt) ?? true
+        subtitleStrategy = try c.decodeIfPresent(MediaSubtitleStrategy.self, forKey: .subtitleStrategy) ?? .preserve
+        trimStartSeconds = try c.decodeIfPresent(Double.self, forKey: .trimStartSeconds)
+        trimEndSeconds = try c.decodeIfPresent(Double.self, forKey: .trimEndSeconds)
+        audioCodec = try c.decodeIfPresent(MediaAudioCodec.self, forKey: .audioCodec) ?? .aac
+        audioBitrateKbps = try c.decodeIfPresent(Int.self, forKey: .audioBitrateKbps) ?? 192
+        audioSampleRate = try c.decodeIfPresent(Int.self, forKey: .audioSampleRate) ?? 0
+        audioChannels = try c.decodeIfPresent(Int.self, forKey: .audioChannels) ?? 0
+        loudnessNormalize = try c.decodeIfPresent(Bool.self, forKey: .loudnessNormalize) ?? false
+        loudnessTwoPass = try c.decodeIfPresent(Bool.self, forKey: .loudnessTwoPass) ?? false
+        voiceDenoise = try c.decodeIfPresent(Bool.self, forKey: .voiceDenoise) ?? false
+        gifColors = try c.decodeIfPresent(Int.self, forKey: .gifColors) ?? 256
+        gifLoopCount = try c.decodeIfPresent(Int.self, forKey: .gifLoopCount) ?? 0
+        webpQuality = try c.decodeIfPresent(Int.self, forKey: .webpQuality) ?? 75
+        maxConcurrency = try c.decodeIfPresent(Int.self, forKey: .maxConcurrency) ?? 1
+        outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? ""
+        sendToSubtitlesAfterConvert = try c.decodeIfPresent(Bool.self, forKey: .sendToSubtitlesAfterConvert) ?? false
+    }
 }
 
 public struct MediaConversionPreset: Identifiable, Codable, Equatable, Sendable {
@@ -256,6 +396,28 @@ public struct MediaConversionPreset: Identifiable, Codable, Equatable, Sendable 
                 $0.resolution = .p720
                 $0.frameRate = .fps15
             },
+            make("wechat-25mb", zh: "轻享压缩 ≤25MB", en: "Compact ≤25MB", "paperplane.fill") {
+                $0.container = .mp4
+                $0.videoEncoder = .hevcHardware
+                $0.qualityMode = .targetSize
+                $0.targetSizeMB = 25.0
+                $0.audioCodec = .aac
+                $0.audioBitrateKbps = 128
+            },
+            make("prores-proxy", zh: "ProRes 剪辑代理", en: "ProRes 422", "film.stack") {
+                $0.container = .mov
+                $0.videoEncoder = .proResHardware
+                $0.audioCodec = .pcm
+            },
+            make("voice-clean", zh: "人声降噪增强", en: "Voice Clean", "mic.badge.plus") {
+                $0.container = .m4a
+                $0.videoEncoder = .none
+                $0.audioCodec = .aac
+                $0.audioBitrateKbps = 96
+                $0.audioChannels = 1
+                $0.voiceDenoise = true
+                $0.loudnessNormalize = true
+            },
         ]
     }()
 }
@@ -271,26 +433,91 @@ public struct MediaProbeInfo: Equatable, Sendable {
     public var height: Int?
     public var fps: Double?
     public var isHDR: Bool
+    public var bitDepth: Int = 8
     public var audioCodec: String?
     public var audioSampleRate: Int?
     public var audioChannels: Int?
     public var bitRate: Int64?
+    public var audioTrackCount: Int = 0
+    public var audioTrackSummaries: [String] = []
+    public var subtitleTrackCount: Int = 0
+    public var subtitleCodecs: [String] = []
+    public var hasAttachedPic: Bool = false
+    public var chapterCount: Int = 0
+
+    public init(
+        durationSeconds: Double,
+        fileSizeBytes: Int64,
+        containerName: String,
+        videoCodec: String? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        fps: Double? = nil,
+        isHDR: Bool = false,
+        bitDepth: Int = 8,
+        audioCodec: String? = nil,
+        audioSampleRate: Int? = nil,
+        audioChannels: Int? = nil,
+        bitRate: Int64? = nil,
+        audioTrackCount: Int = 0,
+        audioTrackSummaries: [String] = [],
+        subtitleTrackCount: Int = 0,
+        subtitleCodecs: [String] = [],
+        hasAttachedPic: Bool = false,
+        chapterCount: Int = 0
+    ) {
+        self.durationSeconds = durationSeconds
+        self.fileSizeBytes = fileSizeBytes
+        self.containerName = containerName
+        self.videoCodec = videoCodec
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.isHDR = isHDR
+        self.bitDepth = bitDepth
+        self.audioCodec = audioCodec
+        self.audioSampleRate = audioSampleRate
+        self.audioChannels = audioChannels
+        self.bitRate = bitRate
+        self.audioTrackCount = audioTrackCount
+        self.audioTrackSummaries = audioTrackSummaries
+        self.subtitleTrackCount = subtitleTrackCount
+        self.subtitleCodecs = subtitleCodecs
+        self.hasAttachedPic = hasAttachedPic
+        self.chapterCount = chapterCount
+    }
 
     public var hasVideo: Bool { videoCodec != nil && (width ?? 0) > 0 }
 
     public var formattedSummary: String {
+        localizedSummary(.zhHans)
+    }
+
+    public func localizedSummary(_ lang: AppLanguage) -> String {
         var parts: [String] = []
         if let vc = videoCodec {
             var vPart = vc.uppercased()
             if let w = width, let h = height { vPart += " \(w)×\(h)" }
             if let f = fps, f > 0 { vPart += String(format: " %.0ffps", f) }
+            if bitDepth >= 10 { vPart += " \(bitDepth)-bit" }
             if isHDR { vPart += " HDR" }
             parts.append(vPart)
         }
-        if let ac = audioCodec {
+        if audioTrackCount > 1 {
+            parts.append(L10n.t("\(audioTrackCount) 音轨", "\(audioTrackCount) audio", lang))
+        } else if let ac = audioCodec {
             var aPart = ac.uppercased()
             if let sr = audioSampleRate, sr > 0 { aPart += " \(sr / 1000)kHz" }
             parts.append(aPart)
+        }
+        if subtitleTrackCount > 0 {
+            parts.append(L10n.t("\(subtitleTrackCount) 字幕", "\(subtitleTrackCount) subs", lang))
+        }
+        if hasAttachedPic && !hasVideo {
+            parts.append(L10n.t("含封面", "Cover", lang))
+        }
+        if chapterCount > 0 {
+            parts.append(L10n.t("\(chapterCount) 章节", "\(chapterCount) ch", lang))
         }
         if durationSeconds > 0 {
             parts.append(Self.formatDuration(durationSeconds))
@@ -342,19 +569,22 @@ public struct MediaConversionItem: Identifiable, Equatable, Sendable {
     public var probe: MediaProbeInfo?
     public var status: MediaConversionItemStatus
     public var outputURL: URL?
+    public var thumbnailImageData: Data?
 
     public init(
         id: UUID = UUID(),
         inputURL: URL,
         probe: MediaProbeInfo? = nil,
         status: MediaConversionItemStatus = .queued,
-        outputURL: URL? = nil
+        outputURL: URL? = nil,
+        thumbnailImageData: Data? = nil
     ) {
         self.id = id
         self.inputURL = inputURL
         self.probe = probe
         self.status = status
         self.outputURL = outputURL
+        self.thumbnailImageData = thumbnailImageData
     }
 }
 
@@ -368,6 +598,10 @@ public final class MediaConverterService {
         "mp3", "m4a", "wav", "flac", "aac", "ogg", "opus", "wma", "aiff", "caf"
     ]
 
+    public nonisolated static let textSubtitleCodecs: Set<String> = [
+        "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"
+    ]
+
     private static let customPresetsDefaultsKey = "localocr.mediaCustomPresets"
 
     public private(set) var items: [MediaConversionItem] = []
@@ -375,12 +609,13 @@ public final class MediaConverterService {
     public private(set) var ffmpegPath: String?
     public private(set) var ffprobePath: String?
     public private(set) var availableEncoders: Set<String> = []
+    public private(set) var availableFilters: Set<String> = []
     public private(set) var customPresets: [MediaConversionPreset] = []
     public var onCompletedItem: ((URL) -> Void)?
     public var telemetry: PipelineTelemetryStore?
 
     private var runTask: Task<Void, Never>?
-    private var activeProcess: Process?
+    private var activeProcesses: [UUID: Process] = [:]
     private var cancelledItemIDs: Set<UUID> = []
     private let defaults: UserDefaults
 
@@ -402,13 +637,131 @@ public final class MediaConverterService {
         if let ff {
             Task.detached(priority: .utility) {
                 let encs = Self.detectAvailableEncoders(ffmpegPath: ff)
+                let flts = Self.detectAvailableFilters(ffmpegPath: ff)
                 await MainActor.run { [weak self] in
                     self?.availableEncoders = encs
+                    self?.availableFilters = flts
                 }
             }
         } else {
             self.availableEncoders = []
+            self.availableFilters = []
         }
+    }
+
+    public nonisolated static func sanitizeOptions(_ options: MediaConversionOptions) -> MediaConversionOptions {
+        var opt = options
+        let validEncoders = opt.container.supportedVideoEncoders
+        if !validEncoders.contains(opt.videoEncoder) {
+            opt.videoEncoder = validEncoders.first ?? .none
+        }
+        let validAudio = opt.container.supportedAudioCodecs
+        if !validAudio.contains(opt.audioCodec) {
+            opt.audioCodec = validAudio.first ?? .none
+        }
+        if opt.container.isAnimatedImage {
+            opt.stripAudio = true
+            opt.audioCodec = .none
+        }
+        if opt.container.isAudioOnly {
+            opt.stripAudio = false
+        }
+        opt.maxConcurrency = max(1, min(2, opt.maxConcurrency))
+        opt.gifColors = [64, 128, 256].contains(opt.gifColors) ? opt.gifColors : 256
+        opt.webpQuality = max(50, min(95, opt.webpQuality))
+        return opt
+    }
+
+    public nonisolated static func computeTargetVideoBitrateKbps(
+        targetSizeMB: Double,
+        durationSeconds: Double,
+        audioBitrateKbps: Int,
+        stripAudio: Bool
+    ) -> Int {
+        let safeDur = max(1.0, durationSeconds)
+        let safeMB = max(0.5, targetSizeMB)
+        let totalBits = safeMB * 0.96 * 8.0 * 1024.0 * 1024.0
+        let audioBits = stripAudio ? 0.0 : Double(max(32, audioBitrateKbps)) * 1000.0 * safeDur
+        let videoBitsPerSec = (totalBits - audioBits) / safeDur
+        let kbps = Int((videoBitsPerSec / 1000.0).rounded())
+        return max(250, min(80_000, kbps))
+    }
+
+    public nonisolated static func friendlyErrorMessage(
+        stderrTail: String,
+        exitCode: Int32,
+        lang: AppLanguage
+    ) -> String {
+        let low = stderrTail.lowercased()
+        if low.contains("moov atom not found") || low.contains("invalid data found") {
+            return L10n.t("无法读取媒体文件：文件可能已损坏或不完整", "Cannot read media: file may be corrupted or incomplete", lang)
+        }
+        if low.contains("unknown encoder") || low.contains("encoder") && low.contains("not found") {
+            return L10n.t("当前系统 FFmpeg 缺少所需编码器，请尝试更换编码格式", "Installed FFmpeg lacks the selected encoder; try another codec", lang)
+        }
+        if low.contains("subtitle encoding") || low.contains("could not find tag for codec") {
+            return L10n.t("字幕或流格式与目标容器不兼容，可改为「移除字幕轨」后重试", "Subtitle or stream format incompatible with container; try stripping subtitles", lang)
+        }
+        if low.contains("no space left") || low.contains("not enough space") {
+            return L10n.t("磁盘空间不足，请清理空间或更换输出目录", "Not enough disk space for output file", lang)
+        }
+        if low.contains("permission denied") {
+            return L10n.t("没有写入权限，请选择其他输出目录", "Permission denied; choose another output folder", lang)
+        }
+        if low.contains("no such file") {
+            return L10n.t("找不到源文件，可能已被移动或删除", "Source file not found; it may have been moved or deleted", lang)
+        }
+        let cleaned = stderrTail.replacingOccurrences(of: #"0x[0-9a-fA-F]+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty {
+            return L10n.t("转码失败（退出码 \(exitCode)）", "Conversion failed (exit \(exitCode))", lang)
+        }
+        return String(cleaned.prefix(160))
+    }
+
+    public nonisolated static func preflightWarnings(
+        items: [MediaConversionItem],
+        options: MediaConversionOptions,
+        lang: AppLanguage
+    ) -> [String] {
+        var warnings: [String] = []
+        let opts = sanitizeOptions(options)
+
+        if opts.videoEncoder == .streamCopy && (opts.trimStartSeconds != nil || opts.trimEndSeconds != nil) {
+            warnings.append(L10n.t(
+                "无损换壳裁剪会对齐关键帧，起止时间可能偏移 1–2 秒",
+                "Stream-copy trim snaps to keyframes and may shift by 1–2s",
+                lang
+            ))
+        }
+        if let targetH = opts.resolution.maxHeight, opts.avoidUpscaling,
+           items.contains(where: { guard let p = $0.probe, let w = p.width, let h = p.height else { return false }; return min(w, h) < targetH }) {
+            warnings.append(L10n.t(
+                "部分视频低于目标分辨率，将自动保持原尺寸避免模糊",
+                "Some clips are smaller than target resolution and won't be upscaled",
+                lang
+            ))
+        }
+        if opts.subtitleStrategy == .preserve && (opts.container == .mp4 || opts.container == .mov) {
+            let hasBitmapSubs = items.contains { item in
+                (item.probe?.subtitleCodecs ?? []).contains { !textSubtitleCodecs.contains($0.lowercased()) }
+            }
+            if hasBitmapSubs {
+                warnings.append(L10n.t(
+                    "部分 MKV 位图字幕无法封入 MP4/MOV，将自动跳过",
+                    "Bitmap subtitles cannot be muxed into MP4/MOV and will be skipped",
+                    lang
+                ))
+            }
+        }
+        if !opts.container.isAudioOnly && !opts.container.isAnimatedImage && !items.isEmpty && items.allSatisfy({ $0.probe != nil && $0.probe?.hasVideo == false }) {
+            warnings.append(L10n.t(
+                "队列中仅含纯音频文件，建议切换为 M4A / FLAC / MP3",
+                "Queue contains audio-only files; consider M4A / FLAC / MP3",
+                lang
+            ))
+        }
+        return warnings
     }
 
     // MARK: - Pure Helpers (Unit-Testable)
@@ -466,6 +819,7 @@ public final class MediaConverterService {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let format = root["format"] as? [String: Any] ?? [:]
         let streams = root["streams"] as? [[String: Any]] ?? []
+        let chapters = root["chapters"] as? [[String: Any]] ?? []
 
         let duration = (format["duration"] as? String).flatMap(Double.init)
             ?? (format["duration"] as? Double)
@@ -479,26 +833,68 @@ public final class MediaConverterService {
         var height: Int?
         var fps: Double?
         var isHDR = false
+        var bitDepth = 8
+        var hasAttachedPic = false
+
         var audioCodec: String?
         var audioSampleRate: Int?
         var audioChannels: Int?
+        var audioTrackCount = 0
+        var audioTrackSummaries: [String] = []
+
+        var subtitleTrackCount = 0
+        var subtitleCodecs: [String] = []
 
         for stream in streams {
             let type = (stream["codec_type"] as? String) ?? ""
-            if type == "video", videoCodec == nil {
-                videoCodec = stream["codec_name"] as? String
-                width = stream["width"] as? Int
-                height = stream["height"] as? Int
-                fps = parseFPS(stream["avg_frame_rate"] as? String) ?? parseFPS(stream["r_frame_rate"] as? String)
-                let transfer = ((stream["color_transfer"] as? String) ?? "").lowercased()
-                let primaries = ((stream["color_primaries"] as? String) ?? "").lowercased()
-                if transfer.contains("smpte2084") || transfer.contains("arib-std-b67") || primaries.contains("bt2020") {
-                    isHDR = true
+            let disposition = stream["disposition"] as? [String: Any] ?? [:]
+            let isCover = (disposition["attached_pic"] as? Int) == 1
+            if type == "video" {
+                if isCover {
+                    hasAttachedPic = true
+                    continue
                 }
-            } else if type == "audio", audioCodec == nil {
-                audioCodec = stream["codec_name"] as? String
-                audioSampleRate = (stream["sample_rate"] as? String).flatMap(Int.init) ?? (stream["sample_rate"] as? Int)
-                audioChannels = stream["channels"] as? Int
+                if videoCodec == nil {
+                    videoCodec = stream["codec_name"] as? String
+                    width = stream["width"] as? Int
+                    height = stream["height"] as? Int
+                    fps = parseFPS(stream["avg_frame_rate"] as? String) ?? parseFPS(stream["r_frame_rate"] as? String)
+                    let transfer = ((stream["color_transfer"] as? String) ?? "").lowercased()
+                    let primaries = ((stream["color_primaries"] as? String) ?? "").lowercased()
+                    if transfer.contains("smpte2084") || transfer.contains("arib-std-b67") || primaries.contains("bt2020") {
+                        isHDR = true
+                    }
+                    let pixFmt = ((stream["pix_fmt"] as? String) ?? "").lowercased()
+                    let bitsRaw = (stream["bits_per_raw_sample"] as? String).flatMap(Int.init)
+                        ?? (stream["bits_per_raw_sample"] as? Int)
+                        ?? 0
+                    if bitsRaw >= 10 || pixFmt.contains("10le") || pixFmt.contains("10be") || pixFmt.contains("p010") {
+                        bitDepth = 10
+                    } else if bitsRaw >= 12 || pixFmt.contains("12le") {
+                        bitDepth = 12
+                    }
+                }
+            } else if type == "audio" {
+                audioTrackCount += 1
+                let codec = (stream["codec_name"] as? String) ?? "audio"
+                let ch = (stream["channels"] as? Int) ?? 0
+                let tags = stream["tags"] as? [String: Any] ?? [:]
+                let langTag = (tags["language"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var summary = codec.uppercased()
+                if ch > 0 { summary += " \(ch)ch" }
+                if !langTag.isEmpty && langTag != "und" { summary += " (\(langTag))" }
+                audioTrackSummaries.append(summary)
+
+                if audioCodec == nil {
+                    audioCodec = stream["codec_name"] as? String
+                    audioSampleRate = (stream["sample_rate"] as? String).flatMap(Int.init) ?? (stream["sample_rate"] as? Int)
+                    audioChannels = stream["channels"] as? Int
+                }
+            } else if type == "subtitle" {
+                subtitleTrackCount += 1
+                if let subCodec = stream["codec_name"] as? String, !subCodec.isEmpty {
+                    subtitleCodecs.append(subCodec.lowercased())
+                }
             }
         }
 
@@ -511,10 +907,17 @@ public final class MediaConverterService {
             height: height,
             fps: fps,
             isHDR: isHDR,
+            bitDepth: bitDepth,
             audioCodec: audioCodec,
             audioSampleRate: audioSampleRate,
             audioChannels: audioChannels,
-            bitRate: bitRate
+            bitRate: bitRate,
+            audioTrackCount: audioTrackCount,
+            audioTrackSummaries: audioTrackSummaries,
+            subtitleTrackCount: subtitleTrackCount,
+            subtitleCodecs: subtitleCodecs,
+            hasAttachedPic: hasAttachedPic,
+            chapterCount: chapters.count
         )
     }
 
@@ -581,6 +984,14 @@ public final class MediaConverterService {
             switch options.qualityMode {
             case .vbr, .cbr:
                 bitsPerSecond += max(0.2, options.videoBitrateMbps) * 1_000_000.0
+            case .targetSize:
+                let kbps = computeTargetVideoBitrateKbps(
+                    targetSizeMB: options.targetSizeMB,
+                    durationSeconds: effectiveDuration,
+                    audioBitrateKbps: options.audioBitrateKbps,
+                    stripAudio: options.stripAudio || options.audioCodec == .none
+                )
+                bitsPerSecond += Double(kbps) * 1_000.0
             case .crf:
                 let baseMbps: Double = switch options.resolution {
                 case .p2160: 14.0
@@ -592,7 +1003,7 @@ public final class MediaConverterService {
                 }
                 let qFactor = pow(0.89, Double(options.crfValue - 23))
                 let codecFactor: Double = (options.videoEncoder == .hevcHardware || options.videoEncoder == .cpuX265) ? 0.68
-                    : (options.videoEncoder == .cpuAV1 ? 0.55 : 1.0)
+                    : (options.videoEncoder == .cpuAV1 ? 0.55 : (options.videoEncoder == .proResHardware ? 4.5 : 1.0))
                 bitsPerSecond += baseMbps * qFactor * codecFactor * 1_000_000.0
             }
         } else if options.container == .gif {
@@ -606,7 +1017,7 @@ public final class MediaConverterService {
             case .flac: bitsPerSecond += 900_000.0
             case .pcm: bitsPerSecond += 1_411_000.0
             case .copy: bitsPerSecond += 192_000.0
-            case .aac, .mp3, .opus, .none:
+            case .aac, .mp3, .opus, .vorbis, .none:
                 bitsPerSecond += Double(max(32, options.audioBitrateKbps)) * 1_000.0
             }
         }
@@ -620,172 +1031,280 @@ public final class MediaConverterService {
         outputURL: URL,
         options: MediaConversionOptions,
         probe: MediaProbeInfo?,
-        availableEncoders: Set<String>
+        availableEncoders: Set<String>,
+        availableFilters: Set<String> = [],
+        loudnormMeasuredFilter: String? = nil
     ) -> [String] {
+        let opts = sanitizeOptions(options)
         var args: [String] = ["-hide_banner", "-y", "-nostats", "-progress", "pipe:1"]
 
+        let startTrim = max(0, opts.trimStartSeconds ?? 0)
         // Trim before input for fast keyframe seek when start is provided
-        if let start = options.trimStartSeconds, start > 0 {
+        if let start = opts.trimStartSeconds, start > 0 {
             args.append(contentsOf: ["-ss", String(format: "%.3f", start)])
         }
         args.append(contentsOf: ["-i", inputURL.path])
-        if let end = options.trimEndSeconds, end > 0 {
-            let start = max(0, options.trimStartSeconds ?? 0)
-            if end > start {
-                args.append(contentsOf: ["-t", String(format: "%.3f", end - start)])
+        if let end = opts.trimEndSeconds, end > 0, end > startTrim {
+            args.append(contentsOf: ["-t", String(format: "%.3f", end - startTrim)])
+        }
+
+        let effectiveDuration: Double = {
+            let srcDur = probe?.durationSeconds ?? 0
+            if let end = opts.trimEndSeconds, end > startTrim {
+                return max(1.0, end - startTrim)
+            }
+            if srcDur > startTrim {
+                return max(1.0, srcDur - startTrim)
+            }
+            return max(1.0, srcDur)
+        }()
+
+        // Helper for orientation-aware scaling without upscaling low-res sources
+        func appendScaleFilter(into filters: inout [String], flags: String? = nil) {
+            let suffix = flags.map { ":flags=\($0)" } ?? ""
+            if let targetH = opts.resolution.maxHeight {
+                if let w = probe?.width, let h = probe?.height, w > 0 && h > 0 {
+                    let shortEdge = min(w, h)
+                    if opts.avoidUpscaling && shortEdge <= targetH {
+                        return
+                    }
+                    if h > w {
+                        filters.append("scale=\(targetH):-2\(suffix)")
+                    } else {
+                        filters.append("scale=-2:\(targetH)\(suffix)")
+                    }
+                } else {
+                    filters.append("scale=-2:\(targetH)\(suffix)")
+                }
+            } else if opts.resolution == .custom {
+                let cw = max(64, (opts.customWidth / 2) * 2)
+                let ch = max(64, (opts.customHeight / 2) * 2)
+                filters.append("scale=\(cw):\(ch):force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2")
             }
         }
 
         // Animated GIF / WebP
-        if options.container == .gif {
+        if opts.container == .gif {
             var filters: [String] = []
-            if let fps = options.frameRate.numericFPS {
-                filters.append("fps=\(fps)")
-            } else {
-                filters.append("fps=15")
-            }
-            if let h = options.resolution.maxHeight {
-                filters.append("scale=-2:\(h):flags=lanczos")
-            } else if options.resolution == .custom {
-                filters.append("scale=\(max(64, options.customWidth)):\(max(64, options.customHeight)):force_original_aspect_ratio=decrease")
-            }
+            if let rot = opts.videoRotation.ffmpegFilter { filters.append(rot) }
+            if opts.flipHorizontal { filters.append("hflip") }
+            filters.append("fps=\(opts.frameRate.numericFPS ?? 15)")
+            appendScaleFilter(into: &filters, flags: "lanczos")
             let prefix = filters.joined(separator: ",")
             args.append(contentsOf: [
-                "-vf", "\(prefix),split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
-                "-loop", "0",
+                "-vf", "\(prefix),split[s0][s1];[s0]palettegen=max_colors=\(opts.gifColors):stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
+                "-loop", "\(max(0, opts.gifLoopCount))",
                 "-an",
                 outputURL.path
             ])
             return args
         }
 
-        if options.container == .webp {
+        if opts.container == .webp {
             var filters: [String] = []
-            if let fps = options.frameRate.numericFPS { filters.append("fps=\(fps)") }
-            if let h = options.resolution.maxHeight {
-                filters.append("scale=-2:\(h):flags=lanczos")
-            } else if options.resolution == .custom {
-                filters.append("scale=\(max(64, options.customWidth)):\(max(64, options.customHeight)):force_original_aspect_ratio=decrease")
-            }
+            if let rot = opts.videoRotation.ffmpegFilter { filters.append(rot) }
+            if opts.flipHorizontal { filters.append("hflip") }
+            if let fps = opts.frameRate.numericFPS { filters.append("fps=\(fps)") }
+            appendScaleFilter(into: &filters, flags: "lanczos")
             if !filters.isEmpty { args.append(contentsOf: ["-vf", filters.joined(separator: ",")]) }
-            args.append(contentsOf: ["-c:v", "libwebp", "-lossless", "0", "-q:v", "75", "-loop", "0", "-an", outputURL.path])
+            args.append(contentsOf: ["-c:v", "libwebp", "-lossless", "0", "-q:v", "\(opts.webpQuality)", "-loop", "\(max(0, opts.gifLoopCount))", "-an", outputURL.path])
             return args
         }
 
-        // Video handling
-        if options.container.isAudioOnly || options.videoEncoder == .none {
-            args.append("-vn")
-        } else if options.videoEncoder == .streamCopy {
-            args.append(contentsOf: ["-c:v", "copy"])
-        } else {
-            var vFilters: [String] = []
-            if let h = options.resolution.maxHeight {
-                vFilters.append("scale=-2:\(h)")
-            } else if options.resolution == .custom {
-                let cw = max(64, (options.customWidth / 2) * 2)
-                let ch = max(64, (options.customHeight / 2) * 2)
-                vFilters.append("scale=\(cw):\(ch):force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2")
-            }
-            if let fps = options.frameRate.numericFPS {
-                vFilters.append("fps=\(fps)")
-            }
-            if options.hdrToSDR && (probe?.isHDR ?? true) {
-                vFilters.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
-            }
-            if !vFilters.isEmpty {
-                args.append(contentsOf: ["-vf", vFilters.joined(separator: ",")])
-            }
-
-            let resolvedCodec: String = {
-                switch options.videoEncoder {
-                case .autoHardware:
-                    if options.container == .webm {
-                        return availableEncoders.contains("libvpx-vp9") ? "libvpx-vp9" : "libx264"
-                    }
-                    return availableEncoders.contains("h264_videotoolbox") ? "h264_videotoolbox" : "libx264"
-                case .hevcHardware:
-                    return availableEncoders.contains("hevc_videotoolbox") ? "hevc_videotoolbox" : "libx265"
-                case .cpuX264:
-                    return "libx264"
-                case .cpuX265:
-                    return "libx265"
-                case .cpuAV1:
-                    return availableEncoders.contains("libsvtav1") ? "libsvtav1" : "libx265"
-                case .streamCopy, .none:
-                    return "copy"
-                }
-            }()
-
-            args.append(contentsOf: ["-c:v", resolvedCodec])
-            let isHW = resolvedCodec.hasSuffix("_videotoolbox")
-            let clampedMbps = max(0.5, min(80.0, options.videoBitrateMbps))
-            let kbps = Int((clampedMbps * 1000).rounded())
-
-            if isHW {
-                switch options.qualityMode {
-                case .crf:
-                    // VideoToolbox q:v ranges 1..100 (higher = better)
-                    let q = max(35, min(92, 100 - (options.crfValue - 14) * 3))
-                    args.append(contentsOf: ["-q:v", "\(q)"])
-                case .vbr:
-                    args.append(contentsOf: ["-b:v", "\(kbps)k", "-maxrate", "\(Int(Double(kbps) * 1.4))k", "-bufsize", "\(kbps * 2)k"])
-                case .cbr:
-                    args.append(contentsOf: ["-b:v", "\(kbps)k", "-minrate", "\(kbps)k", "-maxrate", "\(kbps)k", "-bufsize", "\(kbps)k"])
-                }
-                if resolvedCodec == "hevc_videotoolbox" && (options.container == .mp4 || options.container == .mov) {
-                    args.append(contentsOf: ["-tag:v", "hvc1"])
-                }
+        // Audio-only container handling (preserve album cover art when present & supported)
+        if opts.container.isAudioOnly || opts.videoEncoder == .none {
+            let keepCover = opts.container.isAudioOnly
+                && opts.preserveCoverArt
+                && opts.container.supportsCoverArt
+                && (probe?.hasAttachedPic == true)
+            if keepCover {
+                args.append(contentsOf: [
+                    "-map", "0:a:0",
+                    "-map", "0:v:0",
+                    "-c:v", "copy",
+                    "-disposition:v:0", "attached_pic",
+                    "-map_metadata", "0",
+                ])
             } else {
-                switch options.qualityMode {
-                case .crf:
-                    args.append(contentsOf: ["-crf", "\(max(14, min(38, options.crfValue)))"])
-                    if resolvedCodec == "libvpx-vp9" { args.append(contentsOf: ["-b:v", "0"]) }
-                case .vbr:
-                    args.append(contentsOf: ["-b:v", "\(kbps)k"])
-                case .cbr:
-                    args.append(contentsOf: ["-b:v", "\(kbps)k", "-minrate", "\(kbps)k", "-maxrate", "\(kbps)k", "-bufsize", "\(kbps)k"])
-                }
-                if resolvedCodec == "libx264" || resolvedCodec == "libx265" {
-                    args.append(contentsOf: ["-preset", "medium"])
-                } else if resolvedCodec == "libsvtav1" {
-                    args.append(contentsOf: ["-preset", "6"])
+                args.append("-vn")
+                if opts.preserveChapters {
+                    args.append(contentsOf: ["-map_metadata", "0"])
                 }
             }
-            if !options.hdrToSDR && (resolvedCodec == "libx264" || resolvedCodec == "libx265") {
-                args.append(contentsOf: ["-pix_fmt", "yuv420p"])
+        } else {
+            // Explicit multi-track & metadata mapping for video outputs
+            args.append(contentsOf: ["-map", "0:v:0?"])
+            if !(opts.stripAudio || opts.audioCodec == .none) {
+                args.append(contentsOf: ["-map", opts.preserveAllAudioTracks ? "0:a?" : "0:a:0?"])
+            }
+            if opts.subtitleStrategy == .preserve, let probe, probe.subtitleTrackCount > 0 {
+                if opts.container == .mkv {
+                    args.append(contentsOf: ["-map", "0:s?", "-c:s", "copy"])
+                } else if opts.container == .mp4 || opts.container == .mov {
+                    let hasTextSubs = probe.subtitleCodecs.contains { textSubtitleCodecs.contains($0.lowercased()) }
+                    if hasTextSubs {
+                        args.append(contentsOf: ["-map", "0:s?", "-c:s", "mov_text"])
+                    }
+                }
+            }
+            if opts.preserveChapters {
+                args.append(contentsOf: ["-map_metadata", "0", "-map_chapters", "0"])
+            }
+
+            if opts.videoEncoder == .streamCopy {
+                args.append(contentsOf: ["-c:v", "copy"])
+            } else {
+                var vFilters: [String] = []
+                if let rot = opts.videoRotation.ffmpegFilter { vFilters.append(rot) }
+                if opts.flipHorizontal { vFilters.append("hflip") }
+                appendScaleFilter(into: &vFilters)
+                if let fps = opts.frameRate.numericFPS {
+                    vFilters.append("fps=\(fps)")
+                }
+                if opts.hdrToSDR && (probe?.isHDR ?? true) {
+                    if availableFilters.contains("zscale") {
+                        vFilters.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+                    } else if availableFilters.isEmpty || availableFilters.contains("colorspace") {
+                        vFilters.append("colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p")
+                    } else {
+                        vFilters.append("format=yuv420p")
+                    }
+                }
+                if !vFilters.isEmpty {
+                    args.append(contentsOf: ["-vf", vFilters.joined(separator: ",")])
+                }
+
+                let resolvedCodec: String = {
+                    switch opts.videoEncoder {
+                    case .autoHardware:
+                        if opts.container == .webm {
+                            return availableEncoders.contains("libvpx-vp9") ? "libvpx-vp9" : "libx264"
+                        }
+                        return availableEncoders.contains("h264_videotoolbox") ? "h264_videotoolbox" : "libx264"
+                    case .hevcHardware:
+                        return availableEncoders.contains("hevc_videotoolbox") ? "hevc_videotoolbox" : "libx265"
+                    case .proResHardware:
+                        return availableEncoders.contains("prores_videotoolbox") ? "prores_videotoolbox" : "prores_ks"
+                    case .vp9:
+                        return "libvpx-vp9"
+                    case .cpuX264:
+                        return "libx264"
+                    case .cpuX265:
+                        return "libx265"
+                    case .cpuAV1:
+                        return availableEncoders.contains("libsvtav1") ? "libsvtav1" : "libx265"
+                    case .streamCopy, .none:
+                        return "copy"
+                    }
+                }()
+
+                args.append(contentsOf: ["-c:v", resolvedCodec])
+                let isHW = resolvedCodec.hasSuffix("_videotoolbox")
+                let isProRes = resolvedCodec.hasPrefix("prores")
+                let clampedMbps = max(0.5, min(80.0, opts.videoBitrateMbps))
+                let targetKbps: Int = {
+                    if opts.qualityMode == .targetSize {
+                        return computeTargetVideoBitrateKbps(
+                            targetSizeMB: opts.targetSizeMB,
+                            durationSeconds: effectiveDuration,
+                            audioBitrateKbps: opts.audioBitrateKbps,
+                            stripAudio: opts.stripAudio || opts.audioCodec == .none
+                        )
+                    }
+                    return Int((clampedMbps * 1000).rounded())
+                }()
+
+                if isProRes {
+                    args.append(contentsOf: ["-profile:v", "2"])
+                } else if isHW {
+                    switch opts.qualityMode {
+                    case .crf:
+                        let q = max(35, min(92, 100 - (opts.crfValue - 14) * 3))
+                        args.append(contentsOf: ["-q:v", "\(q)"])
+                    case .vbr, .targetSize:
+                        args.append(contentsOf: ["-b:v", "\(targetKbps)k", "-maxrate", "\(Int(Double(targetKbps) * 1.4))k", "-bufsize", "\(targetKbps * 2)k"])
+                    case .cbr:
+                        args.append(contentsOf: ["-b:v", "\(targetKbps)k", "-minrate", "\(targetKbps)k", "-maxrate", "\(targetKbps)k", "-bufsize", "\(targetKbps)k"])
+                    }
+                    if resolvedCodec == "hevc_videotoolbox" {
+                        if opts.container == .mp4 || opts.container == .mov {
+                            args.append(contentsOf: ["-tag:v", "hvc1"])
+                        }
+                        if (probe?.bitDepth ?? 8) >= 10 && !opts.hdrToSDR {
+                            args.append(contentsOf: ["-profile:v", "main10"])
+                        }
+                    }
+                } else {
+                    switch opts.qualityMode {
+                    case .crf:
+                        args.append(contentsOf: ["-crf", "\(max(14, min(38, opts.crfValue)))"])
+                        if resolvedCodec == "libvpx-vp9" { args.append(contentsOf: ["-b:v", "0"]) }
+                    case .vbr, .targetSize:
+                        args.append(contentsOf: ["-b:v", "\(targetKbps)k"])
+                    case .cbr:
+                        args.append(contentsOf: ["-b:v", "\(targetKbps)k", "-minrate", "\(targetKbps)k", "-maxrate", "\(targetKbps)k", "-bufsize", "\(targetKbps)k"])
+                    }
+                    if resolvedCodec == "libx264" || resolvedCodec == "libx265" {
+                        args.append(contentsOf: ["-preset", "medium"])
+                    } else if resolvedCodec == "libsvtav1" {
+                        args.append(contentsOf: ["-preset", "6"])
+                    }
+                }
+
+                // Preserve 10-bit depth on x265 when source is 10-bit and not tone-mapping to SDR.
+                if !opts.hdrToSDR {
+                    if resolvedCodec == "libx265" && (probe?.bitDepth ?? 8) >= 10 {
+                        args.append(contentsOf: ["-pix_fmt", "yuv420p10le"])
+                    } else if resolvedCodec == "libx264" || resolvedCodec == "libx265" {
+                        args.append(contentsOf: ["-pix_fmt", "yuv420p"])
+                    }
+                }
             }
         }
 
         // Audio handling
-        if options.stripAudio || options.audioCodec == .none {
+        if opts.stripAudio || opts.audioCodec == .none {
             args.append("-an")
-        } else if options.audioCodec == .copy {
+        } else if opts.audioCodec == .copy {
             args.append(contentsOf: ["-c:a", "copy"])
         } else {
-            let acName: String = switch options.audioCodec {
+            let acName: String = switch opts.audioCodec {
             case .aac: availableEncoders.contains("aac_at") ? "aac_at" : "aac"
             case .mp3: "libmp3lame"
             case .flac: "flac"
             case .opus: "libopus"
+            case .vorbis:
+                (availableEncoders.isEmpty || availableEncoders.contains("libvorbis")) ? "libvorbis" : "libopus"
             case .pcm: "pcm_s16le"
             case .copy, .none: "copy"
             }
             args.append(contentsOf: ["-c:a", acName])
-            if options.audioCodec == .aac || options.audioCodec == .mp3 || options.audioCodec == .opus {
-                args.append(contentsOf: ["-b:a", "\(max(32, min(512, options.audioBitrateKbps)))k"])
+            if opts.audioCodec == .aac || opts.audioCodec == .mp3 || opts.audioCodec == .opus || opts.audioCodec == .vorbis {
+                args.append(contentsOf: ["-b:a", "\(max(32, min(512, opts.audioBitrateKbps)))k"])
             }
-            if options.audioSampleRate > 0 {
-                args.append(contentsOf: ["-ar", "\(options.audioSampleRate)"])
+            if opts.audioSampleRate > 0 {
+                args.append(contentsOf: ["-ar", "\(opts.audioSampleRate)"])
             }
-            if options.audioChannels > 0 {
-                args.append(contentsOf: ["-ac", "\(options.audioChannels)"])
+            if opts.audioChannels > 0 {
+                args.append(contentsOf: ["-ac", "\(opts.audioChannels)"])
             }
-            if options.loudnessNormalize {
-                args.append(contentsOf: ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
+            var aFilters: [String] = []
+            if opts.voiceDenoise {
+                aFilters.append("highpass=f=80,afftdn=nf=-25")
+            }
+            if opts.loudnessNormalize {
+                if let measured = loudnormMeasuredFilter, !measured.isEmpty {
+                    aFilters.append(measured)
+                } else {
+                    aFilters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+                }
+            }
+            if !aFilters.isEmpty {
+                args.append(contentsOf: ["-af", aFilters.joined(separator: ",")])
             }
         }
 
-        if options.container == .mp4 || options.container == .mov {
+        if opts.container == .mp4 || opts.container == .mov {
             args.append(contentsOf: ["-movflags", "+faststart"])
         }
 
@@ -863,9 +1382,11 @@ public final class MediaConverterService {
             for (id, url) in addedIDs {
                 Task.detached(priority: .utility) {
                     let probe = Self.runProbe(ffprobePath: fp, fileURL: url)
+                    let thumbData: Data? = (probe?.hasVideo == true) ? await Self.generateVideoThumbnail(at: url) : nil
                     await MainActor.run { [weak self] in
                         guard let self, let idx = self.items.firstIndex(where: { $0.id == id }) else { return }
                         self.items[idx].probe = probe
+                        self.items[idx].thumbnailImageData = thumbData
                         if case .probing = self.items[idx].status {
                             self.items[idx].status = .queued
                         }
@@ -900,7 +1421,7 @@ public final class MediaConverterService {
         cancelledItemIDs.insert(id)
         if let idx = items.firstIndex(where: { $0.id == id }) {
             if items[idx].status.isBusy {
-                activeProcess?.terminate()
+                activeProcesses[id]?.terminate()
             }
             if !items[idx].status.isCompleted {
                 items[idx].status = .cancelled
@@ -913,8 +1434,10 @@ public final class MediaConverterService {
             cancelledItemIDs.insert(item.id)
         }
         runTask?.cancel()
-        activeProcess?.terminate()
-        activeProcess = nil
+        for proc in activeProcesses.values {
+            proc.terminate()
+        }
+        activeProcesses.removeAll()
         isRunning = false
         for idx in items.indices {
             if case .converting = items[idx].status { items[idx].status = .cancelled }
@@ -923,8 +1446,10 @@ public final class MediaConverterService {
     }
 
     public func shutdownSynchronously() {
-        activeProcess?.terminate()
-        activeProcess = nil
+        for proc in activeProcesses.values {
+            proc.terminate()
+        }
+        activeProcesses.removeAll()
     }
 
     public func startConversion(options: MediaConversionOptions, playSound: Bool) {
@@ -947,45 +1472,68 @@ public final class MediaConverterService {
         }
         guard !targetIDs.isEmpty else { return }
 
+        let safeOptions = Self.sanitizeOptions(options)
+        let activeLang = L10n.currentLanguage
         cancelledItemIDs.removeAll()
         isRunning = true
         let encoders = availableEncoders
+        let filters = availableFilters
         let blueprint = PipelineBlueprintFactory.mediaConvert(
-            options: options,
+            options: safeOptions,
             ffmpegReady: true,
             hwAccelReady: encoders.contains("h264_videotoolbox"),
-            lang: L10n.currentLanguage
+            lang: activeLang
         )
         telemetry?.beginRun(.mediaConvert, blueprint: blueprint, inputCount: targetIDs.count)
+
+        let maxWorkers = min(max(1, safeOptions.maxConcurrency), 2)
 
         runTask = Task { [weak self] in
             guard let self else { return }
             var completedCount = 0
-            for itemID in targetIDs {
-                if Task.isCancelled { break }
-                if self.cancelledItemIDs.contains(itemID) { continue }
-                guard let idx = self.items.firstIndex(where: { $0.id == itemID }) else { continue }
+
+            let processOne: @MainActor (UUID) async -> Bool = { itemID in
+                if Task.isCancelled || self.cancelledItemIDs.contains(itemID) { return false }
+                guard let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return false }
                 let inputURL = self.items[idx].inputURL
                 let probe = self.items[idx].probe
-                let outputURL = Self.resolveOutputURL(for: inputURL, options: options)
+                let outputURL = Self.resolveOutputURL(for: inputURL, options: safeOptions)
                 let startTime = CFAbsoluteTimeGetCurrent()
 
                 self.items[idx].outputURL = outputURL
                 self.items[idx].status = .converting(progress: 0, speed: "—", etaSeconds: nil)
                 self.telemetry?.enterStage(.mediaConvert, stage: .mediaProbe, blueprint: blueprint, progress: 0.1, detail: inputURL.lastPathComponent)
-                if options.trimStartSeconds != nil || options.trimEndSeconds != nil {
+                if safeOptions.trimStartSeconds != nil || safeOptions.trimEndSeconds != nil {
                     self.telemetry?.enterStage(.mediaConvert, stage: .mediaTrim, blueprint: blueprint, progress: 0.2, detail: inputURL.lastPathComponent)
                 }
-                self.telemetry?.enterStage(.mediaConvert, stage: .mediaTranscode, blueprint: blueprint, progress: 0.05, detail: inputURL.lastPathComponent)
 
+                // Optional two-pass broadcast loudness analysis
+                var measuredLoudnorm: String? = nil
+                if safeOptions.loudnessNormalize && safeOptions.loudnessTwoPass && !safeOptions.stripAudio && safeOptions.audioCodec != .copy && safeOptions.audioCodec != .none {
+                    self.items[idx].status = .converting(progress: 0.02, speed: L10n.t("响度分析…", "Analyzing…", activeLang), etaSeconds: nil)
+                    measuredLoudnorm = await Task.detached(priority: .utility) {
+                        Self.measureLoudnessStats(ffmpegPath: ffmpeg, inputURL: inputURL)
+                    }.value
+                }
+
+                if Task.isCancelled || self.cancelledItemIDs.contains(itemID) {
+                    if let cur = self.items.firstIndex(where: { $0.id == itemID }) {
+                        self.items[cur].status = .cancelled
+                    }
+                    return false
+                }
+
+                self.telemetry?.enterStage(.mediaConvert, stage: .mediaTranscode, blueprint: blueprint, progress: 0.05, detail: inputURL.lastPathComponent)
                 let args = Self.buildFFmpegArguments(
                     inputURL: inputURL,
                     outputURL: outputURL,
-                    options: options,
+                    options: safeOptions,
                     probe: probe,
-                    availableEncoders: encoders
+                    availableEncoders: encoders,
+                    availableFilters: filters,
+                    loudnormMeasuredFilter: measuredLoudnorm
                 )
-                let totalDuration = max(0, (options.trimEndSeconds ?? probe?.durationSeconds ?? 0) - max(0, options.trimStartSeconds ?? 0))
+                let totalDuration = max(0, (safeOptions.trimEndSeconds ?? probe?.durationSeconds ?? 0) - max(0, safeOptions.trimStartSeconds ?? 0))
 
                 let result = await self.runSingleFFmpeg(
                     itemID: itemID,
@@ -994,40 +1542,66 @@ public final class MediaConverterService {
                     totalDurationSeconds: totalDuration > 0 ? totalDuration : (probe?.durationSeconds ?? 0)
                 )
 
-                guard let postIdx = self.items.firstIndex(where: { $0.id == itemID }) else { continue }
+                guard let postIdx = self.items.firstIndex(where: { $0.id == itemID }) else { return false }
                 let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000).rounded())
 
                 if self.cancelledItemIDs.contains(itemID) || Task.isCancelled {
                     try? FileManager.default.removeItem(at: outputURL)
                     self.items[postIdx].status = .cancelled
+                    return false
                 } else if result.exitCode == 0 {
                     self.telemetry?.enterStage(.mediaConvert, stage: .mediaMux, blueprint: blueprint, progress: 0.95, detail: outputURL.lastPathComponent)
                     let outSize = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
                     self.items[postIdx].status = .completed(outputURL: outputURL, outputSizeBytes: outSize, elapsedMs: elapsedMs)
-                    completedCount += 1
                     DiagnosticSessionStore.shared.record(
                         level: .info,
                         domain: .meetingAndTools,
                         source: "MediaConverterService",
                         message: "Converted \(inputURL.lastPathComponent) → \(outputURL.lastPathComponent) in \(elapsedMs) ms"
                     )
-                    if options.sendToSubtitlesAfterConvert {
+                    if safeOptions.sendToSubtitlesAfterConvert {
                         self.onCompletedItem?(outputURL)
                     }
+                    return true
                 } else {
-                    let errMsg = result.stderrTail.isEmpty ? "FFmpeg exit \(result.exitCode)" : result.stderrTail
-                    self.items[postIdx].status = .failed(errMsg)
+                    let friendly = Self.friendlyErrorMessage(stderrTail: result.stderrTail, exitCode: result.exitCode, lang: activeLang)
+                    self.items[postIdx].status = .failed(friendly)
                     DiagnosticSessionStore.shared.record(
                         level: .error,
                         domain: .meetingAndTools,
                         source: "MediaConverterService",
                         message: "Conversion failed for \(inputURL.lastPathComponent)",
-                        detail: errMsg
+                        detail: result.stderrTail
                     )
+                    return false
                 }
             }
+
+            if maxWorkers == 1 || targetIDs.count == 1 {
+                for id in targetIDs {
+                    if await processOne(id) { completedCount += 1 }
+                }
+            } else {
+                var nextIdx = 0
+                await withTaskGroup(of: Bool.self) { group in
+                    for _ in 0..<min(maxWorkers, targetIDs.count) {
+                        let id = targetIDs[nextIdx]
+                        nextIdx += 1
+                        group.addTask { await processOne(id) }
+                    }
+                    for await ok in group {
+                        if ok { completedCount += 1 }
+                        if nextIdx < targetIDs.count && !Task.isCancelled {
+                            let id = targetIDs[nextIdx]
+                            nextIdx += 1
+                            group.addTask { await processOne(id) }
+                        }
+                    }
+                }
+            }
+
             self.isRunning = false
-            self.activeProcess = nil
+            self.activeProcesses.removeAll()
             if completedCount > 0 {
                 self.telemetry?.finishRun(.mediaConvert, blueprint: blueprint, outputCount: completedCount)
                 SoundFeedbackService.shared.play(.ocrComplete, enabled: playSound)
@@ -1090,7 +1664,7 @@ public final class MediaConverterService {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-        self.activeProcess = proc
+        self.activeProcesses[itemID] = proc
 
         return await withCheckedContinuation { cont in
             final class StderrAccumulator: @unchecked Sendable {
@@ -1137,11 +1711,14 @@ public final class MediaConverterService {
                 if !chunk.isEmpty { errAcc.append(chunk) }
             }
 
-            proc.terminationHandler = { process in
+            proc.terminationHandler = { [weak self] process in
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
                 let remainingErr = errPipe.fileHandleForReading.readDataToEndOfFile()
                 if !remainingErr.isEmpty { errAcc.append(remainingErr) }
+                Task { @MainActor [weak self] in
+                    self?.activeProcesses.removeValue(forKey: itemID)
+                }
                 cont.resume(returning: (process.terminationStatus, errAcc.tailString()))
             }
 
@@ -1150,6 +1727,7 @@ public final class MediaConverterService {
             } catch {
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
+                self.activeProcesses.removeValue(forKey: itemID)
                 cont.resume(returning: (-1, error.localizedDescription))
             }
         }
@@ -1168,7 +1746,7 @@ public final class MediaConverterService {
             proc.waitUntilExit()
             let text = String(decoding: data, as: UTF8.self)
             var found: Set<String> = []
-            for name in ["h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox", "libx264", "libx265", "libsvtav1", "libvpx-vp9", "libwebp", "aac_at", "aac", "libmp3lame", "flac", "libopus"] {
+            for name in ["h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox", "prores_ks", "libx264", "libx265", "libsvtav1", "libvpx-vp9", "libwebp", "aac_at", "aac", "libmp3lame", "flac", "libopus", "libvorbis"] {
                 if text.contains(" \(name) ") {
                     found.insert(name)
                 }
@@ -1179,11 +1757,83 @@ public final class MediaConverterService {
         }
     }
 
+    private nonisolated static func detectAvailableFilters(ffmpegPath: String) -> Set<String> {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+        proc.arguments = ["-hide_banner", "-filters"]
+        let out = Pipe()
+        proc.standardOutput = out
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let text = String(decoding: data, as: UTF8.self)
+            var found: Set<String> = []
+            for name in ["zscale", "tonemap", "colorspace", "afftdn", "loudnorm", "transpose", "hflip"] {
+                if text.contains(" \(name) ") {
+                    found.insert(name)
+                }
+            }
+            return found
+        } catch {
+            return []
+        }
+    }
+
+    private nonisolated static func measureLoudnessStats(ffmpegPath: String, inputURL: URL) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+        proc.arguments = ["-hide_banner", "-i", inputURL.path, "-vn", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"]
+        let err = Pipe()
+        proc.standardOutput = Pipe()
+        proc.standardError = err
+        do {
+            try proc.run()
+            let data = err.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let text = String(decoding: data, as: UTF8.self)
+            guard let openBrace = text.range(of: "{", options: .backwards),
+                  let closeBrace = text.range(of: "}", options: .backwards),
+                  openBrace.lowerBound < closeBrace.lowerBound else {
+                return nil
+            }
+            let jsonSlice = String(text[openBrace.lowerBound...closeBrace.upperBound])
+            guard let jsonData = jsonSlice.data(using: .utf8),
+                  let obj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let mi = obj["input_i"] as? String,
+                  let mtp = obj["input_tp"] as? String,
+                  let mlra = obj["input_lra"] as? String,
+                  let mth = obj["input_thresh"] as? String,
+                  let off = obj["target_offset"] as? String else {
+                return nil
+            }
+            return "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=\(mi):measured_TP=\(mtp):measured_LRA=\(mlra):measured_thresh=\(mth):offset=\(off):linear=true"
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func generateVideoThumbnail(at url: URL) async -> Data? {
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 160, height: 100)
+        do {
+            let result = try await gen.image(at: .zero)
+            let rep = NSBitmapImageRep(cgImage: result.image)
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72])
+        } catch {
+            return nil
+        }
+    }
+
     private nonisolated static func runProbe(ffprobePath: String, fileURL: URL) -> MediaProbeInfo? {
         let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: ffprobePath)
-        proc.arguments = ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", fileURL.path]
+        proc.arguments = ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", fileURL.path]
         let out = Pipe()
         proc.standardOutput = out
         proc.standardError = Pipe()

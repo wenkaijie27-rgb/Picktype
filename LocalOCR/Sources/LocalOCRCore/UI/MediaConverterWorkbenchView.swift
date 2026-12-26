@@ -105,6 +105,9 @@ public struct MediaConverterWorkbenchView: View {
                     presetStrip
                     dropZoneCard
                     outputFormatCard
+                    if uiState.options.container.isAnimatedImage {
+                        animatedImageOptionsCard
+                    }
                     if !uiState.options.container.isAudioOnly && !uiState.options.container.isAnimatedImage && uiState.options.videoEncoder != .none && uiState.options.videoEncoder != .streamCopy {
                         videoOptionsCard
                     }
@@ -112,6 +115,15 @@ public struct MediaConverterWorkbenchView: View {
                         audioOptionsCard
                     }
                     trimAndFolderCard
+                    let warnings = MediaConverterService.preflightWarnings(items: service.items, options: uiState.options, lang: lang)
+                    if !warnings.isEmpty {
+                        VStack(alignment: .leading, spacing: DS.Space.xs) {
+                            ForEach(warnings, id: \.self) { msg in
+                                StatusLine(msg, kind: .warning)
+                            }
+                        }
+                        .padding(.horizontal, DS.Space.xs)
+                    }
                     queueCard
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -297,24 +309,7 @@ public struct MediaConverterWorkbenchView: View {
                         set: { next in
                             uiState.options.container = next
                             uiState.selectedPresetID = nil
-                            if next.isAudioOnly {
-                                uiState.options.videoEncoder = .none
-                                switch next {
-                                case .m4a: uiState.options.audioCodec = .aac
-                                case .mp3: uiState.options.audioCodec = .mp3
-                                case .flac: uiState.options.audioCodec = .flac
-                                case .wav: uiState.options.audioCodec = .pcm
-                                case .opus, .ogg: uiState.options.audioCodec = .opus
-                                default: break
-                                }
-                            } else if next.isAnimatedImage {
-                                uiState.options.videoEncoder = .none
-                                uiState.options.stripAudio = true
-                            } else if uiState.options.videoEncoder == .none {
-                                uiState.options.videoEncoder = .autoHardware
-                                uiState.options.stripAudio = false
-                                uiState.options.audioCodec = .aac
-                            }
+                            uiState.options = MediaConverterService.sanitizeOptions(uiState.options)
                         }
                     )) {
                         ForEach(MediaOutputContainer.allCases) { container in
@@ -335,11 +330,12 @@ public struct MediaConverterWorkbenchView: View {
                                 if next == .streamCopy {
                                     uiState.options.audioCodec = .copy
                                 } else if uiState.options.audioCodec == .copy {
-                                    uiState.options.audioCodec = .aac
+                                    uiState.options.audioCodec = uiState.options.container.supportedAudioCodecs.first ?? .aac
                                 }
+                                uiState.options = MediaConverterService.sanitizeOptions(uiState.options)
                             }
                         )) {
-                            ForEach([MediaVideoEncoder.autoHardware, .hevcHardware, .cpuX264, .cpuX265, .cpuAV1, .streamCopy]) { enc in
+                            ForEach(uiState.options.container.supportedVideoEncoders) { enc in
                                 Text(enc.localizedLabel(lang)).tag(enc)
                             }
                         }
@@ -348,11 +344,134 @@ public struct MediaConverterWorkbenchView: View {
                     }
                 }
 
+                if !uiState.options.container.isAnimatedImage && uiState.options.container.supportedAudioCodecs.count > 1 {
+                    SettingsRow(t("音频编码", "Audio codec")) {
+                        Picker("", selection: Binding(
+                            get: { uiState.options.audioCodec },
+                            set: { next in
+                                uiState.options.audioCodec = next
+                                uiState.options.stripAudio = (next == .none)
+                                uiState.selectedPresetID = nil
+                            }
+                        )) {
+                            ForEach(uiState.options.container.supportedAudioCodecs) { codec in
+                                Text(codec.localizedLabel(lang)).tag(codec)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 180)
+                    }
+                }
+
+                if !uiState.options.container.isAudioOnly && !uiState.options.container.isAnimatedImage {
+                    SettingsRow(t("字幕处理", "Subtitles")) {
+                        Picker("", selection: $uiState.options.subtitleStrategy) {
+                            ForEach(MediaSubtitleStrategy.allCases) { st in
+                                Text(st.localizedLabel(lang)).tag(st)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 210)
+                    }
+                    Toggle(
+                        t("保留全部音轨与章节", "Preserve all audio tracks & chapters"),
+                        isOn: Binding(
+                            get: { uiState.options.preserveAllAudioTracks },
+                            set: { on in
+                                uiState.options.preserveAllAudioTracks = on
+                                uiState.options.preserveChapters = on
+                            }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                } else if uiState.options.container.supportsCoverArt {
+                    Toggle(
+                        t("保留专辑封面与标签", "Preserve album art & metadata"),
+                        isOn: $uiState.options.preserveCoverArt
+                    )
+                    .toggleStyle(.checkbox)
+                }
+
+                SettingsRow(t("批量并发数", "Concurrency")) {
+                    Picker("", selection: $uiState.options.maxConcurrency) {
+                        Text(t("1 个（省资源）", "1 (Steady)")).tag(1)
+                        Text(t("2 个（更快）", "2 (Parallel)")).tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 210)
+                }
+
                 if onSendToSubtitles != nil {
                     Toggle(
                         t("转换完成后自动送入「视频生成字幕」", "Send converted files straight to Subtitles"),
                         isOn: $uiState.options.sendToSubtitlesAfterConvert
                     )
+                }
+            }
+        }
+    }
+
+    // MARK: - Animated GIF / WebP Parameters
+
+    private var animatedImageOptionsCard: some View {
+        SettingsCard(t("动图参数", "Animated image parameters")) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
+                SettingsRow(t("分辨率", "Resolution")) {
+                    Picker("", selection: $uiState.options.resolution) {
+                        ForEach([MediaResolutionPreset.p480, .p720, .p1080, .original, .custom]) { res in
+                            Text(res.localizedLabel(lang)).tag(res)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                }
+
+                SettingsRow(t("帧率", "Frame rate")) {
+                    Picker("", selection: $uiState.options.frameRate) {
+                        ForEach([MediaFrameRatePreset.fps15, .fps24, .fps30, .original]) { fps in
+                            Text(fps.localizedLabel(lang)).tag(fps)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                }
+
+                if uiState.options.container == .gif {
+                    SettingsRow(t("调色板色数", "Palette colors")) {
+                        Picker("", selection: $uiState.options.gifColors) {
+                            Text("64").tag(64)
+                            Text("128").tag(128)
+                            Text("256").tag(256)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 170)
+                    }
+                } else {
+                    SettingsRow(t("WebP 画质", "WebP quality")) {
+                        HStack(spacing: DS.Space.s) {
+                            Slider(value: Binding(
+                                get: { Double(uiState.options.webpQuality) },
+                                set: { uiState.options.webpQuality = Int($0.rounded()) }
+                            ), in: 50...95, step: 5)
+                            .frame(width: 140)
+                            Text("\(uiState.options.webpQuality)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .frame(width: 28, alignment: .trailing)
+                        }
+                    }
+                }
+
+                SettingsRow(t("循环次数", "Loop count")) {
+                    Picker("", selection: $uiState.options.gifLoopCount) {
+                        Text(t("无限循环", "Forever")).tag(0)
+                        Text(t("播放 1 次", "Once")).tag(1)
+                        Text(t("播放 3 次", "3 times")).tag(3)
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
                 }
             }
         }
@@ -392,6 +511,23 @@ public struct MediaConverterWorkbenchView: View {
                                 .frame(width: 28, alignment: .trailing)
                         }
                     }
+                } else if uiState.options.qualityMode == .targetSize {
+                    SettingsRow(t("目标体积 (MB)", "Target size (MB)")) {
+                        HStack(spacing: DS.Space.xs) {
+                            ForEach([10.0, 25.0, 50.0, 100.0], id: \.self) { mb in
+                                let active = abs(uiState.options.targetSizeMB - mb) < 0.1
+                                Button("\(Int(mb))M") {
+                                    uiState.options.targetSizeMB = mb
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(active ? .accentColor : .secondary)
+                                .controlSize(.mini)
+                            }
+                            TextField("MB", value: $uiState.options.targetSizeMB, format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 60)
+                        }
+                    }
                 } else {
                     SettingsRow(t("目标码率 (Mbps)", "Target bitrate (Mbps)")) {
                         HStack(spacing: DS.Space.s) {
@@ -415,6 +551,11 @@ public struct MediaConverterWorkbenchView: View {
                         }
                         .labelsHidden()
                         .frame(width: 170)
+                    }
+
+                    if uiState.options.resolution != .original && uiState.options.resolution != .custom {
+                        Toggle(t("低于目标分辨率时不放大", "Do not upscale smaller videos"), isOn: $uiState.options.avoidUpscaling)
+                            .toggleStyle(.checkbox)
                     }
 
                     if uiState.options.resolution == .custom {
@@ -441,6 +582,17 @@ public struct MediaConverterWorkbenchView: View {
                         .frame(width: 170)
                     }
 
+                    SettingsRow(t("画面旋转", "Rotation")) {
+                        Picker("", selection: $uiState.options.videoRotation) {
+                            ForEach(MediaVideoRotation.allCases) { rot in
+                                Text(rot.localizedLabel(lang)).tag(rot)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 150)
+                    }
+
+                    Toggle(t("水平翻转镜像", "Flip horizontally"), isOn: $uiState.options.flipHorizontal)
                     Toggle(t("HDR 转标准动态范围（防止发灰）", "Tone-map HDR to SDR"), isOn: $uiState.options.hdrToSDR)
                     Toggle(t("移除音轨（导出静音视频）", "Strip audio track"), isOn: $uiState.options.stripAudio)
                 }
@@ -461,7 +613,7 @@ public struct MediaConverterWorkbenchView: View {
             }
         ) {
             VStack(alignment: .leading, spacing: DS.Space.m) {
-                if uiState.options.audioCodec == .aac || uiState.options.audioCodec == .mp3 || uiState.options.audioCodec == .opus {
+                if uiState.options.audioCodec == .aac || uiState.options.audioCodec == .mp3 || uiState.options.audioCodec == .opus || uiState.options.audioCodec == .vorbis {
                     SettingsRow(t("音频码率", "Audio bitrate")) {
                         Picker("", selection: $uiState.options.audioBitrateKbps) {
                             ForEach([64, 96, 128, 160, 192, 256, 320], id: \.self) { kbps in
@@ -474,6 +626,11 @@ public struct MediaConverterWorkbenchView: View {
                 }
 
                 Toggle(t("响度归一化（拉齐忽大忽小的声音）", "Normalize loudness (EBU R128)"), isOn: $uiState.options.loudnessNormalize)
+                if uiState.options.loudnessNormalize {
+                    Toggle(t("广播级双遍响度分析（更稳）", "Two-pass loudness analysis"), isOn: $uiState.options.loudnessTwoPass)
+                        .toggleStyle(.checkbox)
+                }
+                Toggle(t("人声降噪（减弱会议与底噪）", "Voice denoise (reduce hiss & hum)"), isOn: $uiState.options.voiceDenoise)
 
                 if uiState.showAudioAdvanced {
                     GroupDivider()
@@ -540,7 +697,13 @@ public struct MediaConverterWorkbenchView: View {
 
                 if uiState.showTrimSection {
                     GroupDivider()
-                    SettingsRow(t("时间段裁切", "Trim range"), help: t("留空则转换完整时长，支持 01:30 或秒数", "Leave blank for full length; e.g. 01:30 or 90")) {
+                    let firstDur = service.items.compactMap { $0.probe?.durationSeconds }.first(where: { $0 > 0 }) ?? 0
+                    SettingsRow(
+                        t("时间段裁切", "Trim range"),
+                        help: firstDur > 0
+                            ? t("参考总时长 \(MediaProbeInfo.formatDuration(firstDur))，支持 01:30 或秒数", "Source duration \(MediaProbeInfo.formatDuration(firstDur)); e.g. 01:30 or 90")
+                            : t("留空则转换完整时长，支持 01:30 或秒数", "Leave blank for full length; e.g. 01:30 or 90")
+                    ) {
                         HStack(spacing: DS.Space.xs) {
                             TextField(t("开始", "Start"), text: $uiState.trimStartText)
                                 .textFieldStyle(.roundedBorder)
@@ -551,6 +714,34 @@ public struct MediaConverterWorkbenchView: View {
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 84)
                                 .onChange(of: uiState.trimEndText) { _, _ in uiState.syncTrimFromText() }
+                        }
+                    }
+                    if firstDur > 1 {
+                        HStack(spacing: DS.Space.s) {
+                            Text(t("起点", "In"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, alignment: .leading)
+                            Slider(value: Binding(
+                                get: { min(firstDur, max(0, uiState.options.trimStartSeconds ?? 0)) },
+                                set: { next in
+                                    let clamped = min(next, (uiState.options.trimEndSeconds ?? firstDur) - 0.5)
+                                    uiState.options.trimStartSeconds = clamped > 0.1 ? clamped : nil
+                                    uiState.trimStartText = clamped > 0.1 ? MediaProbeInfo.formatDuration(clamped) : ""
+                                }
+                            ), in: 0...firstDur)
+                            Text(t("终点", "Out"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, alignment: .trailing)
+                            Slider(value: Binding(
+                                get: { min(firstDur, max(0, uiState.options.trimEndSeconds ?? firstDur)) },
+                                set: { next in
+                                    let clamped = max(next, (uiState.options.trimStartSeconds ?? 0) + 0.5)
+                                    uiState.options.trimEndSeconds = clamped < firstDur - 0.1 ? clamped : nil
+                                    uiState.trimEndText = clamped < firstDur - 0.1 ? MediaProbeInfo.formatDuration(clamped) : ""
+                                }
+                            ), in: 0...firstDur)
                         }
                     }
                 }
@@ -589,9 +780,17 @@ public struct MediaConverterWorkbenchView: View {
         let estBytes = MediaConverterService.estimateOutputBytes(probe: item.probe, options: uiState.options)
         return VStack(alignment: .leading, spacing: DS.Space.xs) {
             HStack(spacing: DS.Space.s) {
-                Image(systemName: item.probe?.hasVideo == true ? "film" : "waveform")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18)
+                if let thumbData = item.thumbnailImageData, let nsImg = NSImage(data: thumbData) {
+                    Image(nsImage: nsImg)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 44, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous))
+                } else {
+                    Image(systemName: item.probe?.hasVideo == true ? "film" : "waveform")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24)
+                }
 
                 VStack(alignment: .leading, spacing: DS.Space.xs) {
                     Text(item.inputURL.lastPathComponent)
@@ -606,7 +805,7 @@ public struct MediaConverterWorkbenchView: View {
                             }
                             return src
                         }()
-                        Text("\(probe.formattedSummary) · \(sizeLine)")
+                        Text("\(probe.localizedSummary(lang)) · \(sizeLine)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
