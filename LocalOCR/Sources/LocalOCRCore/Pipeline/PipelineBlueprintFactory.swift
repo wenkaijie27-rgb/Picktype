@@ -360,14 +360,16 @@ public enum PipelineBlueprintFactory {
             PipelineNodeSpec(
                 id: .docParse,
                 titleZh: "文档解析", titleEn: "Parse",
-                summaryZh: "读取结构、标题、图片与表格", summaryEn: "Extract structure, images & tables",
-                detailZh: "根据源格式与所选框架解析文档内容，保留章节、列表、表格及附件包。",
-                detailEn: "Parses source files with the selected engine while keeping structure and media.",
+                summaryZh: "读取编码、章节、图片与表格", summaryEn: "Decode text, chapters, images & tables",
+                detailZh: "按源格式自动探测中文编码、切分电子书卷章或抽取网页正文与表格结构。",
+                detailEn: "Auto-detects CJK encodings, splits eBook chapters, or extracts clean article HTML and tables.",
                 bypassEffectZh: "核心步骤，无法跳过。", bypassEffectEn: "Core step; cannot be skipped.",
                 systemImage: "doc.text.magnifyingglass",
                 category: .tool,
                 isOptional: false,
-                engineLabel: options.parseFramework.localizedLabel(activeLang),
+                engineLabel: (options.outputFormat == .epub && options.epubAutoDetectChapters)
+                    ? L10n.t("编码探测 · 章节切分", "Decode & Chapters", activeLang)
+                    : options.parseFramework.localizedLabel(activeLang),
                 isReady: pandocReady || options.parseFramework == .nativeFast,
                 isEnabled: true
             ),
@@ -402,16 +404,36 @@ public enum PipelineBlueprintFactory {
             PipelineNodeSpec(
                 id: .docExport,
                 titleZh: "排版导出", titleEn: "Render Export",
-                summaryZh: "生成目标格式与矢量分页", summaryEn: "Build target format & pages",
-                detailZh: "通过原生排版引擎、Pandoc 或 Typst 输出印刷级 PDF、EPUB3、Word 等。",
-                detailEn: "Renders print-ready PDF, EPUB3, DOCX, HTML, or Markdown.",
+                summaryZh: options.outputFormat == .epub
+                    ? L10n.t("EPUB 3 深浅主题排版与目录", "Theme-safe EPUB 3 & TOC", .zhHans)
+                    : (options.outputFormat == .pdf && options.pdfGenerateBookmarks
+                        ? L10n.t("矢量分页、页码与目录书签", "Vector pages, numbers & bookmarks", .zhHans)
+                        : (options.outputFormat == .docx
+                            ? L10n.t("套用中文排版 Word 模板", "Styled CJK Word template", .zhHans)
+                            : L10n.t("生成目标格式与矢量分页", "Build target format & pages", .zhHans))),
+                summaryEn: options.outputFormat == .epub
+                    ? "Theme-safe EPUB 3 & TOC"
+                    : (options.outputFormat == .pdf && options.pdfGenerateBookmarks
+                        ? "Vector pages, numbers & bookmarks"
+                        : (options.outputFormat == .docx ? "Styled CJK Word template" : "Build target format & pages")),
+                detailZh: "通过原生排版引擎、Pandoc 或 Typst 输出带书签页码 PDF、EPUB 3 电子书及预设样式 Word。",
+                detailEn: "Renders bookmarked PDFs, theme-safe EPUB 3 books, and styled DOCX files.",
                 bypassEffectZh: "核心步骤，无法跳过。", bypassEffectEn: "Core step; cannot be skipped.",
                 systemImage: "doc.richtext",
                 category: .output,
                 isOptional: false,
-                engineLabel: typstReady && options.outputFormat == .pdf && options.pdfEngine == .typst
-                    ? "Typst"
-                    : options.outputFormat.shortBadge,
+                engineLabel: {
+                    if typstReady && options.outputFormat == .pdf && options.pdfEngine == .typst {
+                        return "Typst"
+                    }
+                    if options.outputFormat == .pdf && options.pdfGenerateBookmarks {
+                        return L10n.t("PDF · 书签", "PDF · Bookmarks", activeLang)
+                    }
+                    if options.outputFormat == .epub {
+                        return "EPUB 3"
+                    }
+                    return options.outputFormat.shortBadge
+                }(),
                 isReady: true,
                 isEnabled: true
             ),
@@ -454,9 +476,9 @@ public enum PipelineBlueprintFactory {
             PipelineNodeSpec(
                 id: .mediaProbe,
                 titleZh: "媒体探针", titleEn: "Inspect",
-                summaryZh: "读取编码、分辨率、帧率与时长", summaryEn: "Read codec, size, FPS & duration",
-                detailZh: "先解析源文件的音视频轨道元数据，用于估算体积与选择最佳转码参数。",
-                detailEn: "Probes container and stream metadata to estimate size and optimal flags.",
+                summaryZh: "探测编码、多音轨、字幕与封面", summaryEn: "Probe codecs, tracks, subs & art",
+                detailZh: "解析分辨率、帧率、色深、全部音轨、内封字幕、专辑封面与章节信息。",
+                detailEn: "Inspects resolution, bit depth, multi-audio tracks, subtitles, cover art, and chapters.",
                 bypassEffectZh: "核心步骤，无法跳过。", bypassEffectEn: "Core step; cannot be skipped.",
                 systemImage: "info.circle",
                 category: .tool,
@@ -484,24 +506,32 @@ public enum PipelineBlueprintFactory {
                 titleZh: "编码转码", titleEn: "Transcode",
                 summaryZh: transcodeSummaryZh,
                 summaryEn: transcodeSummaryEn,
-                detailZh: "支持 Apple 硬件加速、无损换壳、帧率分辨率调整及音频响度归一化。",
-                detailEn: "Supports hardware acceleration, lossless remux, scaling, and loudness normalization.",
+                detailZh: options.voiceDenoise
+                    ? L10n.t("执行人声降噪、响度归一化与兼容编码转码（支持按目标体积反推码率）。", "Applies voice denoise, loudness normalization, and container-safe encoding.", .zhHans)
+                    : L10n.t("支持硬件加速、按目标体积压缩、竖屏防放大缩放、人声降噪与响度归一化。", "Supports HW acceleration, target-size bitrate, orientation-safe scaling, denoise, and loudnorm.", .zhHans),
+                detailEn: options.voiceDenoise
+                    ? "Applies voice denoise, loudness normalization, and container-safe encoding."
+                    : "Supports HW acceleration, target-size bitrate, orientation-safe scaling, denoise, and loudnorm.",
                 bypassEffectZh: "核心步骤，无法跳过。", bypassEffectEn: "Core step; cannot be skipped.",
                 systemImage: isCopy ? "arrow.left.arrow.right" : "cpu",
                 category: .tool,
                 isOptional: false,
-                engineLabel: isCopy
-                    ? L10n.t("无损换壳", "Remux", lang)
-                    : (hwAccelReady ? L10n.t("硬件加速", "HW Accel", lang) : "FFmpeg"),
+                engineLabel: {
+                    if isCopy { return L10n.t("无损换壳", "Remux", lang) }
+                    if options.qualityMode == .targetSize && !options.container.isAudioOnly && !options.container.isAnimatedImage {
+                        return "≤\(Int(options.targetSizeMB))MB"
+                    }
+                    return hwAccelReady ? L10n.t("硬件加速", "HW Accel", lang) : "FFmpeg"
+                }(),
                 isReady: ffmpegReady,
                 isEnabled: true
             ),
             PipelineNodeSpec(
                 id: .mediaMux,
                 titleZh: "封装输出", titleEn: "Package",
-                summaryZh: "写入目标容器并校验完成", summaryEn: "Write container and verify",
-                detailZh: "将处理后的画面与音轨重新封装进目标容器格式，不覆盖原文件。",
-                detailEn: "Muxes processed streams into the selected container without overwriting input.",
+                summaryZh: "保留多轨、封面与兼容字幕", summaryEn: "Map tracks, cover art & subtitles",
+                detailZh: "按容器规范写入多音轨、章节、专辑封面与兼容字幕，绝不覆盖原文件。",
+                detailEn: "Muxes multi-audio, chapters, album art, and compatible subtitles safely.",
                 bypassEffectZh: "核心步骤，无法跳过。", bypassEffectEn: "Core step; cannot be skipped.",
                 systemImage: "shippingbox",
                 category: .output,

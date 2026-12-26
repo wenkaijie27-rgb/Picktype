@@ -1052,6 +1052,21 @@ public struct DocumentConverterWorkbenchView: View {
                     }
                     Toggle(t("跳过页眉页脚", "Skip headers/footers"), isOn: $uiState.options.skipHeadersFooters)
                         .controlSize(.small)
+                    if uiState.options.outputFormat == .epub {
+                        Toggle(t("自动识别章节", "Auto-detect chapters"), isOn: $uiState.options.epubAutoDetectChapters)
+                            .controlSize(.small)
+                        let hasPreviewable = service.items.contains {
+                            let e = $0.inputURL.pathExtension.lowercased()
+                            return e == "txt" || e == "md" || e == "markdown"
+                        }
+                        if hasPreviewable && uiState.options.epubAutoDetectChapters {
+                            Button(t("预览章节…", "Preview Chapters…")) {
+                                uiState.refreshChapterPreview(from: service, lang: lang)
+                                uiState.showChapterPreviewSheet = true
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
                 }
             case .docTranslate:
                 Picker(t("翻译模式", "Mode"), selection: $uiState.options.translateMode) {
@@ -1060,9 +1075,24 @@ public struct DocumentConverterWorkbenchView: View {
                     }
                 }
             case .docExport:
-                Picker(t("目标格式", "Output"), selection: $uiState.options.outputFormat) {
-                    ForEach(DocumentOutputFormat.allCases) { f in
-                        Text(f.shortBadge).tag(f)
+                VStack(alignment: .leading, spacing: DS.Space.s) {
+                    Picker(t("目标格式", "Output"), selection: $uiState.options.outputFormat) {
+                        ForEach(DocumentOutputFormat.allCases) { f in
+                            Text(f.shortBadge).tag(f)
+                        }
+                    }
+                    if uiState.options.outputFormat == .epub {
+                        Toggle(t("首行缩进 2 字", "First-line indent (2em)"), isOn: $uiState.options.epubFirstLineIndent)
+                            .controlSize(.small)
+                    } else if uiState.options.outputFormat == .pdf {
+                        Toggle(t("页码与书签", "Page numbers & bookmarks"), isOn: Binding(
+                            get: { uiState.options.pdfIncludeHeaderFooter || uiState.options.pdfGenerateBookmarks },
+                            set: { on in
+                                uiState.options.pdfIncludeHeaderFooter = on
+                                uiState.options.pdfGenerateBookmarks = on
+                            }
+                        ))
+                        .controlSize(.small)
                     }
                 }
             default:

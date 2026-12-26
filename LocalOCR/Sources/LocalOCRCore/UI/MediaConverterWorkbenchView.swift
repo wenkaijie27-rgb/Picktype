@@ -986,16 +986,26 @@ public struct MediaConverterWorkbenchView: View {
             switch node.id {
             case .mediaTranscode:
                 VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Picker(t("视频编码", "Video codec"), selection: $uiState.options.videoEncoder) {
-                        ForEach(MediaVideoEncoder.allCases) { enc in
-                            Text(enc.localizedLabel(lang)).tag(enc)
+                    if !uiState.options.container.isAudioOnly && !uiState.options.container.isAnimatedImage {
+                        Picker(t("视频编码", "Video codec"), selection: $uiState.options.videoEncoder) {
+                            ForEach(uiState.options.container.supportedVideoEncoders) { enc in
+                                Text(enc.localizedLabel(lang)).tag(enc)
+                            }
                         }
                     }
+                    Toggle(t("人声降噪", "Voice denoise"), isOn: $uiState.options.voiceDenoise)
+                        .controlSize(.small)
                     Toggle(t("响度归一化", "Normalize loudness"), isOn: $uiState.options.loudnessNormalize)
                         .controlSize(.small)
                 }
             case .mediaMux:
-                Picker(t("目标容器", "Container"), selection: $uiState.options.container) {
+                Picker(t("目标容器", "Container"), selection: Binding(
+                    get: { uiState.options.container },
+                    set: { next in
+                        uiState.options.container = next
+                        uiState.options = MediaConverterService.sanitizeOptions(uiState.options)
+                    }
+                )) {
                     ForEach(MediaOutputContainer.allCases) { c in
                         Text(c.fileExtension.uppercased()).tag(c)
                     }

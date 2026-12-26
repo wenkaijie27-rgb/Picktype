@@ -6,6 +6,27 @@
 
 ---
 
+## 2026-12-26 · `v2.3.0`（build 26）：出版级文档/电子书管线与音视频格式转换深度打磨（`main`）
+
+**动机**：围绕 `雪落之前 (2).epub` 暴露出的书名污染、AI 精修误用翻译模型洗稿、TXT 零分章与 EPUB 样式硬编码问题，全面排查文档与音视频全格式转换链路，完成 4 阶段打磨并发布双架构 `v2.3.0`（并按用户要求清理旧 GitHub Releases 仅保留最新版）。
+
+### 发布内容
+- **阶段 1 · TXT 分章、EPUB 3 排版与 AI 精修安全门控（`98b7e4c`）**：
+  - 新增 `PlainTextBookStructurer.swift`：`TextEncodingDetector`（UTF-8 BOM / UTF-16 / GB18030 / Big5 / Shift-JIS）、真实 CJK 字数与语言探测、文件名副本号剥离与 YAML Frontmatter 解析、多级卷/章识别（剔除「第一回，」「第二天」等正文干扰句）、ImageIO 封面压缩（≤1600px）与防洗稿保真校验。
+  - 新增本机专用 `POST /api/polish_markdown` 端点（`translator.py` / `ocr_server.py`），硬性拦截 `HY-MT` / `TranslateGemma` / `NLLB` / `OPUS-MT` / `Seamless` 等专用翻译模型；Swift UI 与流水线同步门控并新增章节预览弹窗（零 `@State`）。
+  - 根治 `processed.md` 书名污染，拆分主题自适应 `buildEPUBCSS`（不写死白底/黑字/A4/pt 字号，支持中文首行缩进 2 字、竖排模式、`--metadata lang` 与 `--split-level` 独立分章）。
+- **阶段 2 · PDF 页码书签、Word 模板与双向去噪（`e877ab5`）**：
+  - `WebKitPDFRenderer` 新增矢量页码页脚、第 2 页起页眉与行距控制，并采用 CoreGraphics 原生 `CGPDFContextSetOutline` 写入可点击侧边栏目录书签。
+  - 新增 `DocumentDocxTemplateBuilder.swift`，按印刷风/学术风/笔记风动态生成并缓存中文字体 `reference.docx`（含经典三线表与代码块底纹）。
+  - 新增 `DocumentMarkdownCleanup.swift` 清理 EPUB/HTML 转 Markdown 产生的 `:::` / `{.calibre}` / `<div>` 噪声并提取网页 `<article>`/`<main>` 正文；升级 `extractPDFTextWithPDFKit` 去硬分隔线、过滤重复页眉页脚与页码、字号推标题并智能跨页合段。
+- **阶段 3 · 音视频转码全面打磨（`1074d97`）**：
+  - 新增容器 ↔ 编码兼容矩阵与 `sanitizeOptions`，修复 WebM/OGG/MP4 非法组合与 `libvorbis` 降级。
+  - 升级 `ffprobe` 解析（10-bit 色深、多音轨、字幕轨、章节、`attached_pic` 专辑封面不误判视频），补齐 `-map` 多轨/封面/章节/文本字幕 `mov_text`（跳过位图字幕）。
+  - 补齐竖屏防放大缩放、旋转镜像、按目标体积（MB）反推码率、GIF/WebP 专属参数面板、人声降噪（`afftdn` + `highpass`）与单 `-af` 合并、广播级双遍响度归一化、批量 1–2 并发、首帧缩略图、友好中文错误映射与体检提示。
+- **阶段 4 · 流水线同步、升版与双架构发布**：同步文档/音视频流水线文案与弹出快捷配置，统一升版 `2.3.0`（build `26`），发布 `arm64` 完整版与 `x86_64` Lite 版 `.dmg`/`.zip`/`.sha256` 并清理旧 Releases。
+
+---
+
 ## 2026-12-26 · `v2.2.0`（build 25）：可交互实时流水线、SSE 实时进度流、统一物理动效与全链路性能优化（`main`）
 
 **动机**：围绕「让用户看懂每个工作台背后的多模块协作、提升动画流畅度与运行期性能」完成 4 阶段重构并发布双架构 `v2.2.0`。

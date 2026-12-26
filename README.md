@@ -8,14 +8,14 @@
 
 ---
 
-## 下载安装（`v2.2.0`）
+## 下载安装（`v2.3.0`）
 
 在 [**GitHub Releases**](https://github.com/wenkaijie27-rgb/Picktype/releases) 下载适合这台 Mac 的安装包，打开 `.dmg`，把 App 拖进「应用程序」（同时提供 `.zip` 与 `.sha256` 校验文件）。
 
 | 版本 | 适用的 Mac | 安装包 | 包含什么 |
 | --- | --- | --- | --- |
-| **Picktype `v2.2.0`** | Apple Silicon（M 系列），macOS 26 以上 | `Picktype-AppleSilicon-v2.2.0-arm64.dmg` | 全部功能，模型按需下载 |
-| **Picktype Lite `v2.2.0`** | Intel，macOS 26 | `Picktype-Lite-v2.2.0-Intel-macOS26.dmg` | 截屏识别、翻译、长截屏、取色、会议录制、音视频与文档格式转换；不需要 Python 和模型 |
+| **Picktype `v2.3.0`** | Apple Silicon（M 系列），macOS 26 以上 | `Picktype-AppleSilicon-v2.3.0-arm64.dmg` | 全部功能，模型按需下载 |
+| **Picktype Lite `v2.3.0`** | Intel，macOS 26 | `Picktype-Lite-v2.3.0-Intel-macOS26.dmg` | 截屏识别、翻译、长截屏、取色、会议录制、音视频与文档格式转换；不需要 Python 和模型 |
 
 > **从 LocalOCR 平滑升级**：`v2.0.x` 已更名为 **Picktype / Picktype Lite** 并换装全新浅/深色自适应图标，同时保留原有的 Bundle ID、签名证书名称、设置项、模型目录与系统权限，升级后无需重新配置。
 
@@ -30,7 +30,7 @@
 - **零抢焦弹窗与 T=0 冻屏截屏**：按下快捷键或点击菜单栏弹窗截屏瞬间定格所有屏幕，下拉菜单与悬停提示不会收回；支持内存直传 Apple Vision 识别。
 - **截屏翻译**：识别后翻译成你选的语言，可用 Google、微软、Apple 离线翻译；完整版还支持本地模型或自定义 API Key。
 - **滚动长截屏 & 屏幕取色**：滚动自动拼接成一张长图，支持裁切、阴影开关与多格式导出；像素放大镜取色并自动复制色号。
-- **音视频与文档格式转换（FFmpeg + Pandoc / 原生排版 / Layer 3 解析与双语翻译）**：单文件或批量拖入，支持音视频硬件加速（H.264 / H.265 VideoToolbox）、CPU 软件编码（x264 / x265 / SVT-AV1）、无损换壳（`-c copy`）、提取音频（FLAC / M4A / MP3 / Opus / WAV）、动图 GIF / WebP 与响度归一化；同时支持 `MD / TXT / DOCX / DOC / RTF / RTFD / HTML / EPUB / TEX / PDF` 互转、原生 `WebKit` 矢量多页 PDF（印刷风 / 学术风 / 笔记风）、可选 `Typst`、AI 排版精修与转换并生成单语/双语对照文档（完整版额外支持内置视觉版面识别扫描件及按需安装 `MarkItDown` / `Docling` 解析 `PDF / PPTX / XLSX`）。
+- **音视频与文档格式转换（出版级电子书、PDF 书签、Word 模板与 FFmpeg 多轨转码）**：单文件或批量拖入。文档端内置 `TextEncodingDetector`（UTF-8 / UTF-16 / GB18030 / Big5 / Shift-JIS）与 TXT 多级卷章识别预览，导出主题自适应 **EPUB 3**（保留阅读器深色/护眼主题、默认中文首行缩进 2 字、封面自动压缩 ≤1600px、真实书名与语言标签、独立分章 XHTML）、带页眉页码与侧边栏书签的矢量 PDF、三套中文字体 `reference.docx` Word 模板、EPUB/HTML 转 Markdown 噪声清理与网页正文提取；AI 排版精修独立走 `/api/polish_markdown` 并拦截专用翻译模型防洗稿。音视频端提供容器-编码兼容矩阵、多音轨/章节/专辑封面/兼容字幕映射、竖屏防放大缩放、旋转镜像、按目标体积（MB）反推码率、GIF/WebP 专属参数面板、人声降噪、双遍响度归一化与可选双并发（完整版额外支持内置视觉版面识别扫描件及按需安装 `MarkItDown` / `Docling` 解析 `PDF / PPTX / XLSX`）。
 - **会议录制**：使用 ScreenCaptureKit 录系统声音和麦克风，不给会议软件注入插件。默认按 `⌥⇧R` 开始/停止，状态栏红点可按需关闭。
 - **全 App 撤销/重做与缓冲恢复默认**：设置顶栏提供 `↶`/`↷`（`⌘Z`/`⇧⌘Z`，文本框编辑优先）与区分「当前页 / 全部」的可撤销恢复默认弹窗。
 - **排障与 AI 辅助诊断**：脱敏日志与 `.zip` 诊断包导出、区分「对话式引导 / 任务式 Agent / GitHub 问题报告」的三套 AI 排障提示词、白名单 `picktype-fix.json` 差异预览导入、默认关闭的 `127.0.0.1` 只读 MCP 服务与 `--cli` 命令行。
