@@ -404,7 +404,7 @@ public struct DocumentConverterWorkbenchView: View {
                     }
                 }
 
-                if [.pdf, .html, .epub].contains(uiState.options.outputFormat) {
+                if [.pdf, .html, .epub, .docx].contains(uiState.options.outputFormat) {
                     SettingsRow(t("视觉风格", "Visual style")) {
                         Picker("", selection: $uiState.options.stylePreset) {
                             ForEach(DocumentStylePreset.allCases) { preset in
@@ -415,11 +415,16 @@ public struct DocumentConverterWorkbenchView: View {
                         .labelsHidden()
                         .frame(width: 210)
                     }
+                    if uiState.options.outputFormat == .docx {
+                        Text(t("Word 导出将套用对应中文字体、表格与代码块样式", "Word export applies matching fonts, tables & code style"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if uiState.options.outputFormat == .pdf {
                     DisclosureGroup(
-                        t("字号与页边距", "Font size & margins"),
+                        t("排版与页码细节", "Typography & page details"),
                         isExpanded: $uiState.showTypographyAdvanced
                     ) {
                         VStack(alignment: .leading, spacing: DS.Space.s) {
@@ -440,6 +445,26 @@ public struct DocumentConverterWorkbenchView: View {
                                 )
                                 .frame(width: 120)
                             }
+                            SettingsRow(t("正文行距", "Line spacing")) {
+                                Picker("", selection: $uiState.options.pdfLineSpacing) {
+                                    ForEach(DocumentLineSpacing.allCases) { spacing in
+                                        Text(spacing.localizedLabel(lang)).tag(spacing)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 190)
+                            }
+                            Toggle(
+                                t("显示页眉与页码", "Show header & page numbers"),
+                                isOn: $uiState.options.pdfIncludeHeaderFooter
+                            )
+                            .toggleStyle(.checkbox)
+                            Toggle(
+                                t("生成侧边栏目录书签", "Generate sidebar PDF bookmarks"),
+                                isOn: $uiState.options.pdfGenerateBookmarks
+                            )
+                            .toggleStyle(.checkbox)
                         }
                         .padding(.top, DS.Space.s)
                     }
@@ -636,6 +661,20 @@ public struct DocumentConverterWorkbenchView: View {
                     )
                     .toggleStyle(.checkbox)
                 }
+
+                if uiState.options.outputFormat == .md {
+                    Toggle(
+                        t("清理多余样式标记（去 div / span 噪声）", "Strip redundant style & div/span markup"),
+                        isOn: $uiState.options.cleanConvertedMarkdown
+                    )
+                    .toggleStyle(.checkbox)
+                }
+
+                Toggle(
+                    t("网页输入仅提取正文（过滤导航与脚本）", "Extract main article from HTML inputs"),
+                    isOn: $uiState.options.htmlExtractArticle
+                )
+                .toggleStyle(.checkbox)
 
                 if uiState.options.outputFormat == .epub {
                     Divider()

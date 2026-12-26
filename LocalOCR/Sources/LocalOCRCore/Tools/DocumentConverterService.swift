@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Foundation
 import Observation
 import PDFKit
@@ -112,6 +113,30 @@ public enum DocumentPaperSize: String, CaseIterable, Identifiable, Codable, Send
     }
 }
 
+public enum DocumentLineSpacing: String, CaseIterable, Identifiable, Codable, Sendable {
+    case compact
+    case standard
+    case relaxed
+
+    public var id: String { rawValue }
+
+    public var cssValue: String {
+        switch self {
+        case .compact: "1.45"
+        case .standard: "1.68"
+        case .relaxed: "1.92"
+        }
+    }
+
+    public func localizedLabel(_ lang: AppLanguage) -> String {
+        switch self {
+        case .compact: L10n.t("紧凑", "Compact", lang)
+        case .standard: L10n.t("标准", "Standard", lang)
+        case .relaxed: L10n.t("舒展", "Relaxed", lang)
+        }
+    }
+}
+
 public struct DocumentConversionOptions: Codable, Equatable, Sendable {
     public var outputFormat: DocumentOutputFormat = .pdf
     public var pdfEngine: DocumentPDFEngine = .nativeWebKit
@@ -119,6 +144,11 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
     public var paperSize: DocumentPaperSize = .a4
     public var fontSizePt: Int = 11
     public var marginMillimeters: Int = 20
+    public var pdfIncludeHeaderFooter: Bool = true
+    public var pdfGenerateBookmarks: Bool = true
+    public var pdfLineSpacing: DocumentLineSpacing = .standard
+    public var htmlExtractArticle: Bool = true
+    public var cleanConvertedMarkdown: Bool = true
     public var includeTOC: Bool = false
     public var tocDepth: Int = 3
     public var extractMedia: Bool = true
@@ -156,6 +186,7 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case outputFormat, pdfEngine, stylePreset, paperSize, fontSizePt, marginMillimeters
+        case pdfIncludeHeaderFooter, pdfGenerateBookmarks, pdfLineSpacing, htmlExtractArticle, cleanConvertedMarkdown
         case includeTOC, tocDepth, extractMedia, useGFM, epubTitle, epubAuthor, epubCoverPath, outputDirectory
         case epubAutoDetectChapters, epubChapterRule, epubCustomChapterRegex, epubParagraphMode
         case epubFirstLineIndent, epubOptimizeCover, epubVerticalWriting, epubLanguageOverride, epubExcludedChapterLines
@@ -170,6 +201,11 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
         paperSize = try c.decodeIfPresent(DocumentPaperSize.self, forKey: .paperSize) ?? .a4
         fontSizePt = try c.decodeIfPresent(Int.self, forKey: .fontSizePt) ?? 11
         marginMillimeters = try c.decodeIfPresent(Int.self, forKey: .marginMillimeters) ?? 20
+        pdfIncludeHeaderFooter = try c.decodeIfPresent(Bool.self, forKey: .pdfIncludeHeaderFooter) ?? true
+        pdfGenerateBookmarks = try c.decodeIfPresent(Bool.self, forKey: .pdfGenerateBookmarks) ?? true
+        pdfLineSpacing = try c.decodeIfPresent(DocumentLineSpacing.self, forKey: .pdfLineSpacing) ?? .standard
+        htmlExtractArticle = try c.decodeIfPresent(Bool.self, forKey: .htmlExtractArticle) ?? true
+        cleanConvertedMarkdown = try c.decodeIfPresent(Bool.self, forKey: .cleanConvertedMarkdown) ?? true
         includeTOC = try c.decodeIfPresent(Bool.self, forKey: .includeTOC) ?? false
         tocDepth = try c.decodeIfPresent(Int.self, forKey: .tocDepth) ?? 3
         extractMedia = try c.decodeIfPresent(Bool.self, forKey: .extractMedia) ?? true
@@ -501,7 +537,8 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
         _ htmlFileURL: URL,
         readAccessURL: URL,
         outputURL: URL,
-        options: DocumentConversionOptions
+        options: DocumentConversionOptions,
+        documentTitle: String = ""
     ) async throws {
         // Ensure AppKit is initialized (safe no-op in GUI app, required for headless swift test).
         _ = NSApplication.shared
@@ -540,7 +577,7 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
         // Wait briefly for webfonts and local images to settle.
         try? await Task.sleep(for: .milliseconds(80))
 
-        // Measure total document height and block boundaries for smart page breaks.
+        // Measure total document height, block boundaries, and headings for smart page breaks & bookmarks.
         let metrics = await Self.measureLayout(in: wv, fallbackHeight: printableHeight)
         let totalHeight = max(printableHeight, metrics.totalHeight)
         let slices = DocumentConverterService.computePageSlices(
@@ -557,13 +594,16 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
             throw DocumentConverterError.pdfRenderFailed("WebKit returned empty or invalid PDF data")
         }
 
-        // Slice the vector page into exact multi-page PDF sheets with margins.
+        // Slice the vector page into exact multi-page PDF sheets with margins, optional header/footer & bookmarks.
         try Self.paginateVectorPDF(
             sourceData: sourceData,
             slices: slices,
+            headings: metrics.headings,
             paperSize: paper,
             marginPt: marginPt,
-            outputURL: outputURL
+            outputURL: outputURL,
+            documentTitle: documentTitle,
+            options: options
         )
 
         guard Self.isValidPDFFile(at: outputURL) else {
@@ -571,9 +611,16 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
         }
     }
 
+    private struct MeasuredHeading {
+        let level: Int
+        let text: String
+        let top: CGFloat
+    }
+
     private struct MeasuredLayout {
         let totalHeight: CGFloat
         let blocks: [(top: CGFloat, bottom: CGFloat)]
+        let headings: [MeasuredHeading]
     }
 
     private static func measureLayout(in webView: WKWebView, fallbackHeight: CGFloat) async -> MeasuredLayout {
@@ -587,6 +634,7 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
           const selectors = 'h1,h2,h3,h4,p,pre,blockquote,table,ul,ol,li,figure,img,hr';
           const nodes = Array.from(document.querySelectorAll(selectors));
           const blocks = [];
+          const headings = [];
           for (const el of nodes) {
             const r = el.getBoundingClientRect();
             const top = r.top + window.scrollY;
@@ -594,14 +642,21 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
             if (bottom > top + 1 && bottom <= docH + 4) {
               blocks.push([top, bottom]);
             }
+            const tag = el.tagName ? el.tagName.toLowerCase() : '';
+            if (tag === 'h1' || tag === 'h2' || tag === 'h3') {
+              const text = (el.innerText || el.textContent || '').trim();
+              if (text.length > 0) {
+                headings.push({ level: parseInt(tag.charAt(1), 10), text: text.slice(0, 120), top: top });
+              }
+            }
           }
-          return { totalHeight: docH, blocks: blocks };
+          return { totalHeight: docH, blocks: blocks, headings: headings };
         })();
         """
         return await withCheckedContinuation { cont in
             webView.evaluateJavaScript(script) { value, _ in
                 guard let dict = value as? [String: Any] else {
-                    cont.resume(returning: MeasuredLayout(totalHeight: fallbackHeight, blocks: []))
+                    cont.resume(returning: MeasuredLayout(totalHeight: fallbackHeight, blocks: [], headings: []))
                     return
                 }
                 let rawH = (dict["totalHeight"] as? NSNumber)?.doubleValue ?? Double(fallbackHeight)
@@ -612,7 +667,22 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
                         parsedBlocks.append((top: CGFloat(pair[0].doubleValue), bottom: CGFloat(pair[1].doubleValue)))
                     }
                 }
-                cont.resume(returning: MeasuredLayout(totalHeight: CGFloat(max(Double(fallbackHeight), rawH)), blocks: parsedBlocks))
+                var parsedHeadings: [MeasuredHeading] = []
+                if let rawHeadings = dict["headings"] as? [[String: Any]] {
+                    for h in rawHeadings {
+                        let lvl = (h["level"] as? NSNumber)?.intValue ?? 1
+                        let text = (h["text"] as? String) ?? ""
+                        let top = CGFloat((h["top"] as? NSNumber)?.doubleValue ?? 0)
+                        if !text.isEmpty {
+                            parsedHeadings.append(MeasuredHeading(level: max(1, min(3, lvl)), text: text, top: top))
+                        }
+                    }
+                }
+                cont.resume(returning: MeasuredLayout(
+                    totalHeight: CGFloat(max(Double(fallbackHeight), rawH)),
+                    blocks: parsedBlocks,
+                    headings: parsedHeadings
+                ))
             }
         }
     }
@@ -642,9 +712,12 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
     private static func paginateVectorPDF(
         sourceData: Data,
         slices: [(top: CGFloat, height: CGFloat)],
+        headings: [MeasuredHeading],
         paperSize: CGSize,
         marginPt: CGFloat,
-        outputURL: URL
+        outputURL: URL,
+        documentTitle: String,
+        options: DocumentConversionOptions
     ) throws {
         guard let provider = CGDataProvider(data: sourceData as CFData),
               let srcDoc = CGPDFDocument(provider),
@@ -665,8 +738,13 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
         let effectiveSlices: [(top: CGFloat, height: CGFloat)] = slices.isEmpty
             ? [(top: 0, height: min(printableHeight / max(0.01, scale), max(1, sourceRect.height)))]
             : slices
+        let totalPages = effectiveSlices.count
+        let trimmedTitle = documentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let headerTitle = trimmedTitle.count > 48 ? String(trimmedTitle.prefix(48)) + "…" : trimmedTitle
+        let metaColor = NSColor(calibratedRed: 0.431, green: 0.431, blue: 0.451, alpha: 1.0)
+        let metaFont = NSFont.systemFont(ofSize: 8.5, weight: .regular)
 
-        for slice in effectiveSlices {
+        for (pageIndex, slice) in effectiveSlices.enumerated() {
             let maxSourceH = max(1, sourceRect.height - slice.top)
             let clampedSliceH = max(1, min(slice.height, maxSourceH, printableHeight / max(0.01, scale)))
             let scaledSliceH = clampedSliceH * scale
@@ -692,10 +770,121 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
             }
             ctx.drawPDFPage(srcPage)
             ctx.restoreGState()
+
+            if options.pdfIncludeHeaderFooter {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: metaFont,
+                    .foregroundColor: metaColor,
+                ]
+                // Footer page number centered
+                let footerStr = "\(pageIndex + 1) / \(totalPages)"
+                let footerLine = CTLineCreateWithAttributedString(NSAttributedString(string: footerStr, attributes: attrs))
+                let footerWidth = CTLineGetTypographicBounds(footerLine, nil, nil, nil)
+                let footerX = max(marginPt, (paperSize.width - CGFloat(footerWidth)) / 2.0)
+                let footerY = max(10.0, marginPt * 0.42)
+                ctx.saveGState()
+                ctx.textMatrix = .identity
+                ctx.textPosition = CGPoint(x: footerX, y: footerY)
+                CTLineDraw(footerLine, ctx)
+                ctx.restoreGState()
+
+                // Header title on pages 2+
+                if pageIndex >= 1 && !headerTitle.isEmpty {
+                    let headerY = paperSize.height - max(14.0, marginPt * 0.55)
+                    let headerLine = CTLineCreateWithAttributedString(NSAttributedString(string: headerTitle, attributes: attrs))
+                    ctx.saveGState()
+                    ctx.textMatrix = .identity
+                    ctx.textPosition = CGPoint(x: marginPt, y: headerY)
+                    CTLineDraw(headerLine, ctx)
+                    ctx.setStrokeColor(CGColor(red: 0.82, green: 0.82, blue: 0.84, alpha: 1.0))
+                    ctx.setLineWidth(0.4)
+                    ctx.move(to: CGPoint(x: marginPt, y: headerY - 4.0))
+                    ctx.addLine(to: CGPoint(x: paperSize.width - marginPt, y: headerY - 4.0))
+                    ctx.strokePath()
+                    ctx.restoreGState()
+                }
+            }
+
             ctx.endPDFPage()
         }
 
+        if options.pdfGenerateBookmarks && !headings.isEmpty {
+            if let outlineDict = buildCGOutlineDictionary(
+                headings: headings,
+                slices: effectiveSlices,
+                pageCount: totalPages,
+                paperSize: paperSize,
+                marginPt: marginPt,
+                scale: scale
+            ) {
+                CGPDFContextSetOutline(ctx, outlineDict as CFDictionary)
+            }
+        }
+
         ctx.closePDF()
+    }
+
+    private static func buildCGOutlineDictionary(
+        headings: [MeasuredHeading],
+        slices: [(top: CGFloat, height: CGFloat)],
+        pageCount: Int,
+        paperSize: CGSize,
+        marginPt: CGFloat,
+        scale: CGFloat
+    ) -> [CFString: Any]? {
+        final class OutlineNode {
+            let level: Int
+            let title: String
+            let pageNumber: Int
+            let rect: CGRect
+            var children: [OutlineNode] = []
+            init(level: Int, title: String, pageNumber: Int, rect: CGRect) {
+                self.level = level
+                self.title = title
+                self.pageNumber = pageNumber
+                self.rect = rect
+            }
+            func toDict() -> [CFString: Any] {
+                var d: [CFString: Any] = [
+                    kCGPDFOutlineTitle: title,
+                    kCGPDFOutlineDestination: pageNumber,
+                    kCGPDFOutlineDestinationRect: rect.dictionaryRepresentation,
+                ]
+                if !children.isEmpty {
+                    d[kCGPDFOutlineChildren] = children.map { $0.toDict() }
+                }
+                return d
+            }
+        }
+
+        let root = OutlineNode(level: 0, title: "", pageNumber: 1, rect: .zero)
+        var stack: [OutlineNode] = [root]
+
+        for h in headings {
+            let sliceIndex: Int = {
+                if let exact = slices.firstIndex(where: { h.top >= $0.top - 2 && h.top < $0.top + $0.height }) {
+                    return exact
+                }
+                if let after = slices.lastIndex(where: { $0.top <= h.top }) {
+                    return after
+                }
+                return 0
+            }()
+            let safePageIdx = max(0, min(pageCount - 1, sliceIndex))
+            let sliceTop = slices.indices.contains(safePageIdx) ? slices[safePageIdx].top : 0
+            let destY = max(marginPt, min(paperSize.height - marginPt, paperSize.height - marginPt - (h.top - sliceTop) * scale))
+            let destRect = CGRect(x: marginPt, y: max(0, destY - 20), width: max(1, paperSize.width - marginPt * 2), height: 24)
+            let node = OutlineNode(level: h.level, title: h.text, pageNumber: safePageIdx + 1, rect: destRect)
+
+            while stack.count > 1 && stack.last!.level >= h.level {
+                stack.removeLast()
+            }
+            stack.last!.children.append(node)
+            stack.append(node)
+        }
+
+        guard !root.children.isEmpty else { return nil }
+        return [kCGPDFOutlineChildren: root.children.map { $0.toDict() }]
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -1128,7 +1317,8 @@ public final class DocumentConverterService {
         authorOverride: String? = nil,
         languageCode: String? = nil,
         epubSplitLevel: Int? = nil,
-        coverImageOverride: URL? = nil
+        coverImageOverride: URL? = nil,
+        referenceDocURL: URL? = nil
     ) -> [String] {
         var args: [String] = [inputURL.path, "-o", outputURL.path]
 
@@ -1191,6 +1381,11 @@ public final class DocumentConverterService {
             }
         case .docx, .rtf:
             args.append("--standalone")
+            if options.outputFormat == .docx,
+               let referenceDocURL,
+               FileManager.default.fileExists(atPath: referenceDocURL.path) {
+                args.append(contentsOf: ["--reference-doc", referenceDocURL.path])
+            }
         case .txt:
             args.append(contentsOf: ["-t", "plain", "--wrap=none"])
         case .pdf:
@@ -1386,13 +1581,17 @@ public final class DocumentConverterService {
         }
         """
 
+        let lineHeight = options.pdfLineSpacing.cssValue
         switch options.stylePreset {
         case .print:
             return baseCommon + """
             body {
                 font-family: "Songti SC", "STSong", Georgia, "Noto Serif CJK SC", serif;
-                line-height: 1.72;
+                line-height: \(lineHeight);
                 text-align: justify;
+                orphans: 2;
+                widows: 2;
+                font-kerning: normal;
             }
             h1 { font-size: 1.85em; border-bottom: 1px solid #d1d1d6; padding-bottom: 0.3em; margin: 0.8em 0 0.6em; }
             h2 { font-size: 1.4em; margin: 1.2em 0 0.5em; }
@@ -1409,8 +1608,11 @@ public final class DocumentConverterService {
             return baseCommon + """
             body {
                 font-family: "Times New Roman", "Songti SC", "STSong", serif;
-                line-height: 1.55;
+                line-height: \(lineHeight);
                 text-align: justify;
+                orphans: 2;
+                widows: 2;
+                font-kerning: normal;
             }
             h1 { font-size: 1.6em; text-align: center; margin: 0.6em 0 0.7em; }
             h2 { font-size: 1.25em; margin: 1.1em 0 0.4em; }
@@ -1429,7 +1631,10 @@ public final class DocumentConverterService {
             return baseCommon + """
             body {
                 font-family: -apple-system, "PingFang SC", "SF Pro Text", "Helvetica Neue", sans-serif;
-                line-height: 1.65;
+                line-height: \(lineHeight);
+                orphans: 2;
+                widows: 2;
+                font-kerning: normal;
             }
             h1 { font-size: 1.75em; font-weight: 700; margin: 0.6em 0 0.5em; }
             h2 { font-size: 1.32em; font-weight: 600; margin: 1.1em 0 0.4em; color: #1d1d1f; }
@@ -1633,14 +1838,16 @@ public final class DocumentConverterService {
         htmlFileURL: URL,
         readAccessURL: URL,
         outputURL: URL,
-        options: DocumentConversionOptions
+        options: DocumentConversionOptions,
+        documentTitle: String = ""
     ) async throws {
         let renderer = WebKitPDFRenderer()
         try await renderer.renderFileURL(
             htmlFileURL,
             readAccessURL: readAccessURL,
             outputURL: outputURL,
-            options: options
+            options: options,
+            documentTitle: documentTitle
         )
     }
 
@@ -2027,7 +2234,10 @@ public final class DocumentConverterService {
 
         case .pdfKitText:
             markItemStatus(itemID, .converting(stage: L10n.t("提取 PDF 文本…", "Extracting PDF text…", lang)))
-            let extracted = DocumentMarkdownPipeline.extractPDFTextWithPDFKit(at: inputURL)
+            let extracted = DocumentMarkdownPipeline.extractPDFTextWithPDFKit(
+                at: inputURL,
+                skipHeadersFooters: options.skipHeadersFooters
+            )
             if DocumentMarkdownPipeline.shouldUseVisualOCRForPDF(
                 avgCharsPerPage: extracted.avgCharsPerPage,
                 framework: options.parseFramework,
@@ -2051,7 +2261,8 @@ public final class DocumentConverterService {
                 ext: ext,
                 tempDir: tempDir,
                 pandocPath: pandocPath,
-                textutilPath: textutilPath
+                textutilPath: textutilPath,
+                options: options
             )
         }
 
@@ -2227,10 +2438,19 @@ public final class DocumentConverterService {
         ext: String,
         tempDir: URL,
         pandocPath: String?,
-        textutilPath: String?
+        textutilPath: String?,
+        options: DocumentConversionOptions
     ) async throws -> String {
         if ext == "md" || ext == "markdown" || ext == "txt" {
             return try TextEncodingDetector.readTextFile(at: inputURL).text
+        }
+        var effectiveInput = inputURL
+        if (ext == "html" || ext == "htm") && options.htmlExtractArticle {
+            let rawHTML = try TextEncodingDetector.readTextFile(at: inputURL).text
+            let articleHTML = DocumentMarkdownCleanup.extractMainArticleHTML(rawHTML)
+            let articleURL = tempDir.appendingPathComponent("article.html")
+            try articleHTML.write(to: articleURL, atomically: true, encoding: .utf8)
+            effectiveInput = articleURL
         }
         let interimMD = tempDir.appendingPathComponent("interim.md")
         var mdOpts = DocumentConversionOptions()
@@ -2238,32 +2458,36 @@ public final class DocumentConverterService {
         mdOpts.useGFM = true
         mdOpts.extractMedia = false
 
+        let rawMarkdown: String
         if (ext == "doc" || ext == "rtfd"), let textutilPath, let pandocPath {
             let interimHTML = tempDir.appendingPathComponent("interim.html")
             try await runProcess(
                 executable: textutilPath,
-                arguments: ["-convert", "html", "-output", interimHTML.path, inputURL.path],
+                arguments: ["-convert", "html", "-output", interimHTML.path, effectiveInput.path],
                 toolName: "textutil"
             )
             let args = Self.buildPandocArguments(inputURL: interimHTML, outputURL: interimMD, inputFormatOverride: "html", options: mdOpts)
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
-            return try String(contentsOf: interimMD, encoding: .utf8)
-        }
-        if let pandocPath {
-            let args = Self.buildPandocArguments(inputURL: inputURL, outputURL: interimMD, options: mdOpts)
+            rawMarkdown = try TextEncodingDetector.readTextFile(at: interimMD).text
+        } else if let pandocPath {
+            let args = Self.buildPandocArguments(inputURL: effectiveInput, outputURL: interimMD, options: mdOpts)
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
-            return try String(contentsOf: interimMD, encoding: .utf8)
-        }
-        if Self.textutilSupportedInputExtensions.contains(ext), let textutilPath {
+            rawMarkdown = try TextEncodingDetector.readTextFile(at: interimMD).text
+        } else if Self.textutilSupportedInputExtensions.contains(ext), let textutilPath {
             let interimTXT = tempDir.appendingPathComponent("interim.txt")
             try await runProcess(
                 executable: textutilPath,
-                arguments: ["-convert", "txt", "-output", interimTXT.path, inputURL.path],
+                arguments: ["-convert", "txt", "-output", interimTXT.path, effectiveInput.path],
                 toolName: "textutil"
             )
-            return try String(contentsOf: interimTXT, encoding: .utf8)
+            rawMarkdown = try TextEncodingDetector.readTextFile(at: interimTXT).text
+        } else {
+            throw DocumentConverterError.pandocRequired(sourceExt: ext, targetFormat: .md)
         }
-        throw DocumentConverterError.pandocRequired(sourceExt: ext, targetFormat: .md)
+        if options.cleanConvertedMarkdown && ["epub", "html", "htm", "docx", "doc", "rtfd"].contains(ext) {
+            return DocumentMarkdownCleanup.cleanPandocMarkdown(rawMarkdown)
+        }
+        return rawMarkdown
     }
 
     private func polishMarkdownWithAI(
@@ -2489,6 +2713,13 @@ public final class DocumentConverterService {
                     }
                 }
             }
+        } else if (ext == "html" || ext == "htm") && options.htmlExtractArticle {
+            if let decoded = try? TextEncodingDetector.readTextFile(at: inputURL) {
+                let articleHTML = DocumentMarkdownCleanup.extractMainArticleHTML(decoded.text)
+                let articleURL = tempDir.appendingPathComponent("article.html")
+                try articleHTML.write(to: articleURL, atomically: true, encoding: .utf8)
+                effectiveInputURL = articleURL
+            }
         }
         if options.outputFormat == .epub && resolvedLang.isEmpty {
             resolvedLang = "zh-CN"
@@ -2508,6 +2739,15 @@ public final class DocumentConverterService {
             guard FileManager.default.fileExists(atPath: coverSrc.path) else { return nil }
             let dest = tempDir.appendingPathComponent("cover_opt.jpg")
             return PlainTextBookStructurer.optimizeCoverImage(at: coverSrc, into: dest)
+        }()
+
+        let referenceDocURL: URL? = {
+            guard options.outputFormat == .docx, let pandocPath else { return nil }
+            return DocumentDocxTemplateBuilder.prepareReferenceDocx(
+                pandocPath: pandocPath,
+                preset: options.stylePreset,
+                fontSizePt: options.fontSizePt
+            )
         }()
 
         let mediaExtractDir: URL? = {
@@ -2531,9 +2771,17 @@ public final class DocumentConverterService {
                 authorOverride: resolvedAuthor,
                 languageCode: resolvedLang.isEmpty ? nil : resolvedLang,
                 epubSplitLevel: resolvedSplitLevel,
-                coverImageOverride: optimizedCoverURL
+                coverImageOverride: optimizedCoverURL,
+                referenceDocURL: referenceDocURL
             )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
+            if options.outputFormat == .md
+                && options.cleanConvertedMarkdown
+                && ["epub", "html", "htm", "docx"].contains(ext),
+               let outMD = try? TextEncodingDetector.readTextFile(at: outputURL).text {
+                let cleaned = DocumentMarkdownCleanup.cleanPandocMarkdown(outMD)
+                try cleaned.write(to: outputURL, atomically: true, encoding: .utf8)
+            }
 
         case .textutil:
             guard let textutilPath else { throw DocumentConverterError.toolMissing("textutil") }
@@ -2561,9 +2809,16 @@ public final class DocumentConverterService {
                 authorOverride: resolvedAuthor,
                 languageCode: resolvedLang.isEmpty ? nil : resolvedLang,
                 epubSplitLevel: resolvedSplitLevel,
-                coverImageOverride: optimizedCoverURL
+                coverImageOverride: optimizedCoverURL,
+                referenceDocURL: referenceDocURL
             )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
+            if options.outputFormat == .md
+                && options.cleanConvertedMarkdown,
+               let outMD = try? TextEncodingDetector.readTextFile(at: outputURL).text {
+                let cleaned = DocumentMarkdownCleanup.cleanPandocMarkdown(outMD)
+                try cleaned.write(to: outputURL, atomically: true, encoding: .utf8)
+            }
 
         case .nativeMarkdown:
             let mdText = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
@@ -2616,7 +2871,8 @@ public final class DocumentConverterService {
                     htmlFileURL: tempHTML,
                     readAccessURL: originalInputURL.deletingLastPathComponent(),
                     outputURL: outputURL,
-                    options: options
+                    options: options,
+                    documentTitle: resolvedTitle
                 )
             } else if let pandocPath, ext != "doc", ext != "rtfd" {
                 var htmlOpts = options
@@ -2634,7 +2890,8 @@ public final class DocumentConverterService {
                     htmlFileURL: tempHTML,
                     readAccessURL: tempDir,
                     outputURL: outputURL,
-                    options: options
+                    options: options,
+                    documentTitle: resolvedTitle
                 )
             } else if ext == "md" || ext == "markdown" || ext == "txt" {
                 let raw = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
@@ -2650,7 +2907,8 @@ public final class DocumentConverterService {
                     htmlFileURL: tempHTML,
                     readAccessURL: tempDir,
                     outputURL: outputURL,
-                    options: options
+                    options: options,
+                    documentTitle: resolvedTitle
                 )
             } else if let textutilPath {
                 let interimHTML = tempDir.appendingPathComponent("interim.html")
@@ -2670,7 +2928,8 @@ public final class DocumentConverterService {
                     htmlFileURL: tempHTML,
                     readAccessURL: tempDir,
                     outputURL: outputURL,
-                    options: options
+                    options: options,
+                    documentTitle: resolvedTitle
                 )
             } else {
                 throw DocumentConverterError.toolMissing("pandoc / textutil")

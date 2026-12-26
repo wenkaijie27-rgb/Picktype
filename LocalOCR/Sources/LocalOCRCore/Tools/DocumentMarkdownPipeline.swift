@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PDFKit
 
@@ -324,30 +325,183 @@ public enum DocumentMarkdownPipeline {
     }
 
     /// Pure PDF text extraction via PDFKit for selectable PDFs (works on both Full and Lite).
-    public static func extractPDFTextWithPDFKit(at url: URL) -> (markdown: String, pageCount: Int, avgCharsPerPage: Double) {
+    /// Strips repeated headers/footers & page numbers, infers headings from font sizes, and merges cross-page sentences.
+    public static func extractPDFTextWithPDFKit(
+        at url: URL,
+        skipHeadersFooters: Bool = true
+    ) -> (markdown: String, pageCount: Int, avgCharsPerPage: Double) {
         guard let doc = PDFDocument(url: url) else {
             return ("", 0, 0)
         }
         let count = doc.pageCount
         guard count > 0 else { return ("", 0, 0) }
 
-        var pages: [String] = []
+        struct ExtractedLine {
+            let text: String
+            let maxFontSize: CGFloat
+        }
+
+        var rawPages: [[ExtractedLine]] = []
         var totalChars = 0
         for i in 0..<count {
-            guard let page = doc.page(at: i), let raw = page.string else { continue }
-            let cleaned = raw
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-                .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty {
-                pages.append(cleaned)
-                totalChars += cleaned.count
+            guard let page = doc.page(at: i) else {
+                rawPages.append([])
+                continue
+            }
+            let pageLines = extractLinesWithFontSizes(from: page)
+            totalChars += pageLines.reduce(0) { $0 + $1.text.count }
+            rawPages.append(pageLines.map { ExtractedLine(text: $0.text, maxFontSize: $0.maxFontSize) })
+        }
+
+        // Detect repeated first/last lines across pages when pageCount >= 3.
+        var repeatedTemplates: Set<String> = []
+        if skipHeadersFooters && count >= 3 {
+            var counts: [String: Int] = [:]
+            for lines in rawPages where !lines.isEmpty {
+                let candidates = Set([
+                    normalizeHeaderFooterTemplate(lines.first!.text),
+                    normalizeHeaderFooterTemplate(lines.last!.text),
+                ])
+                for tmpl in candidates where !tmpl.isEmpty && tmpl.count <= 80 {
+                    counts[tmpl, default: 0] += 1
+                }
+            }
+            let threshold = max(2, Int(ceil(Double(count) * 0.4)))
+            for (tmpl, hits) in counts where hits >= threshold {
+                repeatedTemplates.insert(tmpl)
             }
         }
+
+        // Collect all font sizes to estimate median body font size.
+        var allSizes: [CGFloat] = []
+        for lines in rawPages {
+            for ln in lines where ln.maxFontSize > 0 {
+                allSizes.append(ln.maxFontSize)
+            }
+        }
+        allSizes.sort()
+        let medianFontSize: CGFloat = allSizes.isEmpty ? 11.0 : allSizes[allSizes.count / 2]
+        let headingThreshold = medianFontSize * 1.28
+
+        var outputBlocks: [String] = []
+        var seenTopHeading = false
+
+        for (pageIdx, lines) in rawPages.enumerated() {
+            var filtered: [ExtractedLine] = []
+            for (lineIdx, ln) in lines.enumerated() {
+                let trimmed = ln.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                if skipHeadersFooters {
+                    let isEdge = (lineIdx == 0 || lineIdx == lines.count - 1)
+                    if isEdge && isPurePageNumberLine(trimmed) {
+                        continue
+                    }
+                    if isEdge && repeatedTemplates.contains(normalizeHeaderFooterTemplate(trimmed)) {
+                        continue
+                    }
+                }
+                filtered.append(ExtractedLine(text: trimmed, maxFontSize: ln.maxFontSize))
+            }
+            guard !filtered.isEmpty else { continue }
+
+            for (idxInPage, ln) in filtered.enumerated() {
+                let isHeadingCandidate = ln.maxFontSize >= headingThreshold
+                    && ln.text.count <= 60
+                    && !ln.text.hasSuffix(".")
+                    && !ln.text.hasSuffix("\u{3002}")
+                    && !ln.text.hasSuffix(",")
+                    && !ln.text.hasSuffix("\u{FF0C}")
+
+                if isHeadingCandidate {
+                    let levelPrefix = (!seenTopHeading && pageIdx == 0) ? "# " : "## "
+                    seenTopHeading = true
+                    outputBlocks.append("\(levelPrefix)\(ln.text)")
+                    continue
+                }
+
+                // Smart cross-page paragraph merging for the first line of a subsequent page.
+                if idxInPage == 0, pageIdx > 0, let prev = outputBlocks.last,
+                   !prev.hasPrefix("#"), !isListMarkerLine(ln.text),
+                   !endsWithSentenceTerminator(prev) {
+                    let joiner = shouldInsertSpaceBetweenLines(prev, ln.text) ? " " : ""
+                    outputBlocks[outputBlocks.count - 1] = prev + joiner + ln.text
+                } else {
+                    outputBlocks.append(ln.text)
+                }
+            }
+        }
+
         let avg = Double(totalChars) / Double(count)
-        let markdown = pages.joined(separator: "\n\n---\n\n")
+        let markdown = outputBlocks.joined(separator: "\n\n")
         return (markdown, count, avg)
+    }
+
+    private static func extractLinesWithFontSizes(from page: PDFPage) -> [(text: String, maxFontSize: CGFloat)] {
+        if let attr = page.attributedString, attr.length > 0 {
+            let full = attr.string as NSString
+            var results: [(String, CGFloat)] = []
+            full.enumerateSubstrings(in: NSRange(location: 0, length: full.length), options: [.byLines]) { sub, range, _, _ in
+                guard let sub else { return }
+                let trimmed = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                var maxSize: CGFloat = 0
+                attr.enumerateAttribute(.font, in: range, options: []) { val, _, _ in
+                    if let font = val as? NSFont {
+                        if font.pointSize > maxSize { maxSize = font.pointSize }
+                    }
+                }
+                results.append((trimmed, maxSize))
+            }
+            if !results.isEmpty { return results }
+        }
+        guard let raw = page.string else { return [] }
+        return raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { ($0, 0) }
+    }
+
+    private static func normalizeHeaderFooterTemplate(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\d+"#, with: "#", options: .regularExpression)
+    }
+
+    private static func isPurePageNumberLine(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count <= 24 else { return false }
+        let patterns = [
+            #"^\d{1,5}$"#,
+            #"^[-–—]\s*\d{1,5}\s*[-–—]$"#,
+            #"^\d{1,5}\s*/\s*\d{1,5}$"#,
+            #"^\u{7B2C}\s*\d{1,5}\s*\u{9875}(?:\s*/\s*\u{5171}\s*\d{1,5}\s*\u{9875})?$"#,
+            #"^page\s+\d{1,5}(?:\s+of\s+\d{1,5})?$"#,
+        ]
+        for pat in patterns {
+            if t.range(of: pat, options: [.regularExpression, .caseInsensitive]) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isListMarkerLine(_ text: String) -> Bool {
+        text.hasPrefix("- ") || text.hasPrefix("* ") || text.hasPrefix("• ")
+            || text.range(of: #"^\d+[.)\u{3001}]\s*"#, options: .regularExpression) != nil
+    }
+
+    private static func endsWithSentenceTerminator(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: .whitespaces).last else { return true }
+        return "\u{3002}\u{FF01}\u{FF1F}.!?:;\u{FF1A}\u{FF1B}\u{201D}\u{300D}\u{300F}".contains(last)
+    }
+
+    private static func shouldInsertSpaceBetweenLines(_ lhs: String, _ rhs: String) -> Bool {
+        guard let a = lhs.unicodeScalars.last, let b = rhs.unicodeScalars.first else { return false }
+        let cjkA = (0x4E00...0x9FFF).contains(a.value) || (0x3400...0x4DBF).contains(a.value) || (0x3000...0x303F).contains(a.value)
+        let cjkB = (0x4E00...0x9FFF).contains(b.value) || (0x3400...0x4DBF).contains(b.value) || (0x3000...0x303F).contains(b.value)
+        return !(cjkA || cjkB)
     }
 
     public static func shouldUseVisualOCRForPDF(
