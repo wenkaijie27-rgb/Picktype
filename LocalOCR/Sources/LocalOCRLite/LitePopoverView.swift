@@ -160,9 +160,9 @@ struct LitePopoverView: View {
                                 .layoutValue(key: PopoverGridSpanKey.self, value: span)
                             }
                         }
-                        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: widgets)
-                        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: spanSignature)
-                        .animation(.spring(response: 0.34, dampingFraction: 0.78), value: gridColumns)
+                        .animation(.spring(response: 0.20, dampingFraction: 0.86), value: widgets)
+                        .animation(.spring(response: 0.20, dampingFraction: 0.86), value: spanSignature)
+                        .animation(.easeOut(duration: 0.18), value: gridColumns)
                     }
                 }
                 .macOSScrollGutter(leading: 14, trailing: 18, top: 8, bottom: 8, indicatorTrailing: 3, indicatorVertical: 6)

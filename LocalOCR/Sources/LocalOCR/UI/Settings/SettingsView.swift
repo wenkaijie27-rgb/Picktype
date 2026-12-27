@@ -8,7 +8,6 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     /// Keyboard focus of the ⌘F field (focus is not view state the project rule forbids; it has no @Observable equivalent).
     @FocusState private var searchFocused: Bool
-    @Namespace private var sidebarSelectionNS
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openWindow) private var openWindow
     @Bindable var settings: AppSettings
@@ -302,9 +301,7 @@ struct SettingsView: View {
         let hoverID = "settings-tab-\(tab.rawValue)"
         let hovered = uiState.hoveredID == hoverID
         return Button {
-            withAnimation(DS.Motion.resolve(DS.Motion.smooth, reduceMotion: reduceMotion)) {
-                uiState.selectedSettingsTab = tab
-            }
+            uiState.selectedSettingsTab = tab
             if tab == .appearance && uiState.draftPopoverWidgets.isEmpty {
                 uiState.draftPopoverWidgets = settings.popoverWidgets
             }
@@ -327,11 +324,6 @@ struct SettingsView: View {
                 if selected {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.accentColor)
-                        .matchedGeometryEffect(
-                            id: "settings-sidebar-pill",
-                            in: sidebarSelectionNS,
-                            isSource: !reduceMotion
-                        )
                 } else if hovered {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.primary.opacity(0.08))
@@ -530,7 +522,7 @@ struct SettingsView: View {
             }
             .onChange(of: uiState.settingsScrollTarget) { _, target in
                 guard let target else { return }
-                withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .top) }
+                withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(target, anchor: .top) }
                 uiState.settingsScrollTarget = nil
             }
             }

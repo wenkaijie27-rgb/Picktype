@@ -16,7 +16,6 @@ struct LiteMainWindowView: View {
     let onStartColorPicker: () -> Void
     let openSettings: () -> Void
 
-    @Namespace private var sidebarSelectionNS
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var lang: AppLanguage { settings.appLanguage }
@@ -96,9 +95,7 @@ struct LiteMainWindowView: View {
         let selected = uiState.selectedMainTab == tab
 
         return Button {
-            withAnimation(DS.Motion.resolve(DS.Motion.smooth, reduceMotion: reduceMotion)) {
-                uiState.selectedMainTab = tab
-            }
+            uiState.selectedMainTab = tab
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: tab.systemImage)
@@ -124,11 +121,6 @@ struct LiteMainWindowView: View {
                 if selected {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.accentColor)
-                        .matchedGeometryEffect(
-                            id: "lite-sidebar-pill",
-                            in: sidebarSelectionNS,
-                            isSource: !reduceMotion
-                        )
                 }
             }
             .contentShape(Rectangle())
@@ -154,10 +146,15 @@ struct LiteMainWindowView: View {
                 isLite: true,
                 mlxManager: nil,
                 lexiconStore: nil,
+                undoCenter: uiState.historyActions,
                 pipelineTelemetry: uiState.pipelineTelemetry,
                 mediaPipelineUI: uiState.mediaPipelineUI,
                 documentPipelineUI: uiState.documentPipelineUI,
                 onOpenTranslationSettings: {
+                    uiState.selectedSettingsTab = .translation
+                    openSettings()
+                },
+                onOpenPolishSettings: {
                     uiState.selectedSettingsTab = .translation
                     openSettings()
                 },
@@ -191,8 +188,25 @@ struct LiteMainWindowView: View {
                 switch stage {
                 case .shotFreeze:
                     settings.freezeScreenOnCapture = enabled
+                    return .applied()
                 case .shotTranslate:
                     settings.autoTranslateScreenshot = enabled
+                    return .applied()
+                default:
+                    return .blocked(reason: t("核心步骤不可跳过，点击可跳转到对应设置", "Core step cannot be skipped; click to open settings"))
+                }
+            },
+            onSelectNode: { node in
+                switch node.id {
+                case .shotFreeze:
+                    uiState.selectedSettingsTab = .general
+                    openSettings()
+                case .shotVision:
+                    uiState.selectedSettingsTab = .ocr
+                    openSettings()
+                case .shotTranslate:
+                    uiState.selectedSettingsTab = .translation
+                    openSettings()
                 default:
                     break
                 }
@@ -204,33 +218,7 @@ struct LiteMainWindowView: View {
             },
             onPickInput: { coordinator.startScreenshotOCR() },
             onRun: { coordinator.startScreenshotOCR() }
-        ) { node in
-            switch node.id {
-            case .shotFreeze:
-                Toggle(t("截图瞬间定格屏幕", "Freeze screen on capture"), isOn: $settings.freezeScreenOnCapture)
-                    .controlSize(.small)
-            case .shotTranslate:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Picker(t("翻译引擎", "Engine"), selection: Binding(
-                        get: { LiteTranslationEngine(from: settings.translationEngine) },
-                        set: { settings.translationEngine = $0.coreEngine }
-                    )) {
-                        ForEach(LiteTranslationEngine.allCases) { e in
-                            Text(e.localizedShortLabel(lang)).tag(e)
-                        }
-                    }
-                    Picker(t("目标语言", "Target"), selection: $settings.translationTargetLang) {
-                        ForEach(TranslationLanguage.allCases) { l in
-                            Text(l.displayName).tag(l)
-                        }
-                    }
-                    Toggle(t("译文写入剪贴板", "Copy translation"), isOn: $settings.copyTranslationToClipboard)
-                        .controlSize(.small)
-                }
-            default:
-                EmptyView()
-            }
-        }
+        )
     }
 
     private var captureWorkspace: some View {

@@ -111,6 +111,9 @@ public final class PipelineStripUIState {
     public var shakingNodeID: PipelineStageID? = nil
     public var shakePhase: Int = 0
     public var lockNoticeMessage: String? = nil
+    public var lockNoticeIsWarning: Bool = false
+    public var lockNoticeActionLabel: String? = nil
+    public var lockNoticeActionID: String? = nil
     public var isInputDropTargeted: Bool = false
     public let parallaxStore = ParallaxHoverStore(hoverStyle: .appleTVParallax)
 
@@ -138,19 +141,24 @@ public final class PipelineStripUIState {
         if inside {
             guard hoveredNodeID != id else { return }
             hoverTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(220))
+                try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled, let self, self.draggingNodeID == nil, self.configuredNodeID == nil else { return }
                 self.hoveredNodeID = id
             }
         } else if hoveredNodeID == id {
             hoverTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled, let self else { return }
                 if self.hoveredNodeID == id {
                     self.hoveredNodeID = nil
                 }
             }
         }
+    }
+
+    public func clearHover() {
+        hoverTask?.cancel()
+        hoveredNodeID = nil
     }
 
     public func openConfig(_ id: PipelineStageID) {
@@ -163,17 +171,64 @@ public final class PipelineStripUIState {
         configuredNodeID = nil
     }
 
-    public func triggerMandatoryShake(_ id: PipelineStageID, message: String) {
-        shakingNodeID = id
-        shakePhase &+= 1
-        lockNoticeMessage = message
+    public func clearNotice() {
         noticeTask?.cancel()
+        lockNoticeMessage = nil
+        lockNoticeIsWarning = false
+        lockNoticeActionLabel = nil
+        lockNoticeActionID = nil
+    }
+
+    public func showNotice(
+        _ message: String,
+        isWarning: Bool = false,
+        actionLabel: String? = nil,
+        actionID: String? = nil,
+        durationSeconds: Double = 4.2
+    ) {
+        lockNoticeMessage = message
+        lockNoticeIsWarning = isWarning
+        lockNoticeActionLabel = actionLabel
+        lockNoticeActionID = actionID
+        noticeTask?.cancel()
+        let ms = Int((max(1.5, durationSeconds) * 1000).rounded())
         noticeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(2400))
+            try? await Task.sleep(for: .milliseconds(ms))
             guard !Task.isCancelled, let self else { return }
             if self.lockNoticeMessage == message {
                 self.lockNoticeMessage = nil
+                self.lockNoticeIsWarning = false
+                self.lockNoticeActionLabel = nil
+                self.lockNoticeActionID = nil
             }
+        }
+    }
+
+    public func triggerMandatoryShake(_ id: PipelineStageID, message: String) {
+        shakingNodeID = id
+        shakePhase &+= 1
+        showNotice(message, isWarning: false, actionLabel: nil, actionID: nil, durationSeconds: 2.8)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self else { return }
+            if self.shakingNodeID == id {
+                self.shakingNodeID = nil
+            }
+        }
+    }
+
+    public func triggerBlockedShake(
+        _ id: PipelineStageID,
+        message: String,
+        actionLabel: String? = nil,
+        actionID: String? = nil
+    ) {
+        shakingNodeID = id
+        shakePhase &+= 1
+        showNotice(message, isWarning: true, actionLabel: actionLabel, actionID: actionID, durationSeconds: 5.5)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self else { return }
             if self.shakingNodeID == id {
                 self.shakingNodeID = nil
             }

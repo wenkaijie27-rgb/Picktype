@@ -9,10 +9,16 @@ import UniformTypeIdentifiers
 public final class DocumentConverterUIState {
     public var options = DocumentConversionOptions()
     public var selectedPresetID: String? = "to-pdf-print"
+    public var showParseSection = false
+    public var showPolishTranslateSection = false
     public var showTypographyAdvanced = false
+    public var showEPUBDetails = false
     public var newPresetName = ""
     public var isDropTargeted = false
     public var statusNote: String? = nil
+    public var highlightedSectionID: String? = nil
+    public var scrollTargetID: String? = nil
+    @ObservationIgnored private var highlightTask: Task<Void, Never>?
     // EPUB Chapter Preview state (zero @State in view)
     public var showChapterPreviewSheet = false
     public var previewChapters: [DetectedChapter] = []
@@ -34,6 +40,34 @@ public final class DocumentConverterUIState {
             options.epubAuthor = keepAuthor
         }
         selectedPresetID = preset.id
+    }
+
+    public func focusSection(_ id: String) {
+        scrollTargetID = id
+        highlightedSectionID = id
+        highlightTask?.cancel()
+        highlightTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled, let self else { return }
+            if self.highlightedSectionID == id {
+                self.highlightedSectionID = nil
+            }
+        }
+    }
+
+    /// Snapshots current options & preset, resets to defaults, and returns a restore closure for undo.
+    public func resetToDefaults() -> (previousOptions: DocumentConversionOptions, previousPresetID: String?, previousExcluded: Set<Int>) {
+        let snapshot = (options, selectedPresetID, excludedChapterLines)
+        options = DocumentConversionOptions()
+        selectedPresetID = "to-pdf-print"
+        excludedChapterLines.removeAll()
+        return snapshot
+    }
+
+    public func restoreSnapshot(_ snapshot: (previousOptions: DocumentConversionOptions, previousPresetID: String?, previousExcluded: Set<Int>)) {
+        options = snapshot.previousOptions
+        selectedPresetID = snapshot.previousPresetID
+        excludedChapterLines = snapshot.previousExcluded
     }
 
     public func syncExcludedChaptersToOptions() {
@@ -82,10 +116,13 @@ public struct DocumentConverterWorkbenchView: View {
     public let isLite: Bool
     public let mlxManager: MLXServerManager?
     public let lexiconStore: LexiconStore?
+    public let undoCenter: DestructiveActionCenter?
     public let onOpenTranslationSettings: (() -> Void)?
+    public let onOpenPolishSettings: (() -> Void)?
     public let onRoutedMediaURLs: (([URL]) -> Void)?
     public let pipelineTelemetry: PipelineTelemetryStore?
     public let pipelineUI: PipelineStripUIState?
+    private let toolInstaller = ToolBinaryInstaller.shared
 
     public init(
         service: DocumentConverterService,
@@ -95,9 +132,11 @@ public struct DocumentConverterWorkbenchView: View {
         isLite: Bool = false,
         mlxManager: MLXServerManager? = nil,
         lexiconStore: LexiconStore? = nil,
+        undoCenter: DestructiveActionCenter? = nil,
         pipelineTelemetry: PipelineTelemetryStore? = nil,
         pipelineUI: PipelineStripUIState? = nil,
         onOpenTranslationSettings: (() -> Void)? = nil,
+        onOpenPolishSettings: (() -> Void)? = nil,
         onRoutedMediaURLs: (([URL]) -> Void)? = nil
     ) {
         self.service = service
@@ -107,9 +146,11 @@ public struct DocumentConverterWorkbenchView: View {
         self.isLite = isLite
         self.mlxManager = mlxManager
         self.lexiconStore = lexiconStore
+        self.undoCenter = undoCenter
         self.pipelineTelemetry = pipelineTelemetry
         self.pipelineUI = pipelineUI
         self.onOpenTranslationSettings = onOpenTranslationSettings
+        self.onOpenPolishSettings = onOpenPolishSettings
         self.onRoutedMediaURLs = onRoutedMediaURLs
     }
 
@@ -125,26 +166,45 @@ public struct DocumentConverterWorkbenchView: View {
                     .padding(.bottom, DS.Space.m)
             }
 
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: DS.Space.m) {
-                    if !service.isPandocAvailable {
-                        missingPandocBanner
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: DS.Space.m) {
+                        if !service.isPandocAvailable {
+                            missingPandocBanner
+                                .id("missingPandoc")
+                                .searchHighlight(uiState.highlightedSectionID == "missingPandoc")
+                        }
+                        if let pipelineUI {
+                            documentPipelineStrip(ui: pipelineUI)
+                        }
+                        presetStrip
+                        dropZoneCard
+                        if !service.items.isEmpty {
+                            queueCard
+                        }
+                        parseSectionCard
+                            .id("docParse")
+                            .searchHighlight(uiState.highlightedSectionID == "docParse")
+                        polishAndTranslateCard
+                            .id("docPolishTranslate")
+                            .searchHighlight(uiState.highlightedSectionID == "docPolishTranslate")
+                        outputFormatCard
+                            .id("docExport")
+                            .searchHighlight(uiState.highlightedSectionID == "docExport")
                     }
-                    if let pipelineUI {
-                        documentPipelineStrip(ui: pipelineUI)
-                    }
-                    presetStrip
-                    dropZoneCard
-                    outputFormatCard
-                    aiEnhanceCard
-                    structureAndOutputCard
-                    queueCard
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .padding(.bottom, DS.Space.l)
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(.bottom, DS.Space.l)
+                .pageScrollGutter(bottom: DS.Space.l)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .onChange(of: uiState.scrollTargetID) { _, target in
+                    guard let target else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                    uiState.scrollTargetID = nil
+                }
             }
-            .pageScrollGutter(bottom: DS.Space.l)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomActionBar
@@ -199,27 +259,64 @@ public struct DocumentConverterWorkbenchView: View {
     }
 
     private var missingPandocBanner: some View {
-        SettingsCard(
+        let installState = toolInstaller.state(for: .pandoc)
+        return SettingsCard(
             t("可选安装 Pandoc 以解锁全部互转", "Optional: Install Pandoc for all formats"),
-            subtitle: t("当前已支持原生 PDF 与常见文档基础互转", "Native PDF & basic Office conversion already work"),
+            subtitle: t("免 Homebrew 下载官方静态版（双架构）", "Downloads official static Pandoc — no Homebrew needed"),
             accessory: {
                 HStack(spacing: DS.Space.xs) {
-                    Button(t("复制命令", "Copy Command")) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("brew install pandoc", forType: .string)
-                        uiState.statusNote = t("已复制 brew install pandoc", "Copied brew install pandoc")
+                    if installState.isBusy {
+                        Button(t("取消", "Cancel")) {
+                            toolInstaller.cancel(tool: .pandoc)
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button(t("下载安装 Pandoc", "Install Pandoc")) {
+                            toolInstaller.install(.pandoc, lang: lang) {
+                                service.refreshToolAvailability(ocrBasePath: isLite ? nil : settings.ocrBasePath)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button(t("手动指定…", "Locate…")) {
+                            toolInstaller.locateExistingBinary(for: .pandoc, lang: lang) {
+                                service.refreshToolAvailability(ocrBasePath: isLite ? nil : settings.ocrBasePath)
+                            }
+                        }
+                        .controlSize(.small)
+                        Button(t("重新检测", "Refresh")) {
+                            service.refreshToolAvailability(ocrBasePath: isLite ? nil : settings.ocrBasePath)
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
-                    Button(t("重新检测", "Refresh")) {
-                        service.refreshToolAvailability()
-                    }
-                    .controlSize(.small)
                 }
             }
         ) {
-            Text("brew install pandoc")
-                .font(.caption.monospaced())
-                .textSelection(.enabled)
+            switch installState {
+            case .downloading(let progress, let stage):
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                    Text(stage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            case .installing(let stage):
+                HStack(spacing: DS.Space.s) {
+                    ProgressView().controlSize(.small)
+                    Text(stage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            case .failed(let msg):
+                StatusLine(msg, kind: .warning)
+            case .installed(let ver):
+                StatusLine(t("已安装：\(ver)", "Installed: \(ver)"), kind: .info)
+            case .idle:
+                Text(t("原生 PDF 已就绪；安装 Pandoc 解锁全部互转", "Native PDF ready; Pandoc unlocks all formats"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -243,6 +340,16 @@ public struct DocumentConverterWorkbenchView: View {
                     }
                     .controlSize(.small)
                     .disabled(uiState.newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button(t("恢复默认", "Reset")) {
+                        let snap = uiState.resetToDefaults()
+                        let targetUI = uiState
+                        undoCenter?.offerActionUndo(message: t("已恢复文档转换默认设置", "Reset document converter defaults")) {
+                            targetUI.restoreSnapshot(snap)
+                            return true
+                        }
+                    }
+                    .controlSize(.small)
                 }
             }
 
@@ -334,158 +441,30 @@ public struct DocumentConverterWorkbenchView: View {
         }
     }
 
-    // MARK: - Output Format & Typography
+    // MARK: - ① Parsing Card (Collapsible, collapsed by default)
 
-    private var outputFormatCard: some View {
-        SettingsCard(t("输出格式与排版", "Output format & layout")) {
-            VStack(alignment: .leading, spacing: DS.Space.m) {
-                WrappingFlowLayout(horizontalSpacing: DS.Space.s, verticalSpacing: DS.Space.s) {
-                    ForEach(DocumentOutputFormat.allCases) { format in
-                        let selected = uiState.options.outputFormat == format
-                        Button {
-                            uiState.options.outputFormat = format
-                            uiState.selectedPresetID = nil
-                        } label: {
-                            Text(format.shortBadge)
-                                .font(.caption.weight(selected ? .bold : .medium))
-                                .foregroundStyle(selected ? .black : .primary)
-                                .padding(.horizontal, DS.Space.m)
-                                .padding(.vertical, DS.Space.xs)
-                                .background(
-                                    selected ? Color.accentColor : Color.primary.opacity(DS.Surface.fill),
-                                    in: Capsule()
-                                )
-                                .overlay {
-                                    Capsule().strokeBorder(selected ? Color.clear : Color.primary.opacity(DS.Surface.stroke), lineWidth: 1)
-                                }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if uiState.options.outputFormat == .pdf {
-                    SettingsRow(t("排版引擎", "PDF engine")) {
-                        Picker("", selection: $uiState.options.pdfEngine) {
-                            ForEach(DocumentPDFEngine.allCases) { engine in
-                                Text(engine.localizedLabel(lang)).tag(engine)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 240)
-                    }
-
-                    if uiState.options.pdfEngine == .typst && !service.isTypstAvailable {
-                        HStack(spacing: DS.Space.s) {
-                            Image(systemName: "info.circle")
-                                .foregroundStyle(.orange)
-                            Text(t("未检测到 Typst，将改用系统原生排版", "Typst not found; falls back to Native WebKit"))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: DS.Space.xs)
-                            Button(t("复制安装命令", "Copy brew cmd")) {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString("brew install typst", forType: .string)
-                                uiState.statusNote = t("已复制 brew install typst", "Copied brew install typst")
-                            }
-                            .controlSize(.mini)
-                        }
-                    }
-
-                    SettingsRow(t("纸张尺寸", "Paper size")) {
-                        Picker("", selection: $uiState.options.paperSize) {
-                            ForEach(DocumentPaperSize.allCases) { size in
-                                Text(size.localizedLabel(lang)).tag(size)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 210)
-                    }
-                }
-
-                if [.pdf, .html, .epub, .docx].contains(uiState.options.outputFormat) {
-                    SettingsRow(t("视觉风格", "Visual style")) {
-                        Picker("", selection: $uiState.options.stylePreset) {
-                            ForEach(DocumentStylePreset.allCases) { preset in
-                                Text(preset.localizedLabel(lang)).tag(preset)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 210)
-                    }
-                    if uiState.options.outputFormat == .docx {
-                        Text(t("Word 导出将套用对应中文字体、表格与代码块样式", "Word export applies matching fonts, tables & code style"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if uiState.options.outputFormat == .pdf {
-                    DisclosureGroup(
-                        t("排版与页码细节", "Typography & page details"),
-                        isExpanded: $uiState.showTypographyAdvanced
-                    ) {
-                        VStack(alignment: .leading, spacing: DS.Space.s) {
-                            SettingsRow(t("正文字号", "Body font size")) {
-                                Stepper(
-                                    "\(uiState.options.fontSizePt) pt",
-                                    value: $uiState.options.fontSizePt,
-                                    in: 9...16
-                                )
-                                .frame(width: 120)
-                            }
-                            SettingsRow(t("页面边距", "Page margins")) {
-                                Stepper(
-                                    "\(uiState.options.marginMillimeters) mm",
-                                    value: $uiState.options.marginMillimeters,
-                                    in: 8...36,
-                                    step: 2
-                                )
-                                .frame(width: 120)
-                            }
-                            SettingsRow(t("正文行距", "Line spacing")) {
-                                Picker("", selection: $uiState.options.pdfLineSpacing) {
-                                    ForEach(DocumentLineSpacing.allCases) { spacing in
-                                        Text(spacing.localizedLabel(lang)).tag(spacing)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .labelsHidden()
-                                .frame(width: 190)
-                            }
-                            Toggle(
-                                t("显示页眉与页码", "Show header & page numbers"),
-                                isOn: $uiState.options.pdfIncludeHeaderFooter
-                            )
-                            .toggleStyle(.checkbox)
-                            Toggle(
-                                t("生成侧边栏目录书签", "Generate sidebar PDF bookmarks"),
-                                isOn: $uiState.options.pdfGenerateBookmarks
-                            )
-                            .toggleStyle(.checkbox)
-                        }
-                        .padding(.top, DS.Space.s)
-                    }
-                    .font(.caption.weight(.medium))
-                }
-
-                if uiState.options.outputFormat == .md {
-                    Toggle(
-                        t("使用 GitHub 风格表格与任务列表", "Use GitHub Flavored Markdown (GFM)"),
-                        isOn: $uiState.options.useGFM
-                    )
-                    .toggleStyle(.checkbox)
-                }
-            }
+    private var parseSummaryBadges: [String] {
+        var badges: [String] = []
+        if !isLite {
+            badges.append(uiState.options.parseFramework.localizedLabel(lang))
+        } else {
+            badges.append(service.isPandocAvailable ? "Pandoc" : t("原生解析", "Native"))
         }
+        if uiState.options.outputFormat == .epub && uiState.options.epubAutoDetectChapters {
+            badges.append(t("自动识别章节", "Auto chapters"))
+        } else if uiState.options.skipHeadersFooters {
+            badges.append(t("跳过页眉页脚", "Skip headers"))
+        }
+        return badges
     }
 
-    // MARK: - Layer 3: Parsing, AI Polish & Convert+Translate
-
-    private var aiEnhanceCard: some View {
-        SettingsCard(t("文档解析、排版精修与翻译", "Parsing, AI polish & translation")) {
+    private var parseSectionCard: some View {
+        CollapsibleSettingsCard(
+            t("1. 文档解析", "1. Parse Document"),
+            subtitle: t("编码探测、解析引擎、章节切分与网页正文提取", "Encoding detection, parser, chapter split & article cleanup"),
+            summaryBadges: parseSummaryBadges,
+            isExpanded: $uiState.showParseSection
+        ) {
             VStack(alignment: .leading, spacing: DS.Space.m) {
                 if !isLite {
                     SettingsRow(t("解析框架", "Parse engine")) {
@@ -509,8 +488,100 @@ public struct DocumentConverterWorkbenchView: View {
                     if uiState.options.parseFramework == .markitdown || uiState.options.parseFramework == .docling {
                         optionalFrameworkRow(uiState.options.parseFramework)
                     }
+                } else {
+                    Toggle(
+                        t("跳过 PDF 页眉页脚", "Skip PDF headers and footers"),
+                        isOn: $uiState.options.skipHeadersFooters
+                    )
+                    .toggleStyle(.checkbox)
                 }
 
+                Toggle(
+                    t("网页输入仅提取正文（过滤导航与脚本）", "Extract main article from HTML inputs"),
+                    isOn: $uiState.options.htmlExtractArticle
+                )
+                .toggleStyle(.checkbox)
+
+                if uiState.options.outputFormat == .epub {
+                    Divider()
+                    HStack(spacing: DS.Space.s) {
+                        Toggle(
+                            t("自动识别章节与目录", "Auto-detect chapters & TOC"),
+                            isOn: $uiState.options.epubAutoDetectChapters
+                        )
+                        .toggleStyle(.checkbox)
+                        Spacer(minLength: DS.Space.xs)
+                        let hasPreviewable = service.items.contains {
+                            let e = $0.inputURL.pathExtension.lowercased()
+                            return e == "txt" || e == "md" || e == "markdown"
+                        }
+                        Button(t("预览章节…", "Preview Chapters…")) {
+                            uiState.refreshChapterPreview(from: service, lang: lang)
+                            uiState.showChapterPreviewSheet = true
+                        }
+                        .controlSize(.small)
+                        .disabled(!hasPreviewable || !uiState.options.epubAutoDetectChapters)
+                    }
+
+                    if uiState.options.epubAutoDetectChapters {
+                        SettingsRow(t("章节规则", "Chapter rule")) {
+                            Picker("", selection: $uiState.options.epubChapterRule) {
+                                ForEach(ChapterRulePreset.allCases) { rule in
+                                    Text(rule.localizedLabel(lang)).tag(rule)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 170)
+                        }
+                        if uiState.options.epubChapterRule == .custom {
+                            SettingsRow(t("自定义正则", "Custom regex")) {
+                                TextField(#"^第\d+章.*"#, text: $uiState.options.epubCustomChapterRegex)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption.monospaced())
+                                    .frame(width: 240)
+                            }
+                        }
+                        SettingsRow(t("分段方式", "Paragraph mode")) {
+                            Picker("", selection: $uiState.options.epubParagraphMode) {
+                                ForEach(PlainTextParagraphMode.allCases) { mode in
+                                    Text(mode.localizedLabel(lang)).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 230)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - ② AI Polish & ③ Convert+Translate Card (Collapsible)
+
+    private var polishTranslateBadges: [String] {
+        let polishReady = isPolishBackendAvailable
+        let polishText = (polishReady && uiState.options.aiPolishLayout)
+            ? t("精修：开", "Polish: On")
+            : (polishReady ? t("精修：关", "Polish: Off") : t("精修：需通用模型", "Polish: Needs LLM"))
+        let translateText: String = {
+            if uiState.options.translateMode == .off {
+                return t("翻译：关", "Translate: Off")
+            }
+            let target = uiState.options.useCustomTargetLanguage ? uiState.options.targetLanguage : settings.translationTargetLang
+            return "\(uiState.options.translateMode.localizedLabel(lang)) · \(target.displayName)"
+        }()
+        return [polishText, translateText]
+    }
+
+    private var polishAndTranslateCard: some View {
+        CollapsibleSettingsCard(
+            t("2. 排版精修与 3. 转换并翻译", "2. AI Polish & 3. Translate"),
+            subtitle: t("调用通用语言模型修复断行，或输出译文 / 双语对照", "Fix line wraps with a general LLM or translate output"),
+            summaryBadges: polishTranslateBadges,
+            isExpanded: $uiState.showPolishTranslateSection
+        ) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
                 let polishBackend = polishBackendStatus
                 let polishReady = isPolishBackendAvailable
                 HStack(spacing: DS.Space.s) {
@@ -524,9 +595,9 @@ public struct DocumentConverterWorkbenchView: View {
                     .toggleStyle(.checkbox)
                     .disabled(!polishReady)
                     Spacer(minLength: DS.Space.xs)
-                    if !polishReady, let onOpenTranslationSettings {
+                    if !polishReady, let action = onOpenPolishSettings ?? onOpenTranslationSettings {
                         Button(t("前往设置…", "Settings…")) {
-                            onOpenTranslationSettings()
+                            action()
                         }
                         .controlSize(.mini)
                     }
@@ -598,43 +669,213 @@ public struct DocumentConverterWorkbenchView: View {
         }
     }
 
-    @ViewBuilder
-    private func optionalFrameworkRow(_ framework: DocumentParseFramework) -> some View {
-        let installed = framework == .markitdown ? service.isMarkItDownAvailable : service.isDoclingAvailable
-        let installing = service.installingFramework == framework
-        HStack(spacing: DS.Space.s) {
-            if installed {
-                TagLabel(t("已安装", "Installed"), color: .green)
-            } else {
-                TagLabel(t("未安装", "Not installed"), color: .orange)
-            }
-            if let msg = service.frameworkInstallMessage {
-                Text(msg)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: DS.Space.xs)
-            if !installed {
-                Button(installing ? t("安装中…", "Installing…") : t("安装 \(framework.localizedLabel(lang))", "Install \(framework.localizedLabel(lang))")) {
-                    service.installOptionalFramework(
-                        framework,
-                        ocrBasePath: settings.ocrBasePath,
-                        useChinaMirror: settings.useHFMirror,
-                        lang: lang
-                    )
-                }
-                .controlSize(.small)
-                .disabled(installing || service.installingFramework != nil)
-            }
-        }
-    }
+    // MARK: - ④ Output Format, Export Details & Output Folder
 
-    // MARK: - Structure, EPUB Metadata & Output Dir
-
-    private var structureAndOutputCard: some View {
-        SettingsCard(t("结构与输出目录", "Structure & output folder")) {
+    private var outputFormatCard: some View {
+        SettingsCard(t("4. 排版导出与保存位置", "4. Export & Output Folder")) {
             VStack(alignment: .leading, spacing: DS.Space.m) {
+                WrappingFlowLayout(horizontalSpacing: DS.Space.s, verticalSpacing: DS.Space.s) {
+                    ForEach(DocumentOutputFormat.allCases) { format in
+                        let selected = uiState.options.outputFormat == format
+                        Button {
+                            uiState.options.outputFormat = format
+                            uiState.selectedPresetID = nil
+                        } label: {
+                            Text(format.shortBadge)
+                                .font(.caption.weight(selected ? .bold : .medium))
+                                .foregroundStyle(selected ? .black : .primary)
+                                .padding(.horizontal, DS.Space.m)
+                                .padding(.vertical, DS.Space.xs)
+                                .background(
+                                    selected ? Color.accentColor : Color.primary.opacity(DS.Surface.fill),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule().strokeBorder(selected ? Color.clear : Color.primary.opacity(DS.Surface.stroke), lineWidth: 1)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if uiState.options.outputFormat == .pdf {
+                    SettingsRow(t("排版引擎", "PDF engine")) {
+                        Picker("", selection: $uiState.options.pdfEngine) {
+                            ForEach(DocumentPDFEngine.allCases) { engine in
+                                Text(engine.localizedLabel(lang)).tag(engine)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
+
+                    if uiState.options.pdfEngine == .typst && !service.isTypstAvailable {
+                        let typstState = toolInstaller.state(for: .typst)
+                        HStack(spacing: DS.Space.s) {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(.orange)
+                            Text(t("未检测到 Typst，可下载安装或自动改用系统原生排版", "Typst not found; install directly or fall back to Native WebKit"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: DS.Space.xs)
+                            if typstState.isBusy {
+                                ProgressView().controlSize(.mini)
+                                Button(t("取消", "Cancel")) {
+                                    toolInstaller.cancel(tool: .typst)
+                                }
+                                .controlSize(.mini)
+                            } else {
+                                Button(t("下载安装 Typst", "Install Typst")) {
+                                    toolInstaller.install(.typst, lang: lang) {
+                                        service.refreshToolAvailability(ocrBasePath: isLite ? nil : settings.ocrBasePath)
+                                    }
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+
+                    SettingsRow(t("纸张尺寸", "Paper size")) {
+                        Picker("", selection: $uiState.options.paperSize) {
+                            ForEach(DocumentPaperSize.allCases) { size in
+                                Text(size.localizedLabel(lang)).tag(size)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 210)
+                    }
+                }
+
+                if [.pdf, .html, .epub, .docx].contains(uiState.options.outputFormat) {
+                    SettingsRow(t("视觉风格", "Visual style")) {
+                        Picker("", selection: $uiState.options.stylePreset) {
+                            ForEach(DocumentStylePreset.allCases) { preset in
+                                Text(preset.localizedLabel(lang)).tag(preset)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 210)
+                    }
+                    if uiState.options.outputFormat == .docx {
+                        Text(t("Word 导出将套用对应中文字体、表格与代码块样式", "Word export applies matching fonts, tables & code style"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if uiState.options.outputFormat == .pdf {
+                    DisclosureGroup(
+                        t("排版、页码与书签细节（\(uiState.options.fontSizePt)pt · \(uiState.options.pdfLineSpacing.localizedLabel(lang))）", "Typography, page numbers & bookmarks (\(uiState.options.fontSizePt)pt)"),
+                        isExpanded: $uiState.showTypographyAdvanced
+                    ) {
+                        VStack(alignment: .leading, spacing: DS.Space.s) {
+                            SettingsRow(t("正文字号", "Body font size")) {
+                                Stepper(
+                                    "\(uiState.options.fontSizePt) pt",
+                                    value: $uiState.options.fontSizePt,
+                                    in: 9...16
+                                )
+                                .frame(width: 120)
+                            }
+                            SettingsRow(t("页面边距", "Page margins")) {
+                                Stepper(
+                                    "\(uiState.options.marginMillimeters) mm",
+                                    value: $uiState.options.marginMillimeters,
+                                    in: 8...36,
+                                    step: 2
+                                )
+                                .frame(width: 120)
+                            }
+                            SettingsRow(t("正文行距", "Line spacing")) {
+                                Picker("", selection: $uiState.options.pdfLineSpacing) {
+                                    ForEach(DocumentLineSpacing.allCases) { spacing in
+                                        Text(spacing.localizedLabel(lang)).tag(spacing)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 190)
+                            }
+                            Toggle(
+                                t("显示页眉与页码", "Show header & page numbers"),
+                                isOn: $uiState.options.pdfIncludeHeaderFooter
+                            )
+                            .toggleStyle(.checkbox)
+                            Toggle(
+                                t("生成侧边栏目录书签", "Generate sidebar PDF bookmarks"),
+                                isOn: $uiState.options.pdfGenerateBookmarks
+                            )
+                            .toggleStyle(.checkbox)
+                        }
+                        .padding(.top, DS.Space.s)
+                    }
+                    .font(.caption.weight(.medium))
+                }
+
+                if uiState.options.outputFormat == .epub {
+                    DisclosureGroup(
+                        t("电子书信息与排版细节（\(uiState.options.epubFirstLineIndent ? "首行缩进" : "无缩进") · 封面优化\(uiState.options.epubOptimizeCover ? "开" : "关")）", "Book metadata & typography"),
+                        isExpanded: $uiState.showEPUBDetails
+                    ) {
+                        VStack(alignment: .leading, spacing: DS.Space.s) {
+                            SettingsRow(t("电子书标题", "EPUB title")) {
+                                TextField(t("留空自动使用书名（去副本号）", "Auto from filename"), text: $uiState.options.epubTitle)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 240)
+                            }
+                            SettingsRow(t("作者", "Author")) {
+                                TextField(t("可选", "Optional"), text: $uiState.options.epubAuthor)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 240)
+                            }
+                            SettingsRow(t("封面图片", "Cover image")) {
+                                HStack(spacing: DS.Space.s) {
+                                    Text(
+                                        uiState.options.epubCoverPath.isEmpty
+                                            ? t("未设置", "None")
+                                            : URL(fileURLWithPath: uiState.options.epubCoverPath).lastPathComponent
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    Button(t("选择…", "Choose…")) {
+                                        chooseCoverImage()
+                                    }
+                                    .controlSize(.small)
+                                    if !uiState.options.epubCoverPath.isEmpty {
+                                        Button(t("清除", "Clear")) {
+                                            uiState.options.epubCoverPath = ""
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                            Toggle(
+                                t("中文首行缩进 2 字", "CJK first-line indent (2em)"),
+                                isOn: $uiState.options.epubFirstLineIndent
+                            )
+                            .toggleStyle(.checkbox)
+
+                            Toggle(
+                                t("封面自动优化（长边 ≤ 1600px）", "Optimize cover image (≤ 1600px)"),
+                                isOn: $uiState.options.epubOptimizeCover
+                            )
+                            .toggleStyle(.checkbox)
+
+                            Toggle(
+                                t("竖排阅读模式（繁体/古籍）", "Vertical reading layout"),
+                                isOn: $uiState.options.epubVerticalWriting
+                            )
+                            .toggleStyle(.checkbox)
+                        }
+                        .padding(.top, DS.Space.s)
+                    }
+                    .font(.caption.weight(.medium))
+                }
+
                 if uiState.options.outputFormat.supportsTOC {
                     HStack(spacing: DS.Space.m) {
                         Toggle(
@@ -654,15 +895,12 @@ public struct DocumentConverterWorkbenchView: View {
                     }
                 }
 
-                if uiState.options.outputFormat == .md || uiState.options.outputFormat == .html {
+                if uiState.options.outputFormat == .md {
                     Toggle(
-                        t("提取内嵌图片到同名文件夹", "Extract embedded media to subfolder"),
-                        isOn: $uiState.options.extractMedia
+                        t("使用 GitHub 风格表格与任务列表", "Use GitHub Flavored Markdown (GFM)"),
+                        isOn: $uiState.options.useGFM
                     )
                     .toggleStyle(.checkbox)
-                }
-
-                if uiState.options.outputFormat == .md {
                     Toggle(
                         t("清理多余样式标记（去 div / span 噪声）", "Strip redundant style & div/span markup"),
                         isOn: $uiState.options.cleanConvertedMarkdown
@@ -670,111 +908,10 @@ public struct DocumentConverterWorkbenchView: View {
                     .toggleStyle(.checkbox)
                 }
 
-                Toggle(
-                    t("网页输入仅提取正文（过滤导航与脚本）", "Extract main article from HTML inputs"),
-                    isOn: $uiState.options.htmlExtractArticle
-                )
-                .toggleStyle(.checkbox)
-
-                if uiState.options.outputFormat == .epub {
-                    Divider()
-                    SettingsRow(t("电子书标题", "EPUB title")) {
-                        TextField(t("留空自动使用书名（去副本号）", "Auto from filename"), text: $uiState.options.epubTitle)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
-                    }
-                    SettingsRow(t("作者", "Author")) {
-                        TextField(t("可选", "Optional"), text: $uiState.options.epubAuthor)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
-                    }
-                    SettingsRow(t("封面图片", "Cover image")) {
-                        HStack(spacing: DS.Space.s) {
-                            Text(
-                                uiState.options.epubCoverPath.isEmpty
-                                    ? t("未设置", "None")
-                                    : URL(fileURLWithPath: uiState.options.epubCoverPath).lastPathComponent
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            Button(t("选择…", "Choose…")) {
-                                chooseCoverImage()
-                            }
-                            .controlSize(.small)
-                            if !uiState.options.epubCoverPath.isEmpty {
-                                Button(t("清除", "Clear")) {
-                                    uiState.options.epubCoverPath = ""
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-
-                    HStack(spacing: DS.Space.s) {
-                        Toggle(
-                            t("自动识别章节与目录", "Auto-detect chapters & TOC"),
-                            isOn: $uiState.options.epubAutoDetectChapters
-                        )
-                        .toggleStyle(.checkbox)
-                        Spacer(minLength: DS.Space.xs)
-                        let hasPreviewable = service.items.contains {
-                            let e = $0.inputURL.pathExtension.lowercased()
-                            return e == "txt" || e == "md" || e == "markdown"
-                        }
-                        Button(t("预览章节…", "Preview Chapters…")) {
-                            uiState.refreshChapterPreview(from: service, lang: lang)
-                            uiState.showChapterPreviewSheet = true
-                        }
-                        .controlSize(.small)
-                        .disabled(!hasPreviewable || !uiState.options.epubAutoDetectChapters)
-                    }
-
-                    if uiState.options.epubAutoDetectChapters {
-                        SettingsRow(t("章节规则", "Chapter rule")) {
-                            Picker("", selection: $uiState.options.epubChapterRule) {
-                                ForEach(ChapterRulePreset.allCases) { rule in
-                                    Text(rule.localizedLabel(lang)).tag(rule)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 170)
-                        }
-                        if uiState.options.epubChapterRule == .custom {
-                            SettingsRow(t("自定义正则", "Custom regex")) {
-                                TextField(#"^第\d+章.*"#, text: $uiState.options.epubCustomChapterRegex)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.caption.monospaced())
-                                    .frame(width: 240)
-                            }
-                        }
-                        SettingsRow(t("分段方式", "Paragraph mode")) {
-                            Picker("", selection: $uiState.options.epubParagraphMode) {
-                                ForEach(PlainTextParagraphMode.allCases) { mode in
-                                    Text(mode.localizedLabel(lang)).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(width: 230)
-                        }
-                    }
-
+                if uiState.options.outputFormat == .md || uiState.options.outputFormat == .html {
                     Toggle(
-                        t("中文首行缩进 2 字", "CJK first-line indent (2em)"),
-                        isOn: $uiState.options.epubFirstLineIndent
-                    )
-                    .toggleStyle(.checkbox)
-
-                    Toggle(
-                        t("封面自动优化（长边 ≤ 1600px）", "Optimize cover image (≤ 1600px)"),
-                        isOn: $uiState.options.epubOptimizeCover
-                    )
-                    .toggleStyle(.checkbox)
-
-                    Toggle(
-                        t("竖排阅读模式（繁体/古籍）", "Vertical reading layout"),
-                        isOn: $uiState.options.epubVerticalWriting
+                        t("提取内嵌图片到同名文件夹", "Extract embedded media to subfolder"),
+                        isOn: $uiState.options.extractMedia
                     )
                     .toggleStyle(.checkbox)
                 }
@@ -803,6 +940,38 @@ public struct DocumentConverterWorkbenchView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func optionalFrameworkRow(_ framework: DocumentParseFramework) -> some View {
+        let installed = framework == .markitdown ? service.isMarkItDownAvailable : service.isDoclingAvailable
+        let installing = service.installingFramework == framework
+        HStack(spacing: DS.Space.s) {
+            if installed {
+                TagLabel(t("已安装", "Installed"), color: .green)
+            } else {
+                TagLabel(t("未安装", "Not installed"), color: .orange)
+            }
+            if let msg = service.frameworkInstallMessage {
+                Text(msg)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: DS.Space.xs)
+            if !installed {
+                Button(installing ? t("安装中…", "Installing…") : t("安装 \(framework.localizedLabel(lang))", "Install \(framework.localizedLabel(lang))")) {
+                    service.installOptionalFramework(
+                        framework,
+                        ocrBasePath: settings.ocrBasePath,
+                        useChinaMirror: settings.useHFMirror,
+                        lang: lang
+                    )
+                }
+                .controlSize(.small)
+                .disabled(installing || service.installingFramework != nil)
             }
         }
     }
@@ -1010,13 +1179,53 @@ public struct DocumentConverterWorkbenchView: View {
             onToggleNode: { stage, enabled in
                 switch stage {
                 case .docPolish:
-                    if isPolishBackendAvailable || !enabled {
-                        uiState.options.aiPolishLayout = enabled
+                    if enabled && !isPolishBackendAvailable {
+                        let reason: String = {
+                            switch polishBackendStatus {
+                            case .unavailableSpecialistOnly:
+                                return t("排版精修需要通用语言模型（如 Qwen3）或云端接口，当前仅配置了专用翻译模型", "Layout polish needs a general LLM (e.g. Qwen3) or cloud API; only a dedicated MT model is set")
+                            case .unavailableNoAPIKey:
+                                return t("排版精修需要先在翻译设置填写云端 API 密钥", "Add a cloud API key in Translation Settings to enable layout polish")
+                            default:
+                                return t("排版精修暂不可用，请检查模型或接口设置", "Layout polish unavailable; check model or API settings")
+                            }
+                        }()
+                        return .blocked(
+                            reason: reason,
+                            actionLabel: isLite ? t("前往翻译设置…", "Translation Settings…") : t("前往模型/设置…", "Models & Settings…"),
+                            actionID: "openPolishSettings"
+                        )
                     }
+                    uiState.options.aiPolishLayout = enabled
+                    return .applied()
                 case .docTranslate:
                     uiState.options.translateMode = enabled ? .bilingual : .off
+                    return .applied()
+                default:
+                    return .blocked(reason: t("核心步骤不可跳过，点击可跳转到下方设置", "Core step cannot be skipped; click to jump to settings"))
+                }
+            },
+            onSelectNode: { node in
+                switch node.id {
+                case .docParse:
+                    uiState.showParseSection = true
+                    uiState.focusSection("docParse")
+                case .docPolish, .docTranslate:
+                    uiState.showPolishTranslateSection = true
+                    uiState.focusSection("docPolishTranslate")
+                case .docExport:
+                    uiState.focusSection("docExport")
                 default:
                     break
+                }
+            },
+            onNoticeAction: { actionID in
+                if actionID == "openPolishSettings" {
+                    (onOpenPolishSettings ?? onOpenTranslationSettings)?()
+                } else if actionID == "installPandoc" {
+                    toolInstaller.install(.pandoc, lang: lang) {
+                        service.refreshToolAvailability(ocrBasePath: isLite ? nil : settings.ocrBasePath)
+                    }
                 }
             },
             onDropInputURLs: { urls in service.addInputsAsync(urls) },
@@ -1041,64 +1250,7 @@ public struct DocumentConverterWorkbenchView: View {
                 }
             },
             onStop: { service.cancelAll() }
-        ) { node in
-            switch node.id {
-            case .docParse:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Picker(t("解析框架", "Framework"), selection: $uiState.options.parseFramework) {
-                        ForEach(DocumentParseFramework.allCases.filter { !isLite || !$0.isFullOnly }) { fw in
-                            Text(fw.localizedLabel(lang)).tag(fw)
-                        }
-                    }
-                    Toggle(t("跳过页眉页脚", "Skip headers/footers"), isOn: $uiState.options.skipHeadersFooters)
-                        .controlSize(.small)
-                    if uiState.options.outputFormat == .epub {
-                        Toggle(t("自动识别章节", "Auto-detect chapters"), isOn: $uiState.options.epubAutoDetectChapters)
-                            .controlSize(.small)
-                        let hasPreviewable = service.items.contains {
-                            let e = $0.inputURL.pathExtension.lowercased()
-                            return e == "txt" || e == "md" || e == "markdown"
-                        }
-                        if hasPreviewable && uiState.options.epubAutoDetectChapters {
-                            Button(t("预览章节…", "Preview Chapters…")) {
-                                uiState.refreshChapterPreview(from: service, lang: lang)
-                                uiState.showChapterPreviewSheet = true
-                            }
-                            .controlSize(.mini)
-                        }
-                    }
-                }
-            case .docTranslate:
-                Picker(t("翻译模式", "Mode"), selection: $uiState.options.translateMode) {
-                    ForEach(DocumentTranslateMode.allCases) { m in
-                        Text(m.localizedLabel(lang)).tag(m)
-                    }
-                }
-            case .docExport:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Picker(t("目标格式", "Output"), selection: $uiState.options.outputFormat) {
-                        ForEach(DocumentOutputFormat.allCases) { f in
-                            Text(f.shortBadge).tag(f)
-                        }
-                    }
-                    if uiState.options.outputFormat == .epub {
-                        Toggle(t("首行缩进 2 字", "First-line indent (2em)"), isOn: $uiState.options.epubFirstLineIndent)
-                            .controlSize(.small)
-                    } else if uiState.options.outputFormat == .pdf {
-                        Toggle(t("页码与书签", "Page numbers & bookmarks"), isOn: Binding(
-                            get: { uiState.options.pdfIncludeHeaderFooter || uiState.options.pdfGenerateBookmarks },
-                            set: { on in
-                                uiState.options.pdfIncludeHeaderFooter = on
-                                uiState.options.pdfGenerateBookmarks = on
-                            }
-                        ))
-                        .controlSize(.small)
-                    }
-                }
-            default:
-                EmptyView()
-            }
-        }
+        )
     }
 
     private func chooseFiles() {

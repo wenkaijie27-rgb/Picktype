@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 public final class MediaConverterUIState {
     public var options = MediaConversionOptions()
     public var selectedPresetID: String? = "mp4-hw"
+    public var showTranscodeSection = false
     public var showVideoAdvanced = false
     public var showAudioAdvanced = false
     public var showTrimSection = false
@@ -17,8 +18,40 @@ public final class MediaConverterUIState {
     public var trimEndText = ""
     public var isDropTargeted = false
     public var statusNote: String? = nil
+    public var highlightedSectionID: String? = nil
+    public var scrollTargetID: String? = nil
+    @ObservationIgnored private var highlightTask: Task<Void, Never>?
 
     public init() {}
+
+    public func focusSection(_ id: String) {
+        scrollTargetID = id
+        highlightedSectionID = id
+        highlightTask?.cancel()
+        highlightTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled, let self else { return }
+            if self.highlightedSectionID == id {
+                self.highlightedSectionID = nil
+            }
+        }
+    }
+
+    public func resetToDefaults() -> (options: MediaConversionOptions, presetID: String?, trimStart: String, trimEnd: String) {
+        let snap = (options, selectedPresetID, trimStartText, trimEndText)
+        options = MediaConversionOptions()
+        selectedPresetID = "mp4-hw"
+        trimStartText = ""
+        trimEndText = ""
+        return snap
+    }
+
+    public func restoreSnapshot(_ snap: (options: MediaConversionOptions, presetID: String?, trimStart: String, trimEnd: String)) {
+        options = snap.options
+        selectedPresetID = snap.presetID
+        trimStartText = snap.trimStart
+        trimEndText = snap.trimEnd
+    }
 
     public func applyPreset(_ preset: MediaConversionPreset) {
         let keepDir = options.outputDirectory
@@ -56,17 +89,20 @@ public struct MediaConverterWorkbenchView: View {
     @Bindable public var uiState: MediaConverterUIState
     public let settings: AppSettings
     public let showHeader: Bool
+    public let undoCenter: DestructiveActionCenter?
     public let onSendToSubtitles: ((URL) -> Void)?
     public let onRoutedDocumentURLs: (([URL]) -> Void)?
     public let pipelineTelemetry: PipelineTelemetryStore?
     public let pipelineUI: PipelineStripUIState?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let toolInstaller = ToolBinaryInstaller.shared
 
     public init(
         service: MediaConverterService,
         uiState: MediaConverterUIState,
         settings: AppSettings,
         showHeader: Bool = true,
+        undoCenter: DestructiveActionCenter? = nil,
         pipelineTelemetry: PipelineTelemetryStore? = nil,
         pipelineUI: PipelineStripUIState? = nil,
         onSendToSubtitles: ((URL) -> Void)? = nil,
@@ -76,6 +112,7 @@ public struct MediaConverterWorkbenchView: View {
         self.uiState = uiState
         self.settings = settings
         self.showHeader = showHeader
+        self.undoCenter = undoCenter
         self.pipelineTelemetry = pipelineTelemetry
         self.pipelineUI = pipelineUI
         self.onSendToSubtitles = onSendToSubtitles
@@ -94,43 +131,56 @@ public struct MediaConverterWorkbenchView: View {
                     .padding(.bottom, DS.Space.m)
             }
 
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: DS.Space.m) {
-                    if !service.isFFmpegAvailable {
-                        missingFFmpegBanner
-                    }
-                    if let pipelineUI {
-                        mediaPipelineStrip(ui: pipelineUI)
-                    }
-                    presetStrip
-                    dropZoneCard
-                    outputFormatCard
-                    if uiState.options.container.isAnimatedImage {
-                        animatedImageOptionsCard
-                    }
-                    if !uiState.options.container.isAudioOnly && !uiState.options.container.isAnimatedImage && uiState.options.videoEncoder != .none && uiState.options.videoEncoder != .streamCopy {
-                        videoOptionsCard
-                    }
-                    if !uiState.options.stripAudio && !uiState.options.container.isAnimatedImage && uiState.options.audioCodec != .none && uiState.options.audioCodec != .copy {
-                        audioOptionsCard
-                    }
-                    trimAndFolderCard
-                    let warnings = MediaConverterService.preflightWarnings(items: service.items, options: uiState.options, lang: lang)
-                    if !warnings.isEmpty {
-                        VStack(alignment: .leading, spacing: DS.Space.xs) {
-                            ForEach(warnings, id: \.self) { msg in
-                                StatusLine(msg, kind: .warning)
-                            }
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: DS.Space.m) {
+                        if !service.isFFmpegAvailable {
+                            missingFFmpegBanner
+                                .id("missingFFmpeg")
+                                .searchHighlight(uiState.highlightedSectionID == "missingFFmpeg")
                         }
-                        .padding(.horizontal, DS.Space.xs)
+                        if let pipelineUI {
+                            mediaPipelineStrip(ui: pipelineUI)
+                        }
+                        presetStrip
+                        dropZoneCard
+                        if !service.items.isEmpty {
+                            queueCard
+                                .id("mediaProbe")
+                                .searchHighlight(uiState.highlightedSectionID == "mediaProbe")
+                        }
+                        trimSectionCard
+                            .id("mediaTrim")
+                            .searchHighlight(uiState.highlightedSectionID == "mediaTrim")
+                        transcodeSectionCard
+                            .id("mediaTranscode")
+                            .searchHighlight(uiState.highlightedSectionID == "mediaTranscode")
+                        outputFormatCard
+                            .id("mediaMux")
+                            .searchHighlight(uiState.highlightedSectionID == "mediaMux")
+                        let warnings = MediaConverterService.preflightWarnings(items: service.items, options: uiState.options, lang: lang)
+                        if !warnings.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                                ForEach(warnings, id: \.self) { msg in
+                                    StatusLine(msg, kind: .warning)
+                                }
+                            }
+                            .padding(.horizontal, DS.Space.xs)
+                        }
                     }
-                    queueCard
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .padding(.bottom, DS.Space.l)
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(.bottom, DS.Space.l)
+                .pageScrollGutter(bottom: DS.Space.l)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .onChange(of: uiState.scrollTargetID) { _, target in
+                    guard let target else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                    uiState.scrollTargetID = nil
+                }
             }
-            .pageScrollGutter(bottom: DS.Space.l)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomActionBar
@@ -166,27 +216,64 @@ public struct MediaConverterWorkbenchView: View {
     }
 
     private var missingFFmpegBanner: some View {
-        SettingsCard(
+        let installState = toolInstaller.state(for: .ffmpeg)
+        return SettingsCard(
             t("需要安装 FFmpeg", "FFmpeg is required"),
-            subtitle: t("在终端运行 brew install ffmpeg 安装后点右侧刷新", "Install via Homebrew then click Refresh"),
+            subtitle: t("免 Homebrew 下载官方静态版（含 ffprobe），双架构可用", "Downloads official static FFmpeg + ffprobe — no Homebrew needed"),
             accessory: {
                 HStack(spacing: DS.Space.xs) {
-                    Button(t("复制命令", "Copy Command")) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("brew install ffmpeg", forType: .string)
-                        uiState.statusNote = t("已复制 brew install ffmpeg", "Copied brew install ffmpeg")
+                    if installState.isBusy {
+                        Button(t("取消", "Cancel")) {
+                            toolInstaller.cancel(tool: .ffmpeg)
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button(t("下载安装 FFmpeg", "Install FFmpeg")) {
+                            toolInstaller.install(.ffmpeg, lang: lang) {
+                                service.refreshToolAvailability()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button(t("手动指定…", "Locate…")) {
+                            toolInstaller.locateExistingBinary(for: .ffmpeg, lang: lang) {
+                                service.refreshToolAvailability()
+                            }
+                        }
+                        .controlSize(.small)
+                        Button(t("重新检测", "Refresh")) {
+                            service.refreshToolAvailability()
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
-                    Button(t("重新检测", "Refresh")) {
-                        service.refreshToolAvailability()
-                    }
-                    .controlSize(.small)
                 }
             }
         ) {
-            Text("brew install ffmpeg")
-                .font(.caption.monospaced())
-                .textSelection(.enabled)
+            switch installState {
+            case .downloading(let progress, let stage):
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                    Text(stage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            case .installing(let stage):
+                HStack(spacing: DS.Space.s) {
+                    ProgressView().controlSize(.small)
+                    Text(stage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            case .failed(let msg):
+                StatusLine(msg, kind: .warning)
+            case .installed(let ver):
+                StatusLine(t("已安装：\(ver)", "Installed: \(ver)"), kind: .info)
+            case .idle:
+                Text(t("安装到 Picktype 托管目录，不修改系统文件、免密码", "Installs into Picktype's managed bin folder (no sudo)"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -211,6 +298,16 @@ public struct MediaConverterWorkbenchView: View {
                     }
                     .controlSize(.small)
                     .disabled(uiState.newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button(t("恢复默认", "Reset")) {
+                        let snap = uiState.resetToDefaults()
+                        let targetUI = uiState
+                        undoCenter?.offerActionUndo(message: t("已恢复音视频转换默认设置", "Reset media converter defaults")) {
+                            targetUI.restoreSnapshot(snap)
+                            return true
+                        }
+                    }
+                    .controlSize(.small)
                 }
             }
 
@@ -298,28 +395,124 @@ public struct MediaConverterWorkbenchView: View {
         }
     }
 
-    // MARK: - Output Format & Mode
+    // MARK: - ② Trim Card (Collapsible, collapsed by default)
 
-    private var outputFormatCard: some View {
-        SettingsCard(t("输出格式与方式", "Output format & mode")) {
-            VStack(alignment: .leading, spacing: DS.Space.m) {
-                SettingsRow(t("目标格式", "Container")) {
-                    Picker("", selection: Binding(
-                        get: { uiState.options.container },
-                        set: { next in
-                            uiState.options.container = next
-                            uiState.selectedPresetID = nil
-                            uiState.options = MediaConverterService.sanitizeOptions(uiState.options)
-                        }
-                    )) {
-                        ForEach(MediaOutputContainer.allCases) { container in
-                            Text(container.localizedLabel(lang)).tag(container)
-                        }
+    private var trimSummaryBadges: [String] {
+        if let start = uiState.options.trimStartSeconds {
+            let endLabel = uiState.options.trimEndSeconds.map { MediaProbeInfo.formatDuration($0) } ?? t("末尾", "End")
+            return ["\(MediaProbeInfo.formatDuration(start)) → \(endLabel)"]
+        }
+        if let end = uiState.options.trimEndSeconds {
+            return ["00:00 → \(MediaProbeInfo.formatDuration(end))"]
+        }
+        return [t("完整时长", "Full length")]
+    }
+
+    private var trimSectionCard: some View {
+        CollapsibleSettingsCard(
+            t("2. 区间裁切", "2. Trim Range"),
+            subtitle: t("留空则转换完整时长，支持 01:30 或秒数", "Leave blank for full length; e.g. 01:30 or 90"),
+            summaryBadges: trimSummaryBadges,
+            isExpanded: $uiState.showTrimSection,
+            accessory: {
+                if uiState.options.trimStartSeconds != nil || uiState.options.trimEndSeconds != nil {
+                    Button(t("清除", "Clear")) {
+                        uiState.options.trimStartSeconds = nil
+                        uiState.options.trimEndSeconds = nil
+                        uiState.trimStartText = ""
+                        uiState.trimEndText = ""
                     }
-                    .labelsHidden()
-                    .frame(width: 180)
+                    .controlSize(.small)
                 }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
+                let firstDur = service.items.compactMap { $0.probe?.durationSeconds }.first(where: { $0 > 0 }) ?? 0
+                SettingsRow(
+                    t("时间段裁切", "Trim range"),
+                    help: firstDur > 0
+                        ? t("参考总时长 \(MediaProbeInfo.formatDuration(firstDur))，支持 01:30 或秒数", "Source duration \(MediaProbeInfo.formatDuration(firstDur)); e.g. 01:30 or 90")
+                        : t("留空则转换完整时长，支持 01:30 或秒数", "Leave blank for full length; e.g. 01:30 or 90")
+                ) {
+                    HStack(spacing: DS.Space.xs) {
+                        TextField(t("开始", "Start"), text: $uiState.trimStartText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 84)
+                            .onChange(of: uiState.trimStartText) { _, _ in uiState.syncTrimFromText() }
+                        Text("→").foregroundStyle(.secondary)
+                        TextField(t("结束", "End"), text: $uiState.trimEndText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 84)
+                            .onChange(of: uiState.trimEndText) { _, _ in uiState.syncTrimFromText() }
+                    }
+                }
+                if firstDur > 1 {
+                    HStack(spacing: DS.Space.s) {
+                        Text(t("起点", "In"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, alignment: .leading)
+                        Slider(value: Binding(
+                            get: { min(firstDur, max(0, uiState.options.trimStartSeconds ?? 0)) },
+                            set: { next in
+                                let clamped = min(next, (uiState.options.trimEndSeconds ?? firstDur) - 0.5)
+                                uiState.options.trimStartSeconds = clamped > 0.1 ? clamped : nil
+                                uiState.trimStartText = clamped > 0.1 ? MediaProbeInfo.formatDuration(clamped) : ""
+                            }
+                        ), in: 0...firstDur)
+                        Text(t("终点", "Out"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, alignment: .trailing)
+                        Slider(value: Binding(
+                            get: { min(firstDur, max(0, uiState.options.trimEndSeconds ?? firstDur)) },
+                            set: { next in
+                                let clamped = max(next, (uiState.options.trimStartSeconds ?? 0) + 0.5)
+                                uiState.options.trimEndSeconds = clamped < firstDur - 0.1 ? clamped : nil
+                                uiState.trimEndText = clamped < firstDur - 0.1 ? MediaProbeInfo.formatDuration(clamped) : ""
+                            }
+                        ), in: 0...firstDur)
+                    }
+                }
+            }
+        }
+    }
 
+    // MARK: - ③ Transcode Card (Collapsible, collapsed by default)
+
+    private var transcodeSummaryBadges: [String] {
+        var badges: [String] = []
+        if uiState.options.container.isAnimatedImage {
+            badges.append(uiState.options.container == .gif ? t("\(uiState.options.gifColors) 色", "\(uiState.options.gifColors) colors") : "WebP \(uiState.options.webpQuality)")
+            badges.append(uiState.options.frameRate.localizedLabel(lang))
+            return badges
+        }
+        if !uiState.options.container.isAudioOnly {
+            badges.append(uiState.options.videoEncoder.localizedLabel(lang))
+            if uiState.options.videoEncoder != .streamCopy && uiState.options.videoEncoder != .none {
+                switch uiState.options.qualityMode {
+                case .crf: badges.append("CRF \(uiState.options.crfValue)")
+                case .targetSize: badges.append("≤\(Int(uiState.options.targetSizeMB)) MB")
+                case .vbr, .cbr: badges.append(String(format: "%.1f Mbps", uiState.options.videoBitrateMbps))
+                }
+            }
+        }
+        if !uiState.options.stripAudio && uiState.options.audioCodec != .none {
+            badges.append(uiState.options.audioCodec.localizedLabel(lang))
+        }
+        if uiState.options.voiceDenoise { badges.append(t("降噪", "Denoise")) }
+        if uiState.options.loudnessNormalize { badges.append(t("响度", "Loudnorm")) }
+        return badges
+    }
+
+    private var transcodeSectionCard: some View {
+        CollapsibleSettingsCard(
+            t("3. 编码转码参数", "3. Encoding & Filters"),
+            subtitle: t("选择视频/音频编码、画质模式、分辨率与声音处理", "Video/audio codecs, quality mode, scaling & audio filters"),
+            summaryBadges: transcodeSummaryBadges,
+            isExpanded: $uiState.showTranscodeSection
+        ) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
                 if !uiState.options.container.isAudioOnly && !uiState.options.container.isAnimatedImage {
                     SettingsRow(t("视频编码", "Video encoder")) {
                         Picker("", selection: Binding(
@@ -361,6 +554,45 @@ public struct MediaConverterWorkbenchView: View {
                         .labelsHidden()
                         .frame(width: 180)
                     }
+                }
+
+                if uiState.options.container.isAnimatedImage {
+                    GroupDivider()
+                    animatedImageControls
+                } else {
+                    if !uiState.options.container.isAudioOnly && uiState.options.videoEncoder != .none && uiState.options.videoEncoder != .streamCopy {
+                        GroupDivider()
+                        videoParametersControls
+                    }
+                    if !uiState.options.stripAudio && uiState.options.audioCodec != .none && uiState.options.audioCodec != .copy {
+                        GroupDivider()
+                        audioParametersControls
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - ④ Output Format, Muxing & Save Location
+
+    private var outputFormatCard: some View {
+        SettingsCard(t("4. 封装输出与保存位置", "4. Package & Output Folder")) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
+                SettingsRow(t("目标格式", "Container")) {
+                    Picker("", selection: Binding(
+                        get: { uiState.options.container },
+                        set: { next in
+                            uiState.options.container = next
+                            uiState.selectedPresetID = nil
+                            uiState.options = MediaConverterService.sanitizeOptions(uiState.options)
+                        }
+                    )) {
+                        ForEach(MediaOutputContainer.allCases) { container in
+                            Text(container.localizedLabel(lang)).tag(container)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 180)
                 }
 
                 if !uiState.options.container.isAudioOnly && !uiState.options.container.isAnimatedImage {
@@ -409,14 +641,36 @@ public struct MediaConverterWorkbenchView: View {
                         isOn: $uiState.options.sendToSubtitlesAfterConvert
                     )
                 }
+
+                Divider()
+                HStack(spacing: DS.Space.s) {
+                    Text(t("保存到", "Save to"))
+                        .font(.callout)
+                        .frame(width: 68, alignment: .leading)
+                    Text(uiState.options.outputDirectory.isEmpty ? t("与源文件同一文件夹", "Same folder as source") : uiState.options.outputDirectory)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if !uiState.options.outputDirectory.isEmpty {
+                        Button(t("重置", "Reset")) {
+                            uiState.options.outputDirectory = ""
+                        }
+                        .controlSize(.small)
+                    }
+                    Button(t("选择…", "Browse…")) {
+                        chooseOutputDirectory()
+                    }
+                    .controlSize(.small)
+                }
             }
         }
     }
 
-    // MARK: - Animated GIF / WebP Parameters
+    // MARK: - Animated GIF / WebP Controls
 
-    private var animatedImageOptionsCard: some View {
-        SettingsCard(t("动图参数", "Animated image parameters")) {
+    private var animatedImageControls: some View {
             VStack(alignment: .leading, spacing: DS.Space.m) {
                 SettingsRow(t("分辨率", "Resolution")) {
                     Picker("", selection: $uiState.options.resolution) {
@@ -474,21 +728,11 @@ public struct MediaConverterWorkbenchView: View {
                     .frame(width: 140)
                 }
             }
-        }
     }
 
-    // MARK: - Video Fine-Tuning
+    // MARK: - Video Fine-Tuning Controls
 
-    private var videoOptionsCard: some View {
-        SettingsCard(
-            t("视频参数", "Video parameters"),
-            accessory: {
-                Button(uiState.showVideoAdvanced ? t("收起", "Hide") : t("展开调整", "Tune")) {
-                    withAnimation(DS.Motion.resolve(DS.Motion.snappy, reduceMotion: reduceMotion)) { uiState.showVideoAdvanced.toggle() }
-                }
-                .controlSize(.small)
-            }
-        ) {
+    private var videoParametersControls: some View {
             VStack(alignment: .leading, spacing: DS.Space.m) {
                 SettingsRow(t("画质控制", "Quality mode")) {
                     OptionButtons(
@@ -540,78 +784,73 @@ public struct MediaConverterWorkbenchView: View {
                     }
                 }
 
-                if uiState.showVideoAdvanced {
-                    GroupDivider()
+                DisclosureGroup(
+                    t("更多画面参数（分辨率、帧率、旋转、HDR）", "More video options (scale, fps, rotate, HDR)"),
+                    isExpanded: $uiState.showVideoAdvanced
+                ) {
+                    VStack(alignment: .leading, spacing: DS.Space.m) {
+                        SettingsRow(t("分辨率", "Resolution")) {
+                            Picker("", selection: $uiState.options.resolution) {
+                                ForEach(MediaResolutionPreset.allCases) { res in
+                                    Text(res.localizedLabel(lang)).tag(res)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 170)
+                        }
 
-                    SettingsRow(t("分辨率", "Resolution")) {
-                        Picker("", selection: $uiState.options.resolution) {
-                            ForEach(MediaResolutionPreset.allCases) { res in
-                                Text(res.localizedLabel(lang)).tag(res)
+                        if uiState.options.resolution != .original && uiState.options.resolution != .custom {
+                            Toggle(t("低于目标分辨率时不放大", "Do not upscale smaller videos"), isOn: $uiState.options.avoidUpscaling)
+                                .toggleStyle(.checkbox)
+                        }
+
+                        if uiState.options.resolution == .custom {
+                            SettingsRow(t("自定义宽高", "Custom W × H")) {
+                                HStack(spacing: DS.Space.xs) {
+                                    TextField("W", value: $uiState.options.customWidth, format: .number.grouping(.never))
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 72)
+                                    Text("×").foregroundStyle(.secondary)
+                                    TextField("H", value: $uiState.options.customHeight, format: .number.grouping(.never))
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 72)
+                                }
                             }
                         }
-                        .labelsHidden()
-                        .frame(width: 170)
-                    }
 
-                    if uiState.options.resolution != .original && uiState.options.resolution != .custom {
-                        Toggle(t("低于目标分辨率时不放大", "Do not upscale smaller videos"), isOn: $uiState.options.avoidUpscaling)
-                            .toggleStyle(.checkbox)
-                    }
-
-                    if uiState.options.resolution == .custom {
-                        SettingsRow(t("自定义宽高", "Custom W × H")) {
-                            HStack(spacing: DS.Space.xs) {
-                                TextField("W", value: $uiState.options.customWidth, format: .number.grouping(.never))
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 72)
-                                Text("×").foregroundStyle(.secondary)
-                                TextField("H", value: $uiState.options.customHeight, format: .number.grouping(.never))
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 72)
+                        SettingsRow(t("帧率", "Frame rate")) {
+                            Picker("", selection: $uiState.options.frameRate) {
+                                ForEach(MediaFrameRatePreset.allCases) { fps in
+                                    Text(fps.localizedLabel(lang)).tag(fps)
+                                }
                             }
+                            .labelsHidden()
+                            .frame(width: 170)
                         }
-                    }
 
-                    SettingsRow(t("帧率", "Frame rate")) {
-                        Picker("", selection: $uiState.options.frameRate) {
-                            ForEach(MediaFrameRatePreset.allCases) { fps in
-                                Text(fps.localizedLabel(lang)).tag(fps)
+                        SettingsRow(t("画面旋转", "Rotation")) {
+                            Picker("", selection: $uiState.options.videoRotation) {
+                                ForEach(MediaVideoRotation.allCases) { rot in
+                                    Text(rot.localizedLabel(lang)).tag(rot)
+                                }
                             }
+                            .labelsHidden()
+                            .frame(width: 150)
                         }
-                        .labelsHidden()
-                        .frame(width: 170)
-                    }
 
-                    SettingsRow(t("画面旋转", "Rotation")) {
-                        Picker("", selection: $uiState.options.videoRotation) {
-                            ForEach(MediaVideoRotation.allCases) { rot in
-                                Text(rot.localizedLabel(lang)).tag(rot)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 150)
+                        Toggle(t("水平翻转镜像", "Flip horizontally"), isOn: $uiState.options.flipHorizontal)
+                        Toggle(t("HDR 转标准动态范围（防止发灰）", "Tone-map HDR to SDR"), isOn: $uiState.options.hdrToSDR)
+                        Toggle(t("移除音轨（导出静音视频）", "Strip audio track"), isOn: $uiState.options.stripAudio)
                     }
-
-                    Toggle(t("水平翻转镜像", "Flip horizontally"), isOn: $uiState.options.flipHorizontal)
-                    Toggle(t("HDR 转标准动态范围（防止发灰）", "Tone-map HDR to SDR"), isOn: $uiState.options.hdrToSDR)
-                    Toggle(t("移除音轨（导出静音视频）", "Strip audio track"), isOn: $uiState.options.stripAudio)
+                    .padding(.top, DS.Space.s)
                 }
+                .font(.caption.weight(.medium))
             }
-        }
     }
 
-    // MARK: - Audio Fine-Tuning
+    // MARK: - Audio Fine-Tuning Controls
 
-    private var audioOptionsCard: some View {
-        SettingsCard(
-            t("音频参数", "Audio parameters"),
-            accessory: {
-                Button(uiState.showAudioAdvanced ? t("收起", "Hide") : t("展开调整", "Tune")) {
-                    withAnimation(DS.Motion.resolve(DS.Motion.snappy, reduceMotion: reduceMotion)) { uiState.showAudioAdvanced.toggle() }
-                }
-                .controlSize(.small)
-            }
-        ) {
+    private var audioParametersControls: some View {
             VStack(alignment: .leading, spacing: DS.Space.m) {
                 if uiState.options.audioCodec == .aac || uiState.options.audioCodec == .mp3 || uiState.options.audioCodec == .opus || uiState.options.audioCodec == .vorbis {
                     SettingsRow(t("音频码率", "Audio bitrate")) {
@@ -632,121 +871,36 @@ public struct MediaConverterWorkbenchView: View {
                 }
                 Toggle(t("人声降噪（减弱会议与底噪）", "Voice denoise (reduce hiss & hum)"), isOn: $uiState.options.voiceDenoise)
 
-                if uiState.showAudioAdvanced {
-                    GroupDivider()
-
-                    SettingsRow(t("采样率", "Sample rate")) {
-                        Picker("", selection: $uiState.options.audioSampleRate) {
-                            Text(t("保持原采样率", "Original")).tag(0)
-                            Text("48 kHz").tag(48000)
-                            Text("44.1 kHz").tag(44100)
-                            Text("16 kHz").tag(16000)
+                DisclosureGroup(
+                    t("更多声音参数（采样率、声道）", "More audio options (sample rate, channels)"),
+                    isExpanded: $uiState.showAudioAdvanced
+                ) {
+                    VStack(alignment: .leading, spacing: DS.Space.m) {
+                        SettingsRow(t("采样率", "Sample rate")) {
+                            Picker("", selection: $uiState.options.audioSampleRate) {
+                                Text(t("保持原采样率", "Original")).tag(0)
+                                Text("48 kHz").tag(48000)
+                                Text("44.1 kHz").tag(44100)
+                                Text("16 kHz").tag(16000)
+                            }
+                            .labelsHidden()
+                            .frame(width: 150)
                         }
-                        .labelsHidden()
-                        .frame(width: 150)
-                    }
 
-                    SettingsRow(t("声道", "Channels")) {
-                        Picker("", selection: $uiState.options.audioChannels) {
-                            Text(t("保持原声道", "Original")).tag(0)
-                            Text(t("立体声", "Stereo")).tag(2)
-                            Text(t("单声道", "Mono")).tag(1)
+                        SettingsRow(t("声道", "Channels")) {
+                            Picker("", selection: $uiState.options.audioChannels) {
+                                Text(t("保持原声道", "Original")).tag(0)
+                                Text(t("立体声", "Stereo")).tag(2)
+                                Text(t("单声道", "Mono")).tag(1)
+                            }
+                            .labelsHidden()
+                            .frame(width: 150)
                         }
-                        .labelsHidden()
-                        .frame(width: 150)
                     }
+                    .padding(.top, DS.Space.s)
                 }
+                .font(.caption.weight(.medium))
             }
-        }
-    }
-
-    // MARK: - Trim & Output Folder
-
-    private var trimAndFolderCard: some View {
-        SettingsCard(
-            t("裁切与保存位置", "Trim & output folder"),
-            accessory: {
-                Button(uiState.showTrimSection ? t("收起", "Hide") : t("展开调整", "Tune")) {
-                    withAnimation(DS.Motion.resolve(DS.Motion.snappy, reduceMotion: reduceMotion)) { uiState.showTrimSection.toggle() }
-                }
-                .controlSize(.small)
-            }
-        ) {
-            VStack(alignment: .leading, spacing: DS.Space.m) {
-                HStack(spacing: DS.Space.s) {
-                    Text(t("保存到", "Save to"))
-                        .font(.callout)
-                        .frame(width: 68, alignment: .leading)
-                    Text(uiState.options.outputDirectory.isEmpty ? t("与源文件同一文件夹", "Same folder as source") : uiState.options.outputDirectory)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    if !uiState.options.outputDirectory.isEmpty {
-                        Button(t("重置", "Reset")) {
-                            uiState.options.outputDirectory = ""
-                        }
-                        .controlSize(.small)
-                    }
-                    Button(t("选择…", "Browse…")) {
-                        chooseOutputDirectory()
-                    }
-                    .controlSize(.small)
-                }
-
-                if uiState.showTrimSection {
-                    GroupDivider()
-                    let firstDur = service.items.compactMap { $0.probe?.durationSeconds }.first(where: { $0 > 0 }) ?? 0
-                    SettingsRow(
-                        t("时间段裁切", "Trim range"),
-                        help: firstDur > 0
-                            ? t("参考总时长 \(MediaProbeInfo.formatDuration(firstDur))，支持 01:30 或秒数", "Source duration \(MediaProbeInfo.formatDuration(firstDur)); e.g. 01:30 or 90")
-                            : t("留空则转换完整时长，支持 01:30 或秒数", "Leave blank for full length; e.g. 01:30 or 90")
-                    ) {
-                        HStack(spacing: DS.Space.xs) {
-                            TextField(t("开始", "Start"), text: $uiState.trimStartText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 84)
-                                .onChange(of: uiState.trimStartText) { _, _ in uiState.syncTrimFromText() }
-                            Text("→").foregroundStyle(.secondary)
-                            TextField(t("结束", "End"), text: $uiState.trimEndText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 84)
-                                .onChange(of: uiState.trimEndText) { _, _ in uiState.syncTrimFromText() }
-                        }
-                    }
-                    if firstDur > 1 {
-                        HStack(spacing: DS.Space.s) {
-                            Text(t("起点", "In"))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, alignment: .leading)
-                            Slider(value: Binding(
-                                get: { min(firstDur, max(0, uiState.options.trimStartSeconds ?? 0)) },
-                                set: { next in
-                                    let clamped = min(next, (uiState.options.trimEndSeconds ?? firstDur) - 0.5)
-                                    uiState.options.trimStartSeconds = clamped > 0.1 ? clamped : nil
-                                    uiState.trimStartText = clamped > 0.1 ? MediaProbeInfo.formatDuration(clamped) : ""
-                                }
-                            ), in: 0...firstDur)
-                            Text(t("终点", "Out"))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, alignment: .trailing)
-                            Slider(value: Binding(
-                                get: { min(firstDur, max(0, uiState.options.trimEndSeconds ?? firstDur)) },
-                                set: { next in
-                                    let clamped = max(next, (uiState.options.trimStartSeconds ?? 0) + 0.5)
-                                    uiState.options.trimEndSeconds = clamped < firstDur - 0.1 ? clamped : nil
-                                    uiState.trimEndText = clamped < firstDur - 0.1 ? MediaProbeInfo.formatDuration(clamped) : ""
-                                }
-                            ), in: 0...firstDur)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // MARK: - Queue List
@@ -964,6 +1118,13 @@ public struct MediaConverterWorkbenchView: View {
             hoverStyle: settings.buttonHoverStyle,
             onToggleNode: { stage, enabled in
                 if stage == .mediaTrim {
+                    if enabled && !service.isFFmpegAvailable {
+                        return .blocked(
+                            reason: t("请先安装 FFmpeg 后再设置区间裁切", "Install FFmpeg before trimming"),
+                            actionLabel: t("下载安装 FFmpeg", "Install FFmpeg"),
+                            actionID: "installFFmpeg"
+                        )
+                    }
                     if enabled {
                         uiState.showTrimSection = true
                         if uiState.options.trimStartSeconds == nil { uiState.options.trimStartSeconds = 0 }
@@ -972,6 +1133,37 @@ public struct MediaConverterWorkbenchView: View {
                         uiState.options.trimEndSeconds = nil
                         uiState.trimStartText = ""
                         uiState.trimEndText = ""
+                    }
+                    return .applied()
+                }
+                return .blocked(reason: t("核心步骤不可跳过，点击可跳转到下方设置", "Core step cannot be skipped; click to jump to settings"))
+            },
+            onSelectNode: { node in
+                switch node.id {
+                case .mediaProbe:
+                    if !service.isFFmpegAvailable {
+                        uiState.focusSection("missingFFmpeg")
+                    } else if !service.items.isEmpty {
+                        uiState.focusSection("mediaProbe")
+                    } else {
+                        chooseFiles()
+                    }
+                case .mediaTrim:
+                    uiState.showTrimSection = true
+                    uiState.focusSection("mediaTrim")
+                case .mediaTranscode:
+                    uiState.showTranscodeSection = true
+                    uiState.focusSection("mediaTranscode")
+                case .mediaMux:
+                    uiState.focusSection("mediaMux")
+                default:
+                    break
+                }
+            },
+            onNoticeAction: { actionID in
+                if actionID == "installFFmpeg" {
+                    toolInstaller.install(.ffmpeg, lang: lang) {
+                        service.refreshToolAvailability()
                     }
                 }
             },
@@ -982,38 +1174,7 @@ public struct MediaConverterWorkbenchView: View {
                 else { service.startConversion(options: uiState.options, playSound: settings.playSound) }
             },
             onStop: { service.cancelAll() }
-        ) { node in
-            switch node.id {
-            case .mediaTranscode:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    if !uiState.options.container.isAudioOnly && !uiState.options.container.isAnimatedImage {
-                        Picker(t("视频编码", "Video codec"), selection: $uiState.options.videoEncoder) {
-                            ForEach(uiState.options.container.supportedVideoEncoders) { enc in
-                                Text(enc.localizedLabel(lang)).tag(enc)
-                            }
-                        }
-                    }
-                    Toggle(t("人声降噪", "Voice denoise"), isOn: $uiState.options.voiceDenoise)
-                        .controlSize(.small)
-                    Toggle(t("响度归一化", "Normalize loudness"), isOn: $uiState.options.loudnessNormalize)
-                        .controlSize(.small)
-                }
-            case .mediaMux:
-                Picker(t("目标容器", "Container"), selection: Binding(
-                    get: { uiState.options.container },
-                    set: { next in
-                        uiState.options.container = next
-                        uiState.options = MediaConverterService.sanitizeOptions(uiState.options)
-                    }
-                )) {
-                    ForEach(MediaOutputContainer.allCases) { c in
-                        Text(c.fileExtension.uppercased()).tag(c)
-                    }
-                }
-            default:
-                EmptyView()
-            }
-        }
+        )
     }
 
     private func chooseFiles() {

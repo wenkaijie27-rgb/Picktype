@@ -183,6 +183,29 @@ public struct PipelineEndpointDescriptor: Equatable, Sendable {
     public func localizedSubtitle(_ lang: AppLanguage) -> String { L10n.t(subtitleZh, subtitleEn, lang) }
 }
 
+public struct PipelineSettingSummary: Equatable, Sendable {
+    public let labelZh: String
+    public let labelEn: String
+    public let value: String
+    public let isWarning: Bool
+
+    public init(labelZh: String, labelEn: String, value: String, isWarning: Bool = false) {
+        self.labelZh = labelZh
+        self.labelEn = labelEn
+        self.value = value
+        self.isWarning = isWarning
+    }
+
+    public func localizedLabel(_ lang: AppLanguage) -> String {
+        L10n.t(labelZh, labelEn, lang)
+    }
+}
+
+public enum PipelineToggleResult: Equatable, Sendable {
+    case applied(notice: String? = nil)
+    case blocked(reason: String, actionLabel: String? = nil, actionID: String? = nil)
+}
+
 public struct PipelineNodeSpec: Identifiable, Equatable, Sendable {
     public let id: PipelineStageID
     public let titleZh: String
@@ -201,6 +224,9 @@ public struct PipelineNodeSpec: Identifiable, Equatable, Sendable {
     public let isReady: Bool
     public let isEnabled: Bool
     public let costHint: String?
+    public let currentSettings: [PipelineSettingSummary]
+    public let unavailableReasonZh: String?
+    public let unavailableReasonEn: String?
 
     public init(
         id: PipelineStageID,
@@ -219,7 +245,10 @@ public struct PipelineNodeSpec: Identifiable, Equatable, Sendable {
         engineLabel: String,
         isReady: Bool = true,
         isEnabled: Bool = true,
-        costHint: String? = nil
+        costHint: String? = nil,
+        currentSettings: [PipelineSettingSummary] = [],
+        unavailableReasonZh: String? = nil,
+        unavailableReasonEn: String? = nil
     ) {
         self.id = id
         self.titleZh = titleZh
@@ -238,12 +267,19 @@ public struct PipelineNodeSpec: Identifiable, Equatable, Sendable {
         self.isReady = isReady
         self.isEnabled = isEnabled
         self.costHint = costHint
+        self.currentSettings = currentSettings
+        self.unavailableReasonZh = unavailableReasonZh
+        self.unavailableReasonEn = unavailableReasonEn
     }
 
     public func localizedTitle(_ lang: AppLanguage) -> String { L10n.t(titleZh, titleEn, lang) }
     public func localizedSummary(_ lang: AppLanguage) -> String { L10n.t(summaryZh, summaryEn, lang) }
     public func localizedDetail(_ lang: AppLanguage) -> String { L10n.t(detailZh, detailEn, lang) }
     public func localizedBypassEffect(_ lang: AppLanguage) -> String { L10n.t(bypassEffectZh, bypassEffectEn, lang) }
+    public func localizedUnavailableReason(_ lang: AppLanguage) -> String? {
+        guard let zh = unavailableReasonZh, let en = unavailableReasonEn else { return unavailableReasonZh ?? unavailableReasonEn }
+        return L10n.t(zh, en, lang)
+    }
 }
 
 public struct PipelineBlueprint: Equatable, Sendable {

@@ -319,26 +319,38 @@ struct LexiconBrowserView: View {
             onToggleNode: { stage, enabled in
                 if stage == .lexPostCorrect {
                     settings.subtitlePhoneticCorrectionEnabled = enabled
+                    return .applied()
                 }
-            }
-        ) { node in
-            VStack(alignment: .leading, spacing: DS.Space.s) {
-                if let target = lexiconSection(for: node.id) {
-                    Button(t("切换到此层查看", "Open this layer")) {
-                        if !LexiconSection.simpleLayers.contains(target), target.isLayer {
-                            state.showAllLayers = true
-                        }
-                        state.section = target
-                        ui.closeConfig()
+                if let target = lexiconSection(for: stage) {
+                    if !LexiconSection.simpleLayers.contains(target), target.isLayer {
+                        state.showAllLayers = true
                     }
-                    .controlSize(.small)
+                    state.section = target
+                    return .blocked(
+                        reason: t("请在下方对应层添加或取消勾选词条", "Add or uncheck terms in the layer below"),
+                        actionLabel: t("查看该层", "Open Layer"),
+                        actionID: target.rawValue
+                    )
                 }
-                if node.id == .lexPostCorrect {
-                    Toggle(t("启用音近自动纠错", "Enable phonetic correction"), isOn: $settings.subtitlePhoneticCorrectionEnabled)
-                        .controlSize(.small)
+                return .blocked(reason: t("核心闸门不可跳过", "Core budget gate cannot be skipped"))
+            },
+            onSelectNode: { node in
+                if let target = lexiconSection(for: node.id) {
+                    if !LexiconSection.simpleLayers.contains(target), target.isLayer {
+                        state.showAllLayers = true
+                    }
+                    state.section = target
+                }
+            },
+            onNoticeAction: { actionID in
+                if let target = LexiconSection(rawValue: actionID) {
+                    if !LexiconSection.simpleLayers.contains(target), target.isLayer {
+                        state.showAllLayers = true
+                    }
+                    state.section = target
                 }
             }
-        }
+        )
     }
 
     private func lexiconSection(for stage: PipelineStageID) -> LexiconSection? {

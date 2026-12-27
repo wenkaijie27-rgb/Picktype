@@ -251,6 +251,46 @@ final class UIInteractionState {
     let capturePipelineUI = PipelineStripUIState()
     let batchPipelineUI = PipelineStripUIState()
     let subtitlePipelineUI = PipelineStripUIState()
+    var batchHighlightedSection: String? = nil
+    var batchScrollTarget: String? = nil
+    var subtitleHighlightedSection: String? = nil
+    var subtitleScrollTarget: String? = nil
+    var captureHighlightedSection: String? = nil
+    var captureScrollTarget: String? = nil
+    @ObservationIgnored private var workbenchHighlightTasks: [String: Task<Void, Never>] = [:]
+
+    func focusBatchSection(_ id: String) {
+        batchScrollTarget = id
+        batchHighlightedSection = id
+        workbenchHighlightTasks["batch"]?.cancel()
+        workbenchHighlightTasks["batch"] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled, let self else { return }
+            if self.batchHighlightedSection == id { self.batchHighlightedSection = nil }
+        }
+    }
+
+    func focusSubtitleSection(_ id: String) {
+        subtitleScrollTarget = id
+        subtitleHighlightedSection = id
+        workbenchHighlightTasks["subtitle"]?.cancel()
+        workbenchHighlightTasks["subtitle"] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled, let self else { return }
+            if self.subtitleHighlightedSection == id { self.subtitleHighlightedSection = nil }
+        }
+    }
+
+    func focusCaptureSection(_ id: String) {
+        captureScrollTarget = id
+        captureHighlightedSection = id
+        workbenchHighlightTasks["capture"]?.cancel()
+        workbenchHighlightTasks["capture"] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled, let self else { return }
+            if self.captureHighlightedSection == id { self.captureHighlightedSection = nil }
+        }
+    }
     let mediaPipelineUI = PipelineStripUIState()
     let documentPipelineUI = PipelineStripUIState()
     let lexiconPipelineUI = PipelineStripUIState()

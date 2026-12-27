@@ -58,18 +58,29 @@ struct SubtitleWindowView: View {
                 .padding(.top, 16)
                 .padding(.bottom, 12)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    subtitlePipelineStrip
-                    dropZone
-                    optionsGrid
-                    outputLocationSection
-                    queueSection
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        subtitlePipelineStrip
+                        dropZone
+                        optionsGrid
+                        outputLocationSection
+                            .id("subExport")
+                            .searchHighlight(uiState.subtitleHighlightedSection == "subExport")
+                        queueSection
+                    }
+                }
+                .pageScrollGutter(bottom: 14)
+                .clipped()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: uiState.subtitleScrollTarget) { _, target in
+                    guard let target else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                    uiState.subtitleScrollTarget = nil
                 }
             }
-            .pageScrollGutter(bottom: 14)
-            .clipped()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
                 .opacity(0.28)
@@ -100,6 +111,36 @@ struct SubtitleWindowView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button(t("恢复默认", "Reset")) {
+                let prevLang = settings.subtitleLanguage
+                let prevFormats = settings.subtitleFormats
+                let prevTranslate = settings.subtitleTranslateMode
+                let prevSpeakers = settings.subtitleSpeakerLabels
+                let prevUseCustom = settings.subtitleUseCustomOutputDir
+                let prevDir = settings.subtitleCustomOutputDir
+                let prevAuto = settings.subtitleAutoStartOnDrop
+                let targetSettings = settings
+                targetSettings.subtitleLanguage = .auto
+                targetSettings.subtitleFormats = [.srt]
+                targetSettings.subtitleTranslateMode = .none
+                targetSettings.subtitleSpeakerLabels = false
+                targetSettings.subtitleUseCustomOutputDir = false
+                targetSettings.subtitleCustomOutputDir = ""
+                targetSettings.subtitleAutoStartOnDrop = false
+                uiState.historyActions.offerActionUndo(message: t("已恢复字幕生成默认设置", "Reset subtitle defaults")) {
+                    targetSettings.subtitleLanguage = prevLang
+                    targetSettings.subtitleFormats = prevFormats
+                    targetSettings.subtitleTranslateMode = prevTranslate
+                    targetSettings.subtitleSpeakerLabels = prevSpeakers
+                    targetSettings.subtitleUseCustomOutputDir = prevUseCustom
+                    targetSettings.subtitleCustomOutputDir = prevDir
+                    targetSettings.subtitleAutoStartOnDrop = prevAuto
+                    return true
+                }
+            }
+            .controlSize(.small)
+            .disabled(subtitleManager.jobState.isRunning)
+
             Button {
                 openWindow(id: "subtitleEditor")
                 NSApp.activate(ignoringOtherApps: true)
@@ -182,40 +223,70 @@ struct SubtitleWindowView: View {
                     .disabled(subtitleManager.jobState.isRunning)
                 }
             }
+            .id("subTranscribe")
+            .searchHighlight(uiState.subtitleHighlightedSection == "subTranscribe")
 
-            HStack(spacing: 8) {
-                Text(t("导出格式", "Formats"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                WrappingFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
-                    ForEach(SubtitleExportFormat.allCases) { fmt in
-                        let isSelected = settings.subtitleFormats.contains(fmt)
-                        Button {
-                            subtitleManager.toggleFormat(fmt)
+            VStack(alignment: .leading, spacing: 8) {
+                SpeakerLabelsControl(settings: settings, disabled: subtitleManager.jobState.isRunning, onOpenModels: openModels)
+
+                HStack(spacing: 8) {
+                    Text(t("这次用的词", "Terms for this job"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .help(t("这次视频特有的人名、产品名；在「设置 › 领域词库」里可以存成场景预设", "Names specific to this video; save as a scene preset in Settings › Lexicon"))
+                    if let lexiconStore, !lexiconStore.scenePresets.isEmpty {
+                        Menu {
+                            ForEach(lexiconStore.scenePresets) { preset in
+                                Button(preset.name) {
+                                    if let applied = lexiconStore.applyScenePreset(preset.id) {
+                                        settings.subtitleCustomHotwords = applied.sessionTerms
+                                    }
+                                }
+                            }
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                                Text(fmt.localizedDisplayName(lang))
-                                    .font(.caption)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
-                            .background(
-                                isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05),
-                                in: Capsule()
-                            )
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
-                            }
+                            Text(lexiconStore.activeScenePreset?.name ?? t("场景", "Scene"))
+                                .font(.caption2)
                         }
-                        .buttonStyle(.plain)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
                         .disabled(subtitleManager.jobState.isRunning)
+                        .help(t("切换场景预设", "Switch scene preset"))
                     }
+                    SessionTermsEditor(
+                        text: $settings.subtitleCustomHotwords,
+                        state: uiState.subtitleTermsEditor,
+                        settings: settings,
+                        lexiconStore: lexiconStore,
+                        style: .compact,
+                        disabled: subtitleManager.jobState.isRunning
+                    )
+                    .frame(minWidth: 200)
+
+                    let activeTermCount = lexiconStore?.selectedCount(scope: .subtitle) ?? 0
+                    Button {
+                        if let openSubtitleSettings {
+                            openSubtitleSettings()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "text.book.closed.fill")
+                                .font(.caption2)
+                            Text(t("词库 \(Self.compact(activeTermCount, lang)) 词 · \(settings.subtitleLLMProofreadMode.localizedTitle(lang))", "Lexicon \(Self.compact(activeTermCount, lang)) · \(settings.subtitleLLMProofreadMode.localizedTitle(lang))"))
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .layoutPriority(1)
+                    .help(t("已选 \(activeTermCount.formatted()) 个词。点开「设置 › 领域词库」查看和勾选", "\(activeTermCount.formatted()) terms selected. Click to open Settings › Lexicon"))
                 }
             }
+            .id("subLexicon")
+            .searchHighlight(uiState.subtitleHighlightedSection == "subLexicon")
 
             HStack(spacing: 8) {
                 Text(t("字幕翻译", "Translation"))
@@ -263,63 +334,41 @@ struct SubtitleWindowView: View {
                     .toggleStyle(.checkbox)
                     .font(.caption)
             }
-
-            SpeakerLabelsControl(settings: settings, disabled: subtitleManager.jobState.isRunning, onOpenModels: openModels)
+            .id("subTranslate")
+            .searchHighlight(uiState.subtitleHighlightedSection == "subTranslate")
 
             HStack(spacing: 8) {
-                Text(t("这次用的词", "Terms for this job"))
+                Text(t("导出格式", "Formats"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .help(t("这次视频特有的人名、产品名；在「设置 › 领域词库」里可以存成场景预设", "Names specific to this video; save as a scene preset in Settings › Lexicon"))
-                if let lexiconStore, !lexiconStore.scenePresets.isEmpty {
-                    Menu {
-                        ForEach(lexiconStore.scenePresets) { preset in
-                            Button(preset.name) {
-                                if let applied = lexiconStore.applyScenePreset(preset.id) {
-                                    settings.subtitleCustomHotwords = applied.sessionTerms
-                                }
+                WrappingFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                    ForEach(SubtitleExportFormat.allCases) { fmt in
+                        let isSelected = settings.subtitleFormats.contains(fmt)
+                        Button {
+                            subtitleManager.toggleFormat(fmt)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                Text(fmt.localizedDisplayName(lang))
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(
+                                isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
                             }
                         }
-                    } label: {
-                        Text(lexiconStore.activeScenePreset?.name ?? t("场景", "Scene"))
-                            .font(.caption2)
+                        .buttonStyle(.plain)
+                        .disabled(subtitleManager.jobState.isRunning)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .disabled(subtitleManager.jobState.isRunning)
-                    .help(t("切换场景预设", "Switch scene preset"))
                 }
-                SessionTermsEditor(
-                    text: $settings.subtitleCustomHotwords,
-                    state: uiState.subtitleTermsEditor,
-                    settings: settings,
-                    lexiconStore: lexiconStore,
-                    style: .compact,
-                    disabled: subtitleManager.jobState.isRunning
-                )
-                .frame(minWidth: 200)
-
-                let activeTermCount = lexiconStore?.selectedCount(scope: .subtitle) ?? 0
-                Button {
-                    if let openSubtitleSettings {
-                        openSubtitleSettings()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "text.book.closed.fill")
-                            .font(.caption2)
-                        Text(t("词库 \(Self.compact(activeTermCount, lang)) 词 · \(settings.subtitleLLMProofreadMode.localizedTitle(lang))", "Lexicon \(Self.compact(activeTermCount, lang)) · \(settings.subtitleLLMProofreadMode.localizedTitle(lang))"))
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .layoutPriority(1)
-                .help(t("已选 \(activeTermCount.formatted()) 个词。点开「设置 › 领域词库」查看和勾选", "\(activeTermCount.formatted()) terms selected. Click to open Settings › Lexicon"))
             }
         }
     }
@@ -641,24 +690,76 @@ struct SubtitleWindowView: View {
             hoverStyle: settings.buttonHoverStyle,
             onToggleNode: { stage, enabled in
                 switch stage {
+                case .subExtractAudio:
+                    if !uiState.envStatusFFmpegOK {
+                        return .blocked(
+                            reason: t("未检测到 FFmpeg，请先下载安装", "FFmpeg is missing; install it directly first"),
+                            actionLabel: t("下载安装 FFmpeg", "Install FFmpeg"),
+                            actionID: "installFFmpeg"
+                        )
+                    }
+                    return .blocked(reason: t("核心步骤不可跳过，点击可跳转到下方设置", "Core step cannot be skipped; click to jump to settings"))
                 case .subVAD:
                     settings.selectedVADModel = enabled ? ModelCatalog.defaultModelID(for: .voiceActivity) : ""
+                    return .applied()
                 case .subLexiconPrompt:
                     if !enabled {
                         settings.subtitleCustomHotwords = ""
+                        if lexCount > 0 {
+                            return .blocked(
+                                reason: t("已清空本次人名，但仍有 \(lexCount) 个领域词条勾选生效", "Session hotwords cleared, but \(lexCount) lexicon terms remain enabled"),
+                                actionLabel: t("打开领域词库", "Open Lexicon"),
+                                actionID: "openLexicon"
+                            )
+                        }
+                        return .applied()
                     } else {
                         openSubtitleSettings?()
+                        return .applied()
                     }
                 case .subSpeakers:
                     settings.subtitleSpeakerLabels = enabled
+                    return .applied()
                 case .subPhoneticFix:
                     settings.subtitlePhoneticCorrectionEnabled = enabled
+                    return .applied()
                 case .subLLMProofread:
                     settings.subtitleLLMProofreadMode = enabled ? .onDemand : .off
+                    return .applied()
                 case .subTranslate:
                     settings.subtitleTranslateMode = enabled ? .bilingual : .none
+                    return .applied()
+                default:
+                    return .blocked(reason: t("核心步骤不可跳过，点击可跳转到下方设置", "Core step cannot be skipped; click to jump to settings"))
+                }
+            },
+            onSelectNode: { node in
+                switch node.id {
+                case .subExtractAudio:
+                    if !uiState.envStatusFFmpegOK {
+                        ToolBinaryInstaller.shared.install(.ffmpeg, lang: lang) {
+                            uiState.refreshEnvironmentStatus(ocrBasePath: settings.ocrBasePath, transcribeBasePath: settings.transcribeBasePath)
+                        }
+                    } else {
+                        uiState.focusSubtitleSection("subTranscribe")
+                    }
+                case .subVAD, .subTranscribe:
+                    uiState.focusSubtitleSection("subTranscribe")
+                case .subLexiconPrompt, .subSpeakers, .subPhoneticFix, .subLLMProofread:
+                    uiState.focusSubtitleSection("subLexicon")
+                case .subTranslate:
+                    uiState.focusSubtitleSection("subTranslate")
                 default:
                     break
+                }
+            },
+            onNoticeAction: { actionID in
+                if actionID == "openLexicon" {
+                    openSubtitleSettings?()
+                } else if actionID == "installFFmpeg" {
+                    ToolBinaryInstaller.shared.install(.ffmpeg, lang: lang) {
+                        uiState.refreshEnvironmentStatus(ocrBasePath: settings.ocrBasePath, transcribeBasePath: settings.transcribeBasePath)
+                    }
                 }
             },
             onDropInputURLs: { urls in
@@ -670,49 +771,7 @@ struct SubtitleWindowView: View {
                 else { subtitleManager.startQueue() }
             },
             onStop: { subtitleManager.cancel() }
-        ) { node in
-            switch node.id {
-            case .subTranscribe:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Picker(t("转写模型", "Model"), selection: $settings.subtitleModel) {
-                        ForEach(whisperChoices) { m in
-                            Text(m.displayName).tag(m.id)
-                        }
-                    }
-                    if let openModels {
-                        Button(t("前往下载模型…", "Browse models…")) {
-                            uiState.subtitlePipelineUI.closeConfig()
-                            openModels()
-                        }
-                        .controlSize(.small)
-                    }
-                }
-            case .subLLMProofread:
-                Picker(t("精校模式", "Proofread"), selection: $settings.subtitleLLMProofreadMode) {
-                    ForEach(SubtitleLLMProofreadMode.allCases) { m in
-                        Text(m.localizedTitle(lang)).tag(m)
-                    }
-                }
-            case .subTranslate:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Picker(t("字幕译法", "Mode"), selection: $settings.subtitleTranslateMode) {
-                        ForEach(SubtitleTranslateMode.allCases) { m in
-                            Text(m.localizedDisplayName(lang)).tag(m)
-                        }
-                    }
-                    Picker(t("目标语言", "Target"), selection: $settings.translationTargetLang) {
-                        ForEach(TranslationLanguage.allCases) { l in
-                            Text(l.displayName).tag(l)
-                        }
-                    }
-                }
-            case .subSpeakers:
-                Toggle(t("标注说话人", "Label speakers"), isOn: $settings.subtitleSpeakerLabels)
-                    .controlSize(.small)
-            default:
-                EmptyView()
-            }
-        }
+        )
     }
 
     private func pickMediaFiles() {

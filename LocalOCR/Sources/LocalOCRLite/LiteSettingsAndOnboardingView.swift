@@ -36,7 +36,6 @@ struct LiteSettingsView: View {
     }
 
     @FocusState private var searchFocused: Bool
-    @Namespace private var sidebarSelectionNS
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct LiteSearchEntry: Identifiable {
@@ -92,6 +91,7 @@ struct LiteSettingsView: View {
                 uiState.draftLiteWidgets = settings.litePopoverWidgets
             }
             uiState.envStatusFFmpegOK = LocalModelScanner.findExecutable("ffmpeg") != nil
+            uiState.envStatusPandocOK = LocalModelScanner.findExecutable("pandoc") != nil
             uiState.diagnosticStorageStats = DiagnosticSessionStore.shared.storageStats()
             uiState.localMCPStatus = localMCPServer.status
         }
@@ -315,9 +315,7 @@ struct LiteSettingsView: View {
         let hoverID = "lite-settings-tab-\(tab.rawValue)"
         let hovered = uiState.hoveredID == hoverID
         return Button {
-            withAnimation(DS.Motion.resolve(DS.Motion.smooth, reduceMotion: reduceMotion)) {
-                uiState.selectedSettingsTab = tab
-            }
+            uiState.selectedSettingsTab = tab
             if tab == .appearance && uiState.draftLiteWidgets.isEmpty {
                 uiState.draftLiteWidgets = settings.litePopoverWidgets
             }
@@ -344,11 +342,6 @@ struct LiteSettingsView: View {
                 if selected {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.accentColor)
-                        .matchedGeometryEffect(
-                            id: "lite-settings-sidebar-pill",
-                            in: sidebarSelectionNS,
-                            isSource: !reduceMotion
-                        )
                 } else if hovered {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.primary.opacity(0.08))
@@ -430,7 +423,7 @@ struct LiteSettingsView: View {
                 .environment(\.highlightedCard, uiState.settingsHighlight)
                 .onChange(of: uiState.settingsScrollTarget) { _, target in
                     guard let target else { return }
-                    withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .top) }
+                    withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(target, anchor: .top) }
                     uiState.settingsScrollTarget = nil
                 }
             }
@@ -1061,6 +1054,81 @@ struct LiteSettingsView: View {
                 .searchTarget(t("翻译", "Translation"))
     }
 
+    private var liteManagedToolsInstallRow: some View {
+        let installer = ToolBinaryInstaller.shared
+        return VStack(alignment: .leading, spacing: DS.Space.s) {
+            Text(t("免 Homebrew 下载官方静态版（无需管理员密码）", "Direct static downloads — no Homebrew or admin password required"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(spacing: DS.Space.s) {
+                if !uiState.envStatusFFmpegOK || installer.isBusy(.ffmpeg) {
+                    let st = installer.state(for: .ffmpeg)
+                    if st.isBusy {
+                        ProgressView().controlSize(.mini)
+                        Button(t("取消 FFmpeg", "Cancel FFmpeg")) { installer.cancel(tool: .ffmpeg) }
+                            .controlSize(.small)
+                    } else {
+                        Button(t("下载安装 FFmpeg", "Install FFmpeg")) {
+                            installer.install(.ffmpeg, lang: lang) {
+                                uiState.envStatusFFmpegOK = LocalModelScanner.findExecutable("ffmpeg") != nil
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+                if !uiState.envStatusPandocOK || installer.isBusy(.pandoc) {
+                    let st = installer.state(for: .pandoc)
+                    if st.isBusy {
+                        ProgressView().controlSize(.mini)
+                        Button(t("取消 Pandoc", "Cancel Pandoc")) { installer.cancel(tool: .pandoc) }
+                            .controlSize(.small)
+                    } else {
+                        Button(t("下载安装 Pandoc", "Install Pandoc")) {
+                            installer.install(.pandoc, lang: lang) {
+                                uiState.envStatusPandocOK = LocalModelScanner.findExecutable("pandoc") != nil
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            forEachToolStatusLine(installer)
+        }
+        .insetPanel()
+    }
+
+    @ViewBuilder
+    private func forEachToolStatusLine(_ installer: ToolBinaryInstaller) -> some View {
+        switch installer.state(for: .ffmpeg) {
+        case .downloading(let p, let stage):
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                ProgressView(value: p).progressViewStyle(.linear)
+                Text(stage).font(.caption2).foregroundStyle(.secondary)
+            }
+        case .installing(let stage):
+            Text(stage).font(.caption2).foregroundStyle(.secondary)
+        case .failed(let msg):
+            StatusLine("FFmpeg: \(msg)", kind: .warning)
+        default:
+            EmptyView()
+        }
+        switch installer.state(for: .pandoc) {
+        case .downloading(let p, let stage):
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                ProgressView(value: p).progressViewStyle(.linear)
+                Text(stage).font(.caption2).foregroundStyle(.secondary)
+            }
+        case .installing(let stage):
+            Text(stage).font(.caption2).foregroundStyle(.secondary)
+        case .failed(let msg):
+            StatusLine("Pandoc: \(msg)", kind: .warning)
+        default:
+            EmptyView()
+        }
+    }
+
     private var thisMacAndUpdateCards: some View {
                 VStack(alignment: .leading, spacing: 16) {
                 card(
@@ -1073,10 +1141,18 @@ struct LiteSettingsView: View {
                             ReadoutRow(t("芯片与内存", "Chip & memory"), value: uiState.hardwareProfile.summaryBadge(lang: lang))
                             ReadoutRow(t("计算方式", "Compute"), value: settings.computeDeviceMode.displayName(lang: lang))
                             ReadoutRow(t("音视频转换（FFmpeg）", "Media converter (FFmpeg)"), status: uiState.envStatusFFmpegOK ? t("已就绪", "Ready") : t("缺失", "Missing"), ok: uiState.envStatusFFmpegOK)
+                            ReadoutRow(t("文档互转（Pandoc）", "Document converter (Pandoc)"), status: uiState.envStatusPandocOK ? t("已就绪", "Ready") : t("缺失", "Missing"), ok: uiState.envStatusPandocOK)
+                        }
+                        if !uiState.envStatusFFmpegOK || !uiState.envStatusPandocOK || ToolBinaryInstaller.shared.isBusy(.ffmpeg) || ToolBinaryInstaller.shared.isBusy(.pandoc) {
+                            liteManagedToolsInstallRow
                         }
                         HStack(spacing: 12) {
                             Button(t("打开权限与签名向导", "Open permissions & signing guide")) {
                                 openOnboarding()
+                            }
+                            .controlSize(.small)
+                            Button(t("打开工具目录", "Tools Folder")) {
+                                ToolBinaryInstaller.shared.revealManagedBinDirectory()
                             }
                             .controlSize(.small)
                             Spacer()

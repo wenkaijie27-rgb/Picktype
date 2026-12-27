@@ -350,13 +350,48 @@ public enum LocalModelScanner {
         return max(1, Int((Double(totalBytes) / (1024.0 * 1024.0)).rounded()))
     }
 
+    public static var managedBinDirectoryURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("Picktype/bin", isDirectory: true)
+    }
+
+    public static func customToolPath(for name: String, defaults: UserDefaults = .standard) -> String? {
+        guard let raw = defaults.string(forKey: "picktype.customToolPath.\(name)")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return (raw as NSString).expandingTildeInPath
+    }
+
+    public static func setCustomToolPath(_ path: String?, for name: String, defaults: UserDefaults = .standard) {
+        let key = "picktype.customToolPath.\(name)"
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(trimmed, forKey: key)
+        }
+    }
+
     public static func findExecutable(_ name: String, extraCandidates: [String] = []) -> String? {
         let fm = FileManager.default
-        let candidates = extraCandidates + [
+        let home = fm.homeDirectoryForCurrentUser.path
+        var candidates = extraCandidates
+        if let custom = customToolPath(for: name) {
+            candidates.append(custom)
+        }
+        candidates.append(managedBinDirectoryURL.appendingPathComponent(name).path)
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent("bin/\(name)").path)
+        }
+        candidates.append(contentsOf: [
             "/opt/homebrew/bin/\(name)",
             "/usr/local/bin/\(name)",
+            "\(home)/bin/\(name)",
+            "\(home)/.local/bin/\(name)",
             "/usr/bin/\(name)",
-        ]
+        ])
         for candidate in candidates where fm.isExecutableFile(atPath: candidate) {
             return candidate
         }

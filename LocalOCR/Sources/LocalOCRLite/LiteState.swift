@@ -174,6 +174,7 @@ public final class LiteInteractionState {
     var settingsScrollTarget: String? = nil
     var settingsHighlight: String? = nil
     var envStatusFFmpegOK: Bool = LocalModelScanner.findExecutable("ffmpeg") != nil
+    var envStatusPandocOK: Bool = LocalModelScanner.findExecutable("pandoc") != nil
     var onboardingStepRaw: Int = 0
     var byokAPIKeyDraft: String = ""
     var byokKeySavedHint: String?

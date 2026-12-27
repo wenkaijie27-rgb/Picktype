@@ -9,6 +9,7 @@ struct BatchOCRWindowView: View {
     let uiState: UIInteractionState
     var lexiconStore: LexiconStore? = nil
     var openLexicon: (() -> Void)? = nil
+    var openModelsForRole: ((ModelRole) -> Void)? = nil
 
     private var lang: AppLanguage { settings.appLanguage }
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
@@ -22,20 +23,35 @@ struct BatchOCRWindowView: View {
                 .padding(.top, 16)
                 .padding(.bottom, 12)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    batchPipelineStrip
-                    dropZone
-                    engineModeSection
-                    formatSelectionSection
-                    translationOptionsSection
-                    outputLocationSection
-                    fileQueueSection
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        batchPipelineStrip
+                        dropZone
+                        engineModeSection
+                            .id("batchEngine")
+                            .searchHighlight(uiState.batchHighlightedSection == "batchEngine")
+                        translationOptionsSection
+                            .id("batchTranslate")
+                            .searchHighlight(uiState.batchHighlightedSection == "batchTranslate")
+                        formatSelectionSection
+                            .id("batchExport")
+                            .searchHighlight(uiState.batchHighlightedSection == "batchExport")
+                        outputLocationSection
+                        fileQueueSection
+                    }
+                }
+                .pageScrollGutter(bottom: 14)
+                .clipped()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: uiState.batchScrollTarget) { _, target in
+                    guard let target else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                    uiState.batchScrollTarget = nil
                 }
             }
-            .pageScrollGutter(bottom: 14)
-            .clipped()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
                 .opacity(0.28)
@@ -84,6 +100,33 @@ struct BatchOCRWindowView: View {
                 .buttonStyle(.plain)
                 .help(t("识别和翻译会用这些词（本次专属词优先）。点开「设置 › 领域词库」", "OCR and translation use these terms. Click to open Settings › Lexicon"))
             }
+            Button(t("恢复默认", "Reset")) {
+                let prevEngine = settings.batchEngineMode
+                let prevFormats = settings.batchFormats
+                let prevTranslate = settings.batchTranslateEnabled
+                let prevUseCustom = settings.batchUseCustomOutputDir
+                let prevDir = settings.batchCustomOutputDir
+                let prevSFX = settings.comicSFXStrategy
+                let targetSettings = settings
+                targetSettings.batchEngineMode = .auto
+                targetSettings.batchFormats = [.searchablePDF]
+                targetSettings.batchTranslateEnabled = false
+                targetSettings.batchUseCustomOutputDir = false
+                targetSettings.batchCustomOutputDir = ""
+                targetSettings.comicSFXStrategy = .sideNote
+                uiState.historyActions.offerActionUndo(message: t("已恢复批量识别默认设置", "Reset batch OCR defaults")) {
+                    targetSettings.batchEngineMode = prevEngine
+                    targetSettings.batchFormats = prevFormats
+                    targetSettings.batchTranslateEnabled = prevTranslate
+                    targetSettings.batchUseCustomOutputDir = prevUseCustom
+                    targetSettings.batchCustomOutputDir = prevDir
+                    targetSettings.comicSFXStrategy = prevSFX
+                    return true
+                }
+            }
+            .controlSize(.small)
+            .disabled(batchManager.jobState.isRunning)
+
             HoverGlassPillButton(
                 id: "batch-add-files",
                 title: t("添加文件/文件夹", "Add Files/Folders"),
@@ -524,16 +567,63 @@ struct BatchOCRWindowView: View {
                 switch stage {
                 case .batchLayout:
                     settings.selectedLayoutModel = enabled ? AppSettings.defaultLayoutModel : ""
+                    return .applied()
                 case .batchCropText:
                     settings.selectedCropTextModel = enabled ? ModelCatalog.defaultModelID(for: .cropText) : ""
+                    return .applied()
                 case .batchLexiconTM:
                     settings.translationMemoryEnabled = enabled
+                    if !enabled && lexCount > 0 {
+                        return .blocked(
+                            reason: t("翻译记忆已关闭，但当前仍有 \(lexCount) 个领域词条生效", "Memory turned off, but \(lexCount) lexicon terms are still active"),
+                            actionLabel: t("打开领域词库", "Open Lexicon"),
+                            actionID: "openLexicon"
+                        )
+                    }
+                    return .applied()
                 case .batchInpaint:
                     settings.selectedInpaintModel = enabled ? ModelCatalog.defaultModelID(for: .inpaint) : ""
+                    return .applied()
                 case .batchTranslate:
+                    let wantComicTr = settings.batchFormats.contains(.translatedPDF) || settings.batchFormats.contains(.translatedCBZ)
+                    if !enabled && wantComicTr {
+                        return .blocked(
+                            reason: t("当前勾选了原位翻译 PDF/CBZ，必须保留翻译步骤", "Translated PDF/CBZ is selected; uncheck it before skipping translation"),
+                            actionLabel: t("查看导出格式", "Export Formats"),
+                            actionID: "focusBatchExport"
+                        )
+                    }
                     settings.batchTranslateEnabled = enabled
+                    return .applied()
+                default:
+                    return .blocked(reason: t("核心步骤不可跳过，点击可跳转到对应设置", "Core step cannot be skipped; click to jump to settings"))
+                }
+            },
+            onSelectNode: { node in
+                switch node.id {
+                case .batchIngest, .batchRecognize:
+                    uiState.focusBatchSection("batchEngine")
+                case .batchLayout:
+                    openModelsForRole?(.layout)
+                case .batchCropText:
+                    openModelsForRole?(.cropText)
+                case .batchLexiconTM:
+                    openLexicon?()
+                case .batchInpaint:
+                    openModelsForRole?(.inpaint)
+                case .batchTranslate:
+                    uiState.focusBatchSection("batchTranslate")
+                case .batchExport:
+                    uiState.focusBatchSection("batchExport")
                 default:
                     break
+                }
+            },
+            onNoticeAction: { actionID in
+                if actionID == "openLexicon" {
+                    openLexicon?()
+                } else if actionID == "focusBatchExport" {
+                    uiState.focusBatchSection("batchExport")
                 }
             },
             onDropInputURLs: { urls in batchManager.addInputsAsync(urls) },
@@ -543,45 +633,7 @@ struct BatchOCRWindowView: View {
                 else { batchManager.startBatch() }
             },
             onStop: { batchManager.cancelBatch() }
-        ) { node in
-            switch node.id {
-            case .batchIngest, .batchRecognize:
-                Picker(t("识别引擎", "OCR Engine"), selection: $settings.batchEngineMode) {
-                    ForEach(BatchEngineMode.allCases) { m in
-                        Text(m.localizedDisplayName(lang)).tag(m)
-                    }
-                }
-            case .batchLexiconTM:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Toggle(t("翻译记忆缓存", "Translation memory"), isOn: $settings.translationMemoryEnabled)
-                        .controlSize(.small)
-                    if let openLexicon {
-                        Button(t("打开领域词库…", "Open Lexicon…")) {
-                            uiState.batchPipelineUI.closeConfig()
-                            openLexicon()
-                        }
-                        .controlSize(.small)
-                    }
-                }
-            case .batchTranslate:
-                VStack(alignment: .leading, spacing: DS.Space.s) {
-                    Picker(t("翻译引擎", "Engine"), selection: $settings.translationEngine) {
-                        ForEach(TranslationEngine.allCases) { e in
-                            Text(e.localizedShortLabel(lang)).tag(e)
-                        }
-                    }
-                    Picker(t("目标语言", "Target"), selection: $settings.translationTargetLang) {
-                        ForEach(TranslationLanguage.allCases) { l in
-                            Text(l.displayName).tag(l)
-                        }
-                    }
-                    Toggle(t("漫画竖排排版", "Vertical comic typesetting"), isOn: $settings.comicVerticalTypesetting)
-                        .controlSize(.small)
-                }
-            default:
-                EmptyView()
-            }
-        }
+        )
     }
 
     private func pickFilesAndFolders() {

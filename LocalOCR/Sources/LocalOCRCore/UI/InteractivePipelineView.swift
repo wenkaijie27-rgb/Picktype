@@ -3,20 +3,22 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Collapsible, interactive factory-line strip rendered at the top of each workbench (Full & Lite shared).
-/// Uses a 120Hz `Canvas` + `TimelineView` rail that pauses completely when idle (0% idle CPU/GPU).
-public struct InteractivePipelineView<ConfigContent: View>: View {
+/// Hover shows a read-only summary of live settings; click jumps to and highlights the real setting below
+/// (or in Settings); toggling an unavailable/locked step always gives visible feedback with a fix action.
+public struct InteractivePipelineView: View {
     public let blueprint: PipelineBlueprint
     public let snapshot: PipelineRunSnapshot
     @Bindable public var uiState: PipelineStripUIState
     public let lang: AppLanguage
     public let hoverStyle: ButtonHoverStyle
-    public let onToggleNode: ((PipelineStageID, Bool) -> Void)?
+    public let onToggleNode: ((PipelineStageID, Bool) -> PipelineToggleResult)?
+    public let onSelectNode: ((PipelineNodeSpec) -> Void)?
+    public let onNoticeAction: ((String) -> Void)?
     public let onDropInputURLs: (([URL]) -> Void)?
     public let onPickInput: (() -> Void)?
     public let onRun: (() -> Void)?
     public let onStop: (() -> Void)?
     public let onOpenOutput: (() -> Void)?
-    @ViewBuilder public let configContent: (PipelineNodeSpec) -> ConfigContent
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -27,13 +29,14 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
         uiState: PipelineStripUIState,
         lang: AppLanguage,
         hoverStyle: ButtonHoverStyle = .appleTVParallax,
-        onToggleNode: ((PipelineStageID, Bool) -> Void)? = nil,
+        onToggleNode: ((PipelineStageID, Bool) -> PipelineToggleResult)? = nil,
+        onSelectNode: ((PipelineNodeSpec) -> Void)? = nil,
+        onNoticeAction: ((String) -> Void)? = nil,
         onDropInputURLs: (([URL]) -> Void)? = nil,
         onPickInput: (() -> Void)? = nil,
         onRun: (() -> Void)? = nil,
         onStop: (() -> Void)? = nil,
-        onOpenOutput: (() -> Void)? = nil,
-        @ViewBuilder configContent: @escaping (PipelineNodeSpec) -> ConfigContent
+        onOpenOutput: (() -> Void)? = nil
     ) {
         self.blueprint = blueprint
         self.snapshot = snapshot
@@ -41,12 +44,13 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
         self.lang = lang
         self.hoverStyle = hoverStyle
         self.onToggleNode = onToggleNode
+        self.onSelectNode = onSelectNode
+        self.onNoticeAction = onNoticeAction
         self.onDropInputURLs = onDropInputURLs
         self.onPickInput = onPickInput
         self.onRun = onRun
         self.onStop = onStop
         self.onOpenOutput = onOpenOutput
-        self.configContent = configContent
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
@@ -68,20 +72,17 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
                     trackContent(metrics: metrics, hoverStyle: effectiveHover)
                 }
                 .macOSScrollGutter(leading: 12, trailing: 12, top: 4, bottom: 8, indicatorTrailing: 4, indicatorVertical: 4)
-                .transition(.opacity.combined(with: .move(edge: .top)))
 
-                if let lockMsg = uiState.lockNoticeMessage {
-                    StatusLine(lockMsg, kind: .info)
+                if let noticeMsg = uiState.lockNoticeMessage {
+                    noticeBanner(message: noticeMsg)
                         .padding(.horizontal, DS.Space.m)
                         .padding(.bottom, DS.Space.s)
-                        .transition(.opacity)
                 }
 
                 if uiState.isExpandedDetail && !blueprint.bypassedNodes.isEmpty {
                     bypassedRecoveryBar
                         .padding(.horizontal, DS.Space.m)
                         .padding(.bottom, DS.Space.s)
-                        .transition(.opacity)
                 }
             }
         }
@@ -95,12 +96,68 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
         }
     }
 
+    // MARK: - Notice Banner
+
+    private func noticeBanner(message: String) -> some View {
+        HStack(spacing: DS.Space.s) {
+            StatusLine(message, kind: uiState.lockNoticeIsWarning ? .warning : .info)
+            Spacer(minLength: DS.Space.s)
+            if let actionLabel = uiState.lockNoticeActionLabel,
+               let actionID = uiState.lockNoticeActionID,
+               let onNoticeAction {
+                Button(actionLabel) {
+                    uiState.clearNotice()
+                    onNoticeAction(actionID)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            Button {
+                uiState.clearNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(t("关闭提示", "Dismiss"))
+        }
+        .padding(.horizontal, DS.Space.s)
+        .padding(.vertical, DS.Space.xs)
+        .background(
+            (uiState.lockNoticeIsWarning ? Color.orange : Color.accentColor).opacity(0.09),
+            in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous)
+        )
+    }
+
+    // MARK: - Toggle Result Dispatch
+
+    private func applyToggle(node: PipelineNodeSpec, enabled: Bool) {
+        guard let onToggleNode else {
+            uiState.triggerBlockedShake(
+                node.id,
+                message: t("此步骤暂不支持在此切换，请点击查看设置", "This step cannot be toggled here; click to inspect settings")
+            )
+            return
+        }
+        uiState.clearHover()
+        let result = onToggleNode(node.id, enabled)
+        switch result {
+        case .applied(let notice):
+            if let notice, !notice.isEmpty {
+                uiState.showNotice(notice, isWarning: false, durationSeconds: 3.0)
+            }
+        case .blocked(let reason, let actionLabel, let actionID):
+            uiState.triggerBlockedShake(node.id, message: reason, actionLabel: actionLabel, actionID: actionID)
+        }
+    }
+
     // MARK: - Header Row
 
     private var headerRow: some View {
         HStack(spacing: DS.Space.s) {
             Button {
-                withAnimation(DS.Motion.resolve(DS.Motion.smooth, reduceMotion: reduceMotion)) {
+                withAnimation(DS.Motion.resolve(DS.Motion.disclosure, reduceMotion: reduceMotion)) {
                     uiState.isCollapsed.toggle()
                 }
             } label: {
@@ -153,7 +210,7 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
 
             if !uiState.isCollapsed {
                 Button {
-                    withAnimation(DS.Motion.resolve(DS.Motion.smooth, reduceMotion: reduceMotion)) {
+                    withAnimation(DS.Motion.resolve(DS.Motion.disclosure, reduceMotion: reduceMotion)) {
                         uiState.isExpandedDetail.toggle()
                     }
                 } label: {
@@ -203,7 +260,7 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
     // MARK: - Conveyor Track
 
     private func trackContent(metrics: PipelineTrackLayoutMetrics, hoverStyle: ButtonHoverStyle) -> some View {
-        let dropZoneExtra: CGFloat = 24
+        let dropZoneExtra: CGFloat = 20
         let totalHeight = metrics.trackHeight + dropZoneExtra
 
         return ZStack(alignment: .topLeading) {
@@ -241,25 +298,29 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
                         lang: lang,
                         hoverStyle: hoverStyle,
                         isPipelineRunning: snapshot.isRunning,
-                        onToggleNode: onToggleNode,
-                        configContent: configContent
+                        onToggle: { enabled in applyToggle(node: node, enabled: enabled) },
+                        onSelect: {
+                            uiState.clearHover()
+                            onSelectNode?(node)
+                        }
                     )
                     .position(x: slot.midX, y: metrics.railCenterY)
-                    .transition(.scale(scale: 0.84).combined(with: .opacity))
+                    .transition(.scale(scale: 0.90).combined(with: .opacity))
                 } else {
                     PipelineBypassedPlaceholder(
                         node: node,
+                        status: snapshot.status(for: node),
                         slot: slot,
                         metrics: metrics,
+                        uiState: uiState,
                         lang: lang,
+                        isPipelineRunning: snapshot.isRunning,
                         onRestore: {
-                            withAnimation(DS.Motion.resolve(DS.Motion.bouncy, reduceMotion: reduceMotion)) {
-                                onToggleNode?(node.id, true)
-                            }
+                            applyToggle(node: node, enabled: true)
                         }
                     )
                     .position(x: slot.midX, y: metrics.railCenterY + (metrics.cardHeight - metrics.bypassedCardHeight) * 0.25)
-                    .transition(.scale(scale: 0.88).combined(with: .opacity))
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
             }
 
@@ -274,7 +335,7 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
             .position(x: metrics.outputFrame.midX, y: metrics.railCenterY)
         }
         .frame(width: metrics.totalWidth, height: totalHeight, alignment: .topLeading)
-        .animation(DS.Motion.resolve(DS.Motion.bouncy, reduceMotion: reduceMotion), value: blueprint.nodes.map(\.isEnabled))
+        .animation(DS.Motion.resolve(DS.Motion.disclosure, reduceMotion: reduceMotion), value: blueprint.nodes.map(\.isEnabled))
     }
 
     private func endpointCard(
@@ -325,8 +386,6 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
                 style: StrokeStyle(lineWidth: isTargeted ? 1.5 : 1, dash: isInput && descriptor.acceptsFileDrop && count == 0 ? [4, 3] : [])
             )
         }
-        .scaleEffect(isTargeted && !reduceMotion ? 1.04 : 1.0)
-        .animation(DS.Motion.resolve(DS.Motion.snappy, reduceMotion: reduceMotion), value: isTargeted)
 
         return Group {
             if isInput {
@@ -362,22 +421,20 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
         WrappingFlowLayout(horizontalSpacing: DS.Space.s, verticalSpacing: DS.Space.xs) {
             ForEach(blueprint.bypassedNodes) { node in
                 Button {
-                    withAnimation(DS.Motion.resolve(DS.Motion.bouncy, reduceMotion: reduceMotion)) {
-                        onToggleNode?(node.id, true)
-                    }
+                    applyToggle(node: node, enabled: true)
                 } label: {
                     HStack(spacing: DS.Space.xs) {
-                        Image(systemName: "plus.circle.fill")
+                        Image(systemName: node.isReady ? "plus.circle.fill" : "exclamationmark.circle.fill")
                             .font(.caption2)
-                            .foregroundStyle(.tint)
-                        Text(t("恢复：\(node.localizedTitle(lang))", "Restore: \(node.localizedTitle(lang))"))
+                            .foregroundStyle(node.isReady ? Color.accentColor : Color.orange)
+                        Text(t("启用：\(node.localizedTitle(lang))", "Enable: \(node.localizedTitle(lang))"))
                             .font(.caption2.weight(.medium))
                             .lineLimit(1)
                     }
                     .padding(.horizontal, DS.Space.s)
                     .padding(.vertical, DS.Space.xs)
                     .background(Color.primary.opacity(0.05), in: Capsule())
-                    .overlay { Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1) }
+                    .overlay { Capsule().strokeBorder(node.isReady ? Color.primary.opacity(0.10) : Color.orange.opacity(0.45), lineWidth: 1) }
                 }
                 .buttonStyle(.plain)
             }
@@ -407,37 +464,6 @@ public struct InteractivePipelineView<ConfigContent: View>: View {
             }
         }
         return true
-    }
-}
-
-public extension InteractivePipelineView where ConfigContent == EmptyView {
-    init(
-        blueprint: PipelineBlueprint,
-        snapshot: PipelineRunSnapshot,
-        uiState: PipelineStripUIState,
-        lang: AppLanguage,
-        hoverStyle: ButtonHoverStyle = .appleTVParallax,
-        onToggleNode: ((PipelineStageID, Bool) -> Void)? = nil,
-        onDropInputURLs: (([URL]) -> Void)? = nil,
-        onPickInput: (() -> Void)? = nil,
-        onRun: (() -> Void)? = nil,
-        onStop: (() -> Void)? = nil,
-        onOpenOutput: (() -> Void)? = nil
-    ) {
-        self.init(
-            blueprint: blueprint,
-            snapshot: snapshot,
-            uiState: uiState,
-            lang: lang,
-            hoverStyle: hoverStyle,
-            onToggleNode: onToggleNode,
-            onDropInputURLs: onDropInputURLs,
-            onPickInput: onPickInput,
-            onRun: onRun,
-            onStop: onStop,
-            onOpenOutput: onOpenOutput,
-            configContent: { _ in EmptyView() }
-        )
     }
 }
 
@@ -556,9 +582,96 @@ private struct PipelineConveyorCanvas: View {
     }
 }
 
+// MARK: - Read-Only Hover Summary Card (Shared by active & bypassed nodes)
+
+private struct PipelineNodeHoverCard: View {
+    let node: PipelineNodeSpec
+    let status: PipelineNodeStatus
+    let isBypassed: Bool
+    let lang: AppLanguage
+
+    private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
+
+    private var badgeColor: Color {
+        if isBypassed { return node.isReady ? .secondary : .orange }
+        switch status {
+        case .running: return .accentColor
+        case .done: return .green
+        case .fallback: return .orange
+        case .failed: return .red
+        default: return node.isReady ? .secondary : .orange
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s) {
+            HStack(spacing: DS.Space.s) {
+                Image(systemName: node.systemImage)
+                    .foregroundStyle(node.isReady ? Color.accentColor : Color.orange)
+                Text(node.localizedTitle(lang))
+                    .font(.headline)
+                Spacer(minLength: DS.Space.s)
+                TagLabel(isBypassed ? t("已跳过", "Skipped") : status.localizedBadge(lang), color: badgeColor)
+            }
+
+            Text(node.localizedDetail(lang))
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ReadoutPanel {
+                ReadoutRow(
+                    t("当前引擎", "Engine"),
+                    value: node.engineLabel,
+                    color: node.isReady ? .primary : .orange
+                )
+                ForEach(Array(node.currentSettings.enumerated()), id: \.offset) { _, row in
+                    ReadoutRow(
+                        row.localizedLabel(lang),
+                        value: row.value,
+                        color: row.isWarning ? .orange : .primary
+                    )
+                }
+                if let cost = node.costHint {
+                    ReadoutRow(t("耗时说明", "Cost"), value: cost)
+                }
+            }
+
+            if !node.isReady, let reason = node.localizedUnavailableReason(lang) {
+                StatusLine(reason, kind: .warning)
+            }
+
+            if isBypassed {
+                Text(
+                    node.isReady
+                        ? t("点击「+」启用此步骤（点击下方对应卡片可修改参数）", "Click to enable this step")
+                        : t("当前条件未满足，点击可查看原因与处理入口", "Requirements not met; click to see how to enable")
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if node.isOptional {
+                Text(t("跳过后：", "If skipped: ") + node.localizedBypassEffect(lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(t("点击跳转到下方设置 · 点 - 或向下拖出可跳过", "Click to jump to settings · click - or drag down to skip"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text(t("核心步骤不可跳过 · 点击跳转到对应设置", "Core step cannot be skipped · click to jump to settings"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(DS.Space.m)
+        .frame(width: 288, alignment: .leading)
+        .allowsHitTesting(false)
+    }
+}
+
 // MARK: - Active Station Card
 
-private struct PipelineModuleCard<ConfigContent: View>: View {
+private struct PipelineModuleCard: View {
     let node: PipelineNodeSpec
     let status: PipelineNodeStatus
     let slot: PipelineTrackLayoutMetrics.SlotFrame
@@ -568,8 +681,8 @@ private struct PipelineModuleCard<ConfigContent: View>: View {
     let lang: AppLanguage
     let hoverStyle: ButtonHoverStyle
     let isPipelineRunning: Bool
-    let onToggleNode: ((PipelineStageID, Bool) -> Void)?
-    @ViewBuilder let configContent: (PipelineNodeSpec) -> ConfigContent
+    let onToggle: (Bool) -> Void
+    let onSelect: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
@@ -584,10 +697,6 @@ private struct PipelineModuleCard<ConfigContent: View>: View {
     }
     private var willDropOnRelease: Bool {
         isDraggingThis && PipelineStripUIState.shouldDropNode(offsetY: uiState.dragOffsetY, isOptional: node.isOptional)
-    }
-    private var shakeOffsetX: CGFloat {
-        guard uiState.shakingNodeID == node.id else { return 0 }
-        return (uiState.shakePhase % 2 == 0) ? 0 : 0
     }
 
     private var borderTint: Color {
@@ -624,8 +733,13 @@ private struct PipelineModuleCard<ConfigContent: View>: View {
                 Spacer(minLength: 0)
                 if node.isOptional {
                     Button {
-                        withAnimation(DS.Motion.resolve(DS.Motion.bouncy, reduceMotion: reduceMotion)) {
-                            onToggleNode?(node.id, false)
+                        if isPipelineRunning {
+                            uiState.triggerBlockedShake(
+                                node.id,
+                                message: t("任务运行中，请先停止后再调整步骤", "Stop the running job before toggling steps")
+                            )
+                        } else {
+                            onToggle(false)
                         }
                     } label: {
                         Image(systemName: "minus.circle")
@@ -633,12 +747,20 @@ private struct PipelineModuleCard<ConfigContent: View>: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .disabled(isPipelineRunning)
                     .help(t("跳过此步骤", "Skip this step"))
                 } else {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 8))
-                        .foregroundStyle(.tertiary)
+                    Button {
+                        uiState.triggerMandatoryShake(
+                            node.id,
+                            message: t("核心步骤不可跳过，点击卡片可跳转到对应设置", "Core step cannot be skipped; click card to jump to settings")
+                        )
+                    } label: {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(t("核心步骤不可跳过", "Core step cannot be skipped"))
                 }
             }
 
@@ -733,13 +855,14 @@ private struct PipelineModuleCard<ConfigContent: View>: View {
                 uiState.handleHover(node.id, inside: inside)
             }
             .onTapGesture {
-                uiState.openConfig(node.id)
+                onSelect()
             }
             .gesture(
                 DragGesture(minimumDistance: 8)
                     .onChanged { value in
                         guard !isPipelineRunning else { return }
                         if uiState.draggingNodeID == nil {
+                            uiState.clearHover()
                             uiState.draggingNodeID = node.id
                         }
                         if uiState.draggingNodeID == node.id {
@@ -750,40 +873,29 @@ private struct PipelineModuleCard<ConfigContent: View>: View {
                         guard uiState.draggingNodeID == node.id else { return }
                         let dropY = value.translation.height
                         uiState.draggingNodeID = nil
-                        withAnimation(DS.Motion.resolve(DS.Motion.bouncy, reduceMotion: reduceMotion)) {
+                        withAnimation(DS.Motion.resolve(DS.Motion.disclosure, reduceMotion: reduceMotion)) {
                             uiState.dragOffsetY = 0
                         }
                         if node.isOptional {
                             if PipelineStripUIState.shouldDropNode(offsetY: dropY, isOptional: true) {
-                                withAnimation(DS.Motion.resolve(DS.Motion.bouncy, reduceMotion: reduceMotion)) {
-                                    onToggleNode?(node.id, false)
-                                }
+                                onToggle(false)
                             }
                         } else if dropY >= 18 {
                             uiState.triggerMandatoryShake(
                                 node.id,
-                                message: t("核心步骤不可移除，点击可切换引擎", "Core step cannot be removed; click to switch engine")
+                                message: t("核心步骤不可跳过，点击卡片可跳转到对应设置", "Core step cannot be skipped; click card to jump to settings")
                             )
                         }
                     }
             )
             .popover(
                 isPresented: Binding(
-                    get: { uiState.hoveredNodeID == node.id && uiState.configuredNodeID == nil },
-                    set: { if !$0 && uiState.hoveredNodeID == node.id { uiState.handleHover(node.id, inside: false) } }
+                    get: { uiState.hoveredNodeID == node.id },
+                    set: { if !$0 && uiState.hoveredNodeID == node.id { uiState.clearHover() } }
                 ),
                 arrowEdge: .bottom
             ) {
-                hoverCard
-            }
-            .popover(
-                isPresented: Binding(
-                    get: { uiState.configuredNodeID == node.id },
-                    set: { if !$0 && uiState.configuredNodeID == node.id { uiState.closeConfig() } }
-                ),
-                arrowEdge: .bottom
-            ) {
-                configPopover
+                PipelineNodeHoverCard(node: node, status: status, isBypassed: false, lang: lang)
             }
     }
 
@@ -813,132 +925,81 @@ private struct PipelineModuleCard<ConfigContent: View>: View {
                 .foregroundStyle(node.isReady ? Color.primary.opacity(0.8) : Color.orange)
         }
     }
-
-    private var hoverCard: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s) {
-            HStack(spacing: DS.Space.s) {
-                Image(systemName: node.systemImage)
-                    .foregroundStyle(.tint)
-                Text(node.localizedTitle(lang))
-                    .font(.headline)
-                Spacer(minLength: DS.Space.s)
-                TagLabel(status.localizedBadge(lang), color: badgeColor)
-            }
-            Text(node.localizedDetail(lang))
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-
-            ReadoutPanel {
-                ReadoutRow(t("当前引擎", "Engine"), value: node.engineLabel, color: node.isReady ? .primary : .orange)
-                if let cost = node.costHint {
-                    ReadoutRow(t("耗时说明", "Cost"), value: cost)
-                }
-            }
-
-            if node.isOptional {
-                Text(t("跳过后：", "If skipped: ") + node.localizedBypassEffect(lang))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(t("点击可配置，向下拖出轨道可跳过", "Click to configure, or drag down to skip"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            } else {
-                Text(t("核心步骤不可跳过，点击可切换引擎", "Core step cannot be skipped; click to switch engine"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(DS.Space.m)
-        .frame(width: 280, alignment: .leading)
-    }
-
-    private var configPopover: some View {
-        VStack(alignment: .leading, spacing: DS.Space.m) {
-            HStack(spacing: DS.Space.s) {
-                Image(systemName: node.systemImage)
-                    .foregroundStyle(.tint)
-                Text(node.localizedTitle(lang))
-                    .font(.headline)
-                Spacer(minLength: DS.Space.s)
-                Button {
-                    uiState.closeConfig()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            Text(node.localizedSummary(lang))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            ReadoutPanel {
-                ReadoutRow(
-                    t("当前状态", "Status"),
-                    status: node.isReady ? node.engineLabel : t("未就绪：\(node.engineLabel)", "Not ready: \(node.engineLabel)"),
-                    ok: node.isReady
-                )
-            }
-
-            configContent(node)
-
-            if node.isOptional {
-                GroupDivider()
-                Button(role: .destructive) {
-                    uiState.closeConfig()
-                    withAnimation(DS.Motion.resolve(DS.Motion.bouncy, reduceMotion: reduceMotion)) {
-                        onToggleNode?(node.id, false)
-                    }
-                } label: {
-                    Label(t("停用此步骤", "Skip this step"), systemImage: "minus.circle")
-                }
-                .controlSize(.small)
-                .disabled(isPipelineRunning)
-            }
-        }
-        .padding(DS.Space.m)
-        .frame(width: 300, alignment: .leading)
-    }
 }
 
 // MARK: - Bypassed Module Placeholder
 
 private struct PipelineBypassedPlaceholder: View {
     let node: PipelineNodeSpec
+    let status: PipelineNodeStatus
     let slot: PipelineTrackLayoutMetrics.SlotFrame
     let metrics: PipelineTrackLayoutMetrics
+    @Bindable var uiState: PipelineStripUIState
     let lang: AppLanguage
+    let isPipelineRunning: Bool
     let onRestore: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: DS.Radius.medium, style: .continuous)
+        let allowShake = !reduceMotion
+
         return Button {
-            onRestore()
+            if isPipelineRunning {
+                uiState.triggerBlockedShake(
+                    node.id,
+                    message: t("任务运行中，请先停止后再启用此步骤", "Stop the running job before enabling this step")
+                )
+            } else {
+                onRestore()
+            }
         } label: {
             VStack(spacing: 0) {
-                Image(systemName: "plus")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: DS.Space.xs) {
+                    Image(systemName: node.isReady ? "plus" : "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(node.isReady ? Color.secondary : Color.orange)
+                }
                 Text(node.localizedTitle(lang))
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(node.isReady ? Color.secondary : Color.orange)
                     .lineLimit(1)
             }
             .padding(.horizontal, DS.Space.xs)
             .frame(width: slot.width, height: metrics.bypassedCardHeight)
-            .background(Color.primary.opacity(0.025), in: shape)
+            .background((node.isReady ? Color.primary : Color.orange).opacity(node.isReady ? 0.025 : 0.06), in: shape)
             .overlay {
                 shape.strokeBorder(
-                    Color.primary.opacity(0.16),
+                    node.isReady ? Color.primary.opacity(0.16) : Color.orange.opacity(0.45),
                     style: StrokeStyle(lineWidth: 1, dash: [3, 3])
                 )
             }
         }
         .buttonStyle(.plain)
-        .help(t("点击恢复「\(node.localizedTitle(lang))」：\(node.localizedBypassEffect(lang))", "Click to restore “\(node.localizedTitle(lang))”: \(node.localizedBypassEffect(lang))"))
+        .keyframeAnimator(
+            initialValue: 0.0,
+            trigger: uiState.shakingNodeID == node.id ? uiState.shakePhase : 0
+        ) { view, offsetX in
+            view.offset(x: allowShake ? offsetX : 0)
+        } keyframes: { _ in
+            SpringKeyframe(-5, duration: 0.06)
+            SpringKeyframe(5, duration: 0.07)
+            SpringKeyframe(-3, duration: 0.06)
+            SpringKeyframe(0, duration: 0.08)
+        }
+        .onHover { inside in
+            uiState.handleHover(node.id, inside: inside)
+        }
+        .popover(
+            isPresented: Binding(
+                get: { uiState.hoveredNodeID == node.id },
+                set: { if !$0 && uiState.hoveredNodeID == node.id { uiState.clearHover() } }
+            ),
+            arrowEdge: .bottom
+        ) {
+            PipelineNodeHoverCard(node: node, status: status, isBypassed: true, lang: lang)
+        }
     }
 }

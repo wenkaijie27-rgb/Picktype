@@ -6,6 +6,28 @@
 
 ---
 
+## 2026-12-26 · `v2.4.0`（build 27）：动效瘦身、流水线全联动、工作台折叠对齐与免 Homebrew 静态工具安装器（`main`）
+
+**动机**：围绕响应速度与交互确定性全面优化：剔除拖沓的侧栏/选项动画、修复流水线悬停即消失与不可用模块静默无响应、将下方设置按流水线顺序重排并默认折叠次要项（配备可撤销恢复默认），同时为 Intel Mac 彻底摆脱已废弃 Intel Bottle 的 Homebrew 依赖。
+
+### 发布内容
+- **动效瘦身与 `CollapsibleSettingsCard`**：
+  - 移除 4 处侧栏（Full/Lite 主窗与设置窗）的 `withAnimation` / `.matchedGeometryEffect` / `@Namespace`，实现零延迟原生瞬切；移除 `OptionButtons` / `OptionButtonStyle` 弹簧与按压缩放延迟；收紧弹窗重排与跳转滚动动画。
+  - `DesignSystem.swift` 新增 `DS.Motion.disclosure` 与零 `@State` 可折叠卡片 `CollapsibleSettingsCard`（折叠态在标题旁显示参数摘要胶囊）。
+- **流水线全联动与防静默反馈**：
+  - `PipelineModels.swift` 新增 `PipelineSettingSummary`、`PipelineToggleResult` 与 `unavailableReasonZh`/`En`；`PipelineBlueprintFactory.swift` 为全部 6 条流水线补齐实时只读参数与不可用原因。
+  - `PipelineTelemetry.swift` 新增 `triggerBlockedShake` 与带操作按钮的警示提示条；重写 `InteractivePipelineView.swift` 为非泛型组件：悬停显示纯只读浮层（活跃与已跳过节点均支持）、点击跳转并高亮下方设置、点锁或无法启停时抖动并展示原因与修复入口。
+- **工作台顺序对齐、默认折叠与可撤销「恢复默认」**：
+  - 文档转换、音视频转码、批量 OCR、视频字幕严格按流水线从左到右对应从上到下排列；接入 `ScrollViewReader` 跳转高亮与 `DestructiveActionCenter` 可撤销重置。
+  - 保留核心预设、拖放区与输出格式默认展开，将文档解析、排版精修/翻译、PDF/EPUB 细节、区间裁切、编码转码及高级音视频参数折叠收纳并显示摘要胶囊。
+- **免 Homebrew 静态二进制安装器 `ToolBinaryInstaller.swift`（Full & Lite 共享）**：
+  - `LocalModelScanner.swift` 新增托管目录 `~/Library/Application Support/Picktype/bin` 与自定义路径持久化。
+  - `ToolBinaryInstaller` 按架构自动解析并下载官方静态包（Intel: Evermeet FFmpeg 9.1 / `jgm/pandoc` / `typst/typst`；Apple Silicon: Martin Riedl / `vanloctech` 备源 + GitHub 302 限流回退），自动去隔离、签名校验、版本检测并支持手动指定已有路径。
+  - 在音视频/文档转换缺失提示条及 Lite「设置 › 通用 › 这台 Mac」（补齐 FFmpeg + Pandoc 双状态）接入直接安装与工具目录入口。
+- **版本与发布**：统一升版 `2.4.0`（build `27`），发布双架构 `v2.4.0` Release 并清理旧版 `v2.3.0` Release（保留 git tag）。
+
+---
+
 ## 2026-12-26 · `v2.3.0`（build 26）：出版级文档/电子书管线与音视频格式转换深度打磨（`main`）
 
 **动机**：围绕 `雪落之前 (2).epub` 暴露出的书名污染、AI 精修误用翻译模型洗稿、TXT 零分章与 EPUB 样式硬编码问题，全面排查文档与音视频全格式转换链路，完成 4 阶段打磨并发布双架构 `v2.3.0`（并按用户要求清理旧 GitHub Releases 仅保留最新版）。

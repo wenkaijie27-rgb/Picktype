@@ -44,6 +44,8 @@ public enum DS {
     public enum Motion {
         /// Toggles, pills, option buttons, and hover feedback.
         public static let snappy: Animation = .spring(response: 0.22, dampingFraction: 0.82)
+        /// Non-bouncy fast expand/collapse for disclosures and strips.
+        public static let disclosure: Animation = .easeOut(duration: 0.14)
         /// Sidebar selection pills, tab switches, and collapsible sections.
         public static let smooth: Animation = .spring(response: 0.30, dampingFraction: 0.86)
         /// Badge pops, completion highlights, and module restore.
@@ -357,6 +359,114 @@ public extension View {
 public extension SettingsCard where Accessory == EmptyView {
     init(_ title: String, subtitle: String? = nil, info: String? = nil, @ViewBuilder content: () -> Content) {
         self.init(title, subtitle: subtitle, info: info, accessory: { EmptyView() }, content: content)
+    }
+}
+
+/// A flat card that folds away secondary controls behind a clickable header showing summary badges.
+public struct CollapsibleSettingsCard<Content: View, Accessory: View>: View {
+    let title: String
+    let subtitle: String?
+    let info: String?
+    let summaryBadges: [String]
+    @Binding var isExpanded: Bool
+    let accessory: Accessory
+    let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(
+        _ title: String,
+        subtitle: String? = nil,
+        info: String? = nil,
+        summaryBadges: [String] = [],
+        isExpanded: Binding<Bool>,
+        @ViewBuilder accessory: () -> Accessory,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.info = info
+        self.summaryBadges = summaryBadges
+        self._isExpanded = isExpanded
+        self.accessory = accessory()
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: isExpanded ? DS.Space.m : 0) {
+            HStack(alignment: .center, spacing: DS.Space.s) {
+                Button {
+                    withAnimation(DS.Motion.resolve(DS.Motion.disclosure, reduceMotion: reduceMotion)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(alignment: .center, spacing: DS.Space.s) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: DS.Space.xs) {
+                                Text(title).font(.headline).foregroundStyle(.primary).probe("card.title")
+                                if let info { InfoButton(info) }
+                            }
+                            if isExpanded, let subtitle {
+                                Text(subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: DS.helpMaxWidth, alignment: .leading)
+                                    .probe("card.subtitle")
+                            }
+                        }
+                        if !isExpanded && !summaryBadges.isEmpty {
+                            HStack(spacing: DS.Space.xs) {
+                                ForEach(Array(summaryBadges.enumerated()), id: \.offset) { _, badge in
+                                    TagLabel(badge, color: .secondary)
+                                }
+                            }
+                            .padding(.leading, DS.Space.xs)
+                        }
+                        Spacer(minLength: DS.Space.s)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+
+                accessory.fixedSize().probe("card.accessory")
+            }
+            .accessibilityElement(children: .contain)
+            .probe("card.header")
+
+            if isExpanded {
+                content.probe("card.content")
+            }
+        }
+        .padding(DS.Space.l)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface()
+    }
+}
+
+public extension CollapsibleSettingsCard where Accessory == EmptyView {
+    init(
+        _ title: String,
+        subtitle: String? = nil,
+        info: String? = nil,
+        summaryBadges: [String] = [],
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            title,
+            subtitle: subtitle,
+            info: info,
+            summaryBadges: summaryBadges,
+            isExpanded: isExpanded,
+            accessory: { EmptyView() },
+            content: content
+        )
     }
 }
 
@@ -686,7 +796,6 @@ public struct OptionButtons<Value: Hashable>: View {
     @Binding var selection: Value
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// `label` names the choice for VoiceOver (usually the row title).
     public init(_ label: String, options: [Option], selection: Binding<Value>) {
@@ -700,9 +809,7 @@ public struct OptionButtons<Value: Hashable>: View {
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
                 let selected = option.value == selection
                 Button {
-                    withAnimation(DS.Motion.resolve(DS.Motion.snappy, reduceMotion: reduceMotion)) {
-                        selection = option.value
-                    }
+                    selection = option.value
                 } label: {
                     HStack(spacing: DS.Space.xs) {
                         if selected {
@@ -735,7 +842,6 @@ public struct OptionButtons<Value: Hashable>: View {
 public struct OptionButtonStyle: ButtonStyle {
     let selected: Bool
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(selected: Bool) {
         self.selected = selected
@@ -753,7 +859,5 @@ public struct OptionButtonStyle: ButtonStyle {
             .overlay {
                 shape.strokeBorder(selected ? accent : Color.primary.opacity(0.14), lineWidth: 1)
             }
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
-            .animation(DS.Motion.resolve(DS.Motion.snappy, reduceMotion: reduceMotion), value: configuration.isPressed)
     }
 }

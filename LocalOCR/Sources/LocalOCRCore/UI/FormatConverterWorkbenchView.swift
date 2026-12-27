@@ -35,7 +35,9 @@ public struct FormatConverterWorkbenchView: View {
     public let mlxManager: MLXServerManager?
     public let lexiconStore: LexiconStore?
     public let onOpenTranslationSettings: (() -> Void)?
+    public let onOpenPolishSettings: (() -> Void)?
     public let onSendToSubtitles: ((URL) -> Void)?
+    public let undoCenter: DestructiveActionCenter?
     public let pipelineTelemetry: PipelineTelemetryStore?
     public let mediaPipelineUI: PipelineStripUIState?
     public let documentPipelineUI: PipelineStripUIState?
@@ -48,10 +50,12 @@ public struct FormatConverterWorkbenchView: View {
         isLite: Bool = false,
         mlxManager: MLXServerManager? = nil,
         lexiconStore: LexiconStore? = nil,
+        undoCenter: DestructiveActionCenter? = nil,
         pipelineTelemetry: PipelineTelemetryStore? = nil,
         mediaPipelineUI: PipelineStripUIState? = nil,
         documentPipelineUI: PipelineStripUIState? = nil,
         onOpenTranslationSettings: (() -> Void)? = nil,
+        onOpenPolishSettings: (() -> Void)? = nil,
         onSendToSubtitles: ((URL) -> Void)? = nil
     ) {
         self.mediaService = mediaService
@@ -61,10 +65,12 @@ public struct FormatConverterWorkbenchView: View {
         self.isLite = isLite
         self.mlxManager = mlxManager
         self.lexiconStore = lexiconStore
+        self.undoCenter = undoCenter
         self.pipelineTelemetry = pipelineTelemetry
         self.mediaPipelineUI = mediaPipelineUI
         self.documentPipelineUI = documentPipelineUI
         self.onOpenTranslationSettings = onOpenTranslationSettings
+        self.onOpenPolishSettings = onOpenPolishSettings
         self.onSendToSubtitles = onSendToSubtitles
     }
 
@@ -87,6 +93,7 @@ public struct FormatConverterWorkbenchView: View {
                     uiState: uiState.mediaUI,
                     settings: settings,
                     showHeader: false,
+                    undoCenter: undoCenter,
                     pipelineTelemetry: pipelineTelemetry,
                     pipelineUI: mediaPipelineUI,
                     onSendToSubtitles: onSendToSubtitles,
@@ -104,9 +111,11 @@ public struct FormatConverterWorkbenchView: View {
                     isLite: isLite,
                     mlxManager: mlxManager,
                     lexiconStore: lexiconStore,
+                    undoCenter: undoCenter,
                     pipelineTelemetry: pipelineTelemetry,
                     pipelineUI: documentPipelineUI,
                     onOpenTranslationSettings: onOpenTranslationSettings,
+                    onOpenPolishSettings: onOpenPolishSettings ?? onOpenTranslationSettings,
                     onRoutedMediaURLs: { urls in
                         mediaService.addInputsAsync(urls)
                         uiState.activeMode = .media
