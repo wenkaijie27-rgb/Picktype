@@ -57,6 +57,22 @@ def parse_extra(item: str) -> tuple[str, str, str, str]:
     return repo, rev, file, digest.lower()
 
 
+def resolve_snapshot_root(local_file: Path, filename: str) -> Path:
+    """Recover the repo snapshot root from a downloaded file path even when `filename` is nested."""
+    file_parts = Path(filename).parts
+    if len(file_parts) >= 1:
+        root = local_file
+        for _ in file_parts:
+            root = root.parent
+        if root.exists():
+            return root
+    # Fallback: walk upward to `snapshots/<rev>`
+    for parent in local_file.parents:
+        if parent.parent.name == "snapshots":
+            return parent
+    return local_file.parent
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Download HuggingFace model for LocalOCR")
     parser.add_argument("repo_id", help="HuggingFace repo id, e.g. mlx-community/PaddleOCR-VL-1.6-5bit")
@@ -153,7 +169,7 @@ def main() -> int:
             want = expected.get(filename)
             if want and sha256_of(Path(local_file)) != want:
                 raise RuntimeError(f"{filename} 的校验值不对，可能被替换过，已停止安装")
-            last_path = str(Path(local_file).parent)
+            last_path = str(resolve_snapshot_root(Path(local_file), filename))
             emit({
                 "event": "progress",
                 "repo_id": args.repo_id,

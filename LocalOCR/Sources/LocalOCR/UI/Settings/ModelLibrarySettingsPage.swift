@@ -30,7 +30,20 @@ struct ModelLibrarySettingsPage: View {
     }
 
     var body: some View {
+        let offlineRoots = ModelStorageVault.offlineOrBrokenRoots(settings: settings)
         VStack(alignment: .leading, spacing: DS.Space.l) {
+            if !offlineRoots.isEmpty {
+                SettingsCard(t("模型存储库不可用", "Model storage unavailable")) {
+                    VStack(alignment: .leading, spacing: DS.Space.xs) {
+                        ForEach(offlineRoots) { item in
+                            StatusLine(
+                                item.health.localizedSummary(lang) + t("（已暂停自动重下）", " (auto re-download paused)"),
+                                kind: .warning
+                            )
+                        }
+                    }
+                }
+            }
             if !noticeCenter.notices.isEmpty {
                 noticesCard
             }
@@ -531,6 +544,16 @@ struct ModelLibrarySettingsPage: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: DS.Space.s)
+            if ModelTrialRecord.failure(for: entry.id) != nil {
+                Button(t("重试", "Retry")) {
+                    ModelTrialRecord.clear(id: entry.id)
+                    installer.start([entry], settings: settings, activation: .ifCurrentUnavailable) { _ in
+                        refreshInstalled()
+                    }
+                }
+                .controlSize(.small)
+                .disabled(installer.isWorking)
+            }
             Button(t("打开页面", "Open page")) {
                 openModelPage(entry)
             }
@@ -1133,7 +1156,7 @@ struct ModelLibrarySettingsPage: View {
     }
 
     private func refreshInstalled() {
-        uiState.refreshAllModels(ocrBasePath: settings.ocrBasePath, transcribeBasePath: settings.transcribeBasePath)
+        uiState.refreshAllModels(settings: settings)
     }
 
     private func openTranslationSettings() {
@@ -1143,7 +1166,7 @@ struct ModelLibrarySettingsPage: View {
     }
 
     private func confirmAndUninstall(_ model: DiscoveredModel, displayName: String) {
-        guard let target = ModelStorageManager.resolveTarget(for: model, ocrBasePath: settings.ocrBasePath, transcribeBasePath: settings.transcribeBasePath) else {
+        guard let target = ModelStorageManager.resolveTarget(for: model, settings: settings) else {
             uiState.modelUninstallMessage = t("找不到这个模型的文件：\(model.id)", "Model files not found: \(model.id)")
             return
         }
@@ -1167,7 +1190,7 @@ struct ModelLibrarySettingsPage: View {
         let mode: ModelRemovalMode = response == .alertFirstButtonReturn ? .permanentDelete : .moveToTrash
 
         do {
-            let result = try ModelStorageManager.uninstall(model, ocrBasePath: settings.ocrBasePath, transcribeBasePath: settings.transcribeBasePath, mode: mode)
+            let result = try ModelStorageManager.uninstall(model, settings: settings, mode: mode)
             refreshInstalled()
             let role = model.role
             if settings.previousModelID(for: role)?.lowercased() == model.id.lowercased() {

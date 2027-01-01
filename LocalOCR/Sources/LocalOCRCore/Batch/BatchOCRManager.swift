@@ -439,15 +439,67 @@ public final class BatchOCRManager {
                 }
             }
 
+            var consecutivePollErrors = 0
+            let maxConsecutivePollErrors = 5
             while !Task.isCancelled {
                 try await Task.sleep(for: .milliseconds(400))
                 mlxManager.touchActivity()
 
                 let pollURL = baseURL.appendingPathComponent("api/batch/\(started.job_id)")
-                let (pollData, pollResp) = try await URLSession.shared.data(for: BackendAuth.authorizedRequest(url: pollURL))
-                guard let pollHTTP = pollResp as? HTTPURLResponse, (200...299).contains(pollHTTP.statusCode) else {
+                let pollData: Data
+                let pollResp: URLResponse
+                do {
+                    (pollData, pollResp) = try await URLSession.shared.data(for: BackendAuth.authorizedRequest(url: pollURL))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    consecutivePollErrors += 1
+                    if consecutivePollErrors >= maxConsecutivePollErrors {
+                        let msg = L10n.now("无法获取批量任务进度（连续连接失败）：\(error.localizedDescription)", "Lost connection while polling batch job: \(error.localizedDescription)")
+                        telemetry?.failStage(.batchOCR, stage: .batchRecognize, message: msg)
+                        activeJobID = nil
+                        setJobState(.failed(msg))
+                        return
+                    }
                     continue
                 }
+                guard let pollHTTP = pollResp as? HTTPURLResponse else {
+                    consecutivePollErrors += 1
+                    if consecutivePollErrors >= maxConsecutivePollErrors {
+                        let msg = L10n.now("批量任务状态响应无效", "Invalid batch job status response")
+                        telemetry?.failStage(.batchOCR, stage: .batchRecognize, message: msg)
+                        activeJobID = nil
+                        setJobState(.failed(msg))
+                        return
+                    }
+                    continue
+                }
+                if pollHTTP.statusCode == 404 {
+                    let msg = L10n.now("批量任务已失效（后端服务可能已重启）", "Batch job no longer exists (backend may have restarted)")
+                    telemetry?.failStage(.batchOCR, stage: .batchRecognize, message: msg)
+                    activeJobID = nil
+                    setJobState(.failed(msg))
+                    return
+                }
+                if pollHTTP.statusCode == 401 || pollHTTP.statusCode == 403 {
+                    let msg = L10n.now("批量任务查询认证失败 (\(pollHTTP.statusCode))", "Batch job polling unauthorized (\(pollHTTP.statusCode))")
+                    telemetry?.failStage(.batchOCR, stage: .batchRecognize, message: msg)
+                    activeJobID = nil
+                    setJobState(.failed(msg))
+                    return
+                }
+                guard (200...299).contains(pollHTTP.statusCode) else {
+                    consecutivePollErrors += 1
+                    if consecutivePollErrors >= maxConsecutivePollErrors {
+                        let msg = L10n.now("批量任务状态查询失败 (HTTP \(pollHTTP.statusCode))", "Batch job status polling failed (HTTP \(pollHTTP.statusCode))")
+                        telemetry?.failStage(.batchOCR, stage: .batchRecognize, message: msg)
+                        activeJobID = nil
+                        setJobState(.failed(msg))
+                        return
+                    }
+                    continue
+                }
+                consecutivePollErrors = 0
                 let status = try JSONDecoder().decode(BatchPollResponse.self, from: pollData)
                 if applyBatchPollResponse(status, blueprint: blueprint) {
                     return

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import LocalOCRCore
 import UniformTypeIdentifiers
 
@@ -118,17 +119,17 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
             isLite: false,
             diagnosticsStore: .shared,
             settingsSnapshotProvider: {
-                MainActor.assumeIsolated { settings.makeSnapshot() }
+                await MainActor.run { settings.makeSnapshot() }
             },
             modelsSummaryProvider: {
-                MainActor.assumeIsolated {
+                await MainActor.run {
                     state.installedModels.all.map {
                         ["role": $0.role.rawValue, "id": $0.id, "runtime": $0.runtime.rawValue, "path": $0.path]
                     }
                 }
             },
             runtimeDiagnosticsProvider: {
-                MainActor.assumeIsolated { state.runtimeDiagnostics }
+                await MainActor.run { state.runtimeDiagnostics }
             }
         )
         super.init()
@@ -194,6 +195,7 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     func handleConfigurationRestored(scope: ConfigUndoScope) {
         switch scope {
         case .appearance, .allSettings:
+            uiState.draftPopoverWidgets = settings.popoverWidgets
             applyAppearanceAndHoverStyle()
             syncPopoverSizeFromSettings()
         default:
@@ -208,6 +210,13 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         if scope == .lan || scope == .allSettings {
             Task { await lanProxy.applySettings() }
         }
+        if scope == .diagnostics || scope == .allSettings {
+            syncLocalMCPServerState()
+        }
+        if scope == .models || scope == .ocr || scope == .allSettings {
+            refreshAllScannedState()
+            Task { await mlxManager.syncModelsRootIfChanged() }
+        }
         if [.ocr, .advanced, .advancedMLX, .advancedCoreML, .advancedVLM,
             .advancedTranslationModel, .advancedTextRegions, .advancedInpaint,
             .translation, .allSettings].contains(scope) {
@@ -220,6 +229,9 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+        ModelTrialRecord.autoClearIfBuildChanged(currentBuild: buildNumber)
+        ModelStorageVault.refreshBookmarksIfNeeded(in: settings)
         _ = setupManager.syncBundledRuntimeIfNeeded(ocrBasePath: settings.ocrBasePath)
         applyAppearanceAndHoverStyle()
         followLanguage()
@@ -308,6 +320,19 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         for name in [NSMenu.didBeginTrackingNotification, NSApplication.didBecomeActiveNotification] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.localizeStandardMainMenu() }
+            }
+        }
+        // Auto-detect external drives when mounted or ejected without forcing manual path changes.
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    ModelStorageVault.refreshBookmarksIfNeeded(in: self.settings)
+                    Task {
+                        await self.refreshAllScannedStateAsync()
+                        await self.mlxManager.syncModelsRootIfChanged()
+                    }
+                }
             }
         }
         coordinator.onRequestHideMainWindow = { [weak self] in
@@ -665,10 +690,16 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     }
 
     private func refreshAllScannedStateAsync() async {
+        ModelStorageVault.refreshBookmarksIfNeeded(in: settings)
         let ocrPath = settings.ocrBasePath
         let transPath = settings.transcribeBasePath
+        let modelRoots = settings.allModelSearchRoots
+        let speechRoots = settings.allSpeechModelSearchRoots
+        let primaryDir = settings.modelsDirectoryURL
+        let statuses = ModelStorageVault.allRootStatuses(settings: settings)
         let scanned = await Task.detached(priority: .utility) { () -> (InstalledModels, Bool, Bool, Bool) in
-            let models = LocalModelScanner.scanAll(ocrBasePath: ocrPath, transcribeBasePath: transPath)
+            let models = LocalModelScanner.scan(modelRoots: modelRoots, primaryModelsDir: primaryDir)
+                .replacingSpeechModels(LocalModelScanner.scanSpeechModels(roots: speechRoots))
 
             let ocrBase = (ocrPath as NSString).expandingTildeInPath
             let py = URL(fileURLWithPath: ocrBase, isDirectory: true).appendingPathComponent(".venv/bin/python").path
@@ -679,6 +710,7 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
             return (models, pythonOK, whisperOK, ffmpegOK)
         }.value
 
+        uiState.modelStorageStatuses = statuses
         uiState.applyScannedState(
             models: scanned.0,
             pythonOK: scanned.1,
@@ -881,16 +913,21 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     ) -> ScrollSliceOCRHandler {
         { sliceCG in
             do {
-                let (routingMode, cpuOnly) = await MainActor.run {
-                    (settings.routingMode, settings.computeDeviceMode == .cpuOnly)
+                let (routingMode, visionOptions) = await MainActor.run {
+                    (settings.routingMode, settings.makeVisionOptions())
                 }
                 let visionEngine = VisionOCREngine()
-                let vision = try await visionEngine.recognize(cgImage: sliceCG, cpuOnly: cpuOnly)
+                let vision = try await visionEngine.recognize(cgImage: sliceCG, options: visionOptions)
                 if routingMode != .visionOnly {
                     let geometry = ImageGeometry(pixelWidth: sliceCG.width, pixelHeight: sliceCG.height)
                     let routeDecision = OCRRouter.decide(geometry: geometry, vision: vision, mode: routingMode)
                     let (serverWarm, baseURL, vlmModel, layoutModel) = await MainActor.run {
-                        (mlxManager.status.isWarm, mlxManager.baseURL, settings.selectedVLMModel, settings.selectedLayoutModel)
+                        (
+                            mlxManager.status.isWarm,
+                            mlxManager.baseURL,
+                            ModelResolver.modelArgument(.fineOCR, settings: settings),
+                            ModelResolver.modelArgument(.layout, settings: settings)
+                        )
                     }
                     if routeDecision.useMLX && (routingMode == .alwaysMLX || serverWarm) {
                         var activeBaseURL = baseURL
@@ -902,17 +939,18 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
                         let tempURL = FileManager.default.temporaryDirectory
                             .appendingPathComponent("localocr_scroll_slice_\(UUID().uuidString).png")
                         defer { try? FileManager.default.removeItem(at: tempURL) }
-                        let rep = NSBitmapImageRep(cgImage: sliceCG)
-                        if let pngData = rep.representation(using: .png, properties: [:]),
-                           (try? pngData.write(to: tempURL, options: .atomic)) != nil,
-                           let mlxRes = try? await MLXOCRClient().recognize(
-                               fileURL: tempURL,
-                               serverBaseURL: activeBaseURL,
-                               vlmModel: vlmModel,
-                               layoutModel: layoutModel
-                           ) {
-                            let md = mlxRes.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !md.isEmpty { return md }
+                        if let dest = CGImageDestinationCreateWithURL(tempURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
+                            CGImageDestinationAddImage(dest, sliceCG, nil)
+                            if CGImageDestinationFinalize(dest),
+                               let mlxRes = try? await MLXOCRClient().recognize(
+                                   fileURL: tempURL,
+                                   serverBaseURL: activeBaseURL,
+                                   vlmModel: vlmModel,
+                                   layoutModel: layoutModel
+                               ) {
+                                let md = mlxRes.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !md.isEmpty { return md }
+                            }
                         }
                     }
                 }

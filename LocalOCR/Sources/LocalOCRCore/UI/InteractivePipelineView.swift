@@ -317,6 +317,10 @@ public struct InteractivePipelineView: View {
                         isPipelineRunning: snapshot.isRunning,
                         onRestore: {
                             applyToggle(node: node, enabled: true)
+                        },
+                        onSelect: {
+                            uiState.clearHover()
+                            onSelectNode?(node)
                         }
                     )
                     .position(x: slot.midX, y: metrics.railCenterY + (metrics.cardHeight - metrics.bypassedCardHeight) * 0.25)
@@ -582,13 +586,77 @@ private struct PipelineConveyorCanvas: View {
     }
 }
 
-// MARK: - Read-Only Hover Summary Card (Shared by active & bypassed nodes)
+// MARK: - Non-Transient Hover Popover Bridge (never swallows first clicks!)
+
+private struct PipelineHoverPopoverAnchor<PopoverContent: View>: NSViewRepresentable {
+    let isPresented: Bool
+    let content: () -> PopoverContent
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        view.wantsLayer = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.update(anchor: nsView, isPresented: isPresented, content: content)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.closeImmediately()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        private var popover: NSPopover?
+        private var hostingController: NSHostingController<PopoverContent>?
+
+        func update(anchor: NSView, isPresented: Bool, content: () -> PopoverContent) {
+            if isPresented {
+                guard anchor.window != nil else { return }
+                if let popover, popover.isShown {
+                    hostingController?.rootView = content()
+                    return
+                }
+                let pop = NSPopover()
+                pop.behavior = .applicationDefined
+                pop.animates = false
+                let host = NSHostingController(rootView: content())
+                pop.contentViewController = host
+                self.popover = pop
+                self.hostingController = host
+                pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+            } else {
+                closeImmediately()
+            }
+        }
+
+        func closeImmediately() {
+            guard let pop = popover else { return }
+            self.popover = nil
+            self.hostingController = nil
+            if pop.isShown {
+                pop.performClose(nil)
+            }
+        }
+    }
+}
+
+// MARK: - Interactive Hover Summary Card (Shared by active & bypassed nodes)
 
 private struct PipelineNodeHoverCard: View {
     let node: PipelineNodeSpec
     let status: PipelineNodeStatus
     let isBypassed: Bool
+    let isPipelineRunning: Bool
+    @Bindable var uiState: PipelineStripUIState
     let lang: AppLanguage
+    let onSelect: (() -> Void)?
+    let onToggle: ((Bool) -> Void)?
 
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
 
@@ -600,6 +668,15 @@ private struct PipelineNodeHoverCard: View {
         case .fallback: return .orange
         case .failed: return .red
         default: return node.isReady ? .secondary : .orange
+        }
+    }
+
+    private var primaryActionTitle: String {
+        switch node.actionHint {
+        case .jumpBelow: t("前往下方设置", "Jump to Settings")
+        case .openSettings: t("前往设置…", "Open Settings…")
+        case .pickInput: t("选择文件…", "Choose Files…")
+        case .readOnly: ""
         }
     }
 
@@ -640,32 +717,58 @@ private struct PipelineNodeHoverCard: View {
                 StatusLine(reason, kind: .warning)
             }
 
-            if isBypassed {
+            if isBypassed && node.canDirectToggle {
                 Text(
                     node.isReady
-                        ? t("点击「+」启用此步骤（点击下方对应卡片可修改参数）", "Click to enable this step")
-                        : t("当前条件未满足，点击可查看原因与处理入口", "Requirements not met; click to see how to enable")
+                        ? t("可在此直接启用，或点击查看相关设置。", "Enable directly here, or open settings.")
+                        : t("当前条件未满足，可前往设置补全。", "Requirements not met; open settings to configure.")
                 )
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            } else if node.isOptional {
+            } else if !isBypassed && node.isOptional && node.canDirectToggle {
                 Text(t("跳过后：", "If skipped: ") + node.localizedBypassEffect(lang))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(t("点击跳转到下方设置 · 点 - 或向下拖出可跳过", "Click to jump to settings · click - or drag down to skip"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            } else {
-                Text(t("核心步骤不可跳过 · 点击跳转到对应设置", "Core step cannot be skipped · click to jump to settings"))
+            } else if node.actionHint == .readOnly {
+                Text(t("自动运行步骤，无需额外设置", "Runs automatically; no extra settings"))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
+
+            if node.actionHint != .readOnly || (node.canDirectToggle && !isPipelineRunning) {
+                HStack(spacing: DS.Space.s) {
+                    if node.actionHint != .readOnly, let onSelect {
+                        Button(primaryActionTitle) {
+                            uiState.clearHover()
+                            onSelect()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    if node.canDirectToggle && !isPipelineRunning, let onToggle {
+                        Button(
+                            isBypassed
+                                ? (node.isReady ? t("启用此步骤", "Enable Step") : t("查看启用方式", "How to Enable"))
+                                : t("跳过此步骤", "Skip Step")
+                        ) {
+                            uiState.clearHover()
+                            onToggle(isBypassed)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, DS.Space.xs)
+            }
         }
         .padding(DS.Space.m)
-        .frame(width: 288, alignment: .leading)
-        .allowsHitTesting(false)
+        .frame(width: 296, alignment: .leading)
+        .onHover { inside in
+            uiState.handlePopupHover(node.id, inside: inside)
+        }
     }
 }
 
@@ -730,38 +833,7 @@ private struct PipelineModuleCard: View {
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                     .layoutPriority(1)
-                Spacer(minLength: 0)
-                if node.isOptional {
-                    Button {
-                        if isPipelineRunning {
-                            uiState.triggerBlockedShake(
-                                node.id,
-                                message: t("任务运行中，请先停止后再调整步骤", "Stop the running job before toggling steps")
-                            )
-                        } else {
-                            onToggle(false)
-                        }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(t("跳过此步骤", "Skip this step"))
-                } else {
-                    Button {
-                        uiState.triggerMandatoryShake(
-                            node.id,
-                            message: t("核心步骤不可跳过，点击卡片可跳转到对应设置", "Core step cannot be skipped; click card to jump to settings")
-                        )
-                    } label: {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(t("核心步骤不可跳过", "Core step cannot be skipped"))
-                }
+                Spacer(minLength: 18)
             }
 
             if expanded {
@@ -827,6 +899,52 @@ private struct PipelineModuleCard: View {
 
         let allowShake = !reduceMotion
         return surfaceView
+            .contentShape(shape)
+            .onTapGesture {
+                if node.actionHint != .readOnly {
+                    onSelect()
+                }
+            }
+            // Pin corner action outside the 120Hz parallax surface with a comfortable 22x22pt target.
+            .overlay(alignment: .topTrailing) {
+                if node.canDirectToggle {
+                    Button {
+                        if isPipelineRunning {
+                            uiState.triggerBlockedShake(
+                                node.id,
+                                message: t("任务运行中，请先停止后再调整步骤", "Stop the running job before toggling steps")
+                            )
+                        } else {
+                            onToggle(false)
+                        }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(t("跳过此步骤", "Skip this step"))
+                } else if !node.isOptional {
+                    Button {
+                        uiState.triggerMandatoryShake(
+                            node.id,
+                            message: node.actionHint == .readOnly
+                                ? t("自动核心步骤，不可跳过", "Automatic core step cannot be skipped")
+                                : t("核心步骤不可跳过，点击卡片可跳转到对应设置", "Core step cannot be skipped; click card to jump to settings")
+                        )
+                    } label: {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(t("核心步骤不可跳过", "Core step cannot be skipped"))
+                }
+            }
             .overlay(alignment: .bottom) {
                 if willDropOnRelease {
                     Text(t("松手跳过", "Release to skip"))
@@ -854,14 +972,16 @@ private struct PipelineModuleCard: View {
             .onHover { inside in
                 uiState.handleHover(node.id, inside: inside)
             }
-            .onTapGesture {
-                onSelect()
-            }
             .gesture(
-                DragGesture(minimumDistance: 8)
+                DragGesture(minimumDistance: 14)
                     .onChanged { value in
                         guard !isPipelineRunning else { return }
                         if uiState.draggingNodeID == nil {
+                            guard node.canDirectToggle || !node.isOptional else { return }
+                            guard value.translation.height > 6,
+                                  abs(value.translation.height) > abs(value.translation.width) * 1.15 else {
+                                return
+                            }
                             uiState.clearHover()
                             uiState.draggingNodeID = node.id
                         }
@@ -876,26 +996,33 @@ private struct PipelineModuleCard: View {
                         withAnimation(DS.Motion.resolve(DS.Motion.disclosure, reduceMotion: reduceMotion)) {
                             uiState.dragOffsetY = 0
                         }
-                        if node.isOptional {
+                        if node.canDirectToggle {
                             if PipelineStripUIState.shouldDropNode(offsetY: dropY, isOptional: true) {
                                 onToggle(false)
                             }
-                        } else if dropY >= 18 {
+                        } else if !node.isOptional && dropY >= 18 {
                             uiState.triggerMandatoryShake(
                                 node.id,
-                                message: t("核心步骤不可跳过，点击卡片可跳转到对应设置", "Core step cannot be skipped; click card to jump to settings")
+                                message: node.actionHint == .readOnly
+                                    ? t("自动核心步骤，不可跳过", "Automatic core step cannot be skipped")
+                                    : t("核心步骤不可跳过，点击卡片可跳转到对应设置", "Core step cannot be skipped; click card to jump to settings")
                             )
                         }
                     }
             )
-            .popover(
-                isPresented: Binding(
-                    get: { uiState.hoveredNodeID == node.id },
-                    set: { if !$0 && uiState.hoveredNodeID == node.id { uiState.clearHover() } }
-                ),
-                arrowEdge: .bottom
-            ) {
-                PipelineNodeHoverCard(node: node, status: status, isBypassed: false, lang: lang)
+            .background {
+                PipelineHoverPopoverAnchor(isPresented: uiState.hoveredNodeID == node.id) {
+                    PipelineNodeHoverCard(
+                        node: node,
+                        status: status,
+                        isBypassed: false,
+                        isPipelineRunning: isPipelineRunning,
+                        uiState: uiState,
+                        lang: lang,
+                        onSelect: node.actionHint == .readOnly ? nil : onSelect,
+                        onToggle: node.canDirectToggle ? onToggle : nil
+                    )
+                }
             }
     }
 
@@ -938,6 +1065,7 @@ private struct PipelineBypassedPlaceholder: View {
     let lang: AppLanguage
     let isPipelineRunning: Bool
     let onRestore: () -> Void
+    let onSelect: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
@@ -947,7 +1075,10 @@ private struct PipelineBypassedPlaceholder: View {
         let allowShake = !reduceMotion
 
         return Button {
-            if isPipelineRunning {
+            if !node.canDirectToggle {
+                uiState.clearHover()
+                onSelect()
+            } else if isPipelineRunning {
                 uiState.triggerBlockedShake(
                     node.id,
                     message: t("任务运行中，请先停止后再启用此步骤", "Stop the running job before enabling this step")
@@ -992,14 +1123,19 @@ private struct PipelineBypassedPlaceholder: View {
         .onHover { inside in
             uiState.handleHover(node.id, inside: inside)
         }
-        .popover(
-            isPresented: Binding(
-                get: { uiState.hoveredNodeID == node.id },
-                set: { if !$0 && uiState.hoveredNodeID == node.id { uiState.clearHover() } }
-            ),
-            arrowEdge: .bottom
-        ) {
-            PipelineNodeHoverCard(node: node, status: status, isBypassed: true, lang: lang)
+        .background {
+            PipelineHoverPopoverAnchor(isPresented: uiState.hoveredNodeID == node.id) {
+                PipelineNodeHoverCard(
+                    node: node,
+                    status: status,
+                    isBypassed: true,
+                    isPipelineRunning: isPipelineRunning,
+                    uiState: uiState,
+                    lang: lang,
+                    onSelect: node.actionHint == .readOnly ? nil : onSelect,
+                    onToggle: node.canDirectToggle ? { _ in onRestore() } : nil
+                )
+            }
         }
     }
 }

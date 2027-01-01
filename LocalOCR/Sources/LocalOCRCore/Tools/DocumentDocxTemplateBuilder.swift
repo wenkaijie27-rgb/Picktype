@@ -111,6 +111,22 @@ public enum DocumentDocxTemplateBuilder {
             xml.replaceSubrange(tableStyleRange, with: block)
         }
 
+        // 2b. Patch Heading1..Heading3 font families so Word headings match the chosen CJK/Latin preset
+        for headingID in ["Heading1", "Heading2", "Heading3"] {
+            let pattern = "<w:style\\b[^>]*w:styleId=\"\(headingID)\"[^>]*>[\\s\\S]*?</w:style>"
+            guard let headingRange = xml.range(of: pattern, options: .regularExpression) else { continue }
+            var block = String(xml[headingRange])
+            let fontReplacement = "<w:rFonts w:ascii=\"\(latinFont)\" w:hAnsi=\"\(latinFont)\" w:eastAsia=\"\(eastAsiaFont)\" w:cs=\"\(latinFont)\" />"
+            if block.range(of: #"<w:rFonts\b[^/>]*/>"#, options: .regularExpression) != nil {
+                block = replaceFirstRegex(in: block, pattern: #"<w:rFonts\b[^/>]*/>"#, with: fontReplacement)
+            } else if let rPrClose = block.range(of: "</w:rPr>") {
+                block.insert(contentsOf: "\n      \(fontReplacement)\n    ", at: rPrClose.lowerBound)
+            } else if let styleClose = block.range(of: "</w:style>", options: .backwards) {
+                block.insert(contentsOf: "\n    <w:rPr>\(fontReplacement)</w:rPr>\n  ", at: styleClose.lowerBound)
+            }
+            xml.replaceSubrange(headingRange, with: block)
+        }
+
         // 3. Configure SourceCode paragraph style with monospace font and light gray shading
         let sourceCodeStyleXML = """
           <w:style w:type="paragraph" w:customStyle="1" w:styleId="SourceCode">
@@ -139,6 +155,23 @@ public enum DocumentDocxTemplateBuilder {
         return xml
     }
 
+    /// Async wrapper so callers on `@MainActor` never block while generating a cached template.
+    public static func prepareReferenceDocxAsync(
+        pandocPath: String,
+        preset: DocumentStylePreset,
+        fontSizePt: Int,
+        cacheDirectory: URL? = nil
+    ) async -> URL? {
+        await Task.detached(priority: .utility) {
+            prepareReferenceDocx(
+                pandocPath: pandocPath,
+                preset: preset,
+                fontSizePt: fontSizePt,
+                cacheDirectory: cacheDirectory
+            )
+        }.value
+    }
+
     /// Generates (or reuses a cached) styled `reference.docx` from Pandoc's built-in default data file.
     public static func prepareReferenceDocx(
         pandocPath: String,
@@ -149,7 +182,7 @@ public enum DocumentDocxTemplateBuilder {
         let fm = FileManager.default
         let clampedPt = max(9, min(16, fontSizePt))
         let cacheDir = cacheDirectory ?? defaultCacheDirectory()
-        let destURL = cacheDir.appendingPathComponent("reference_\(preset.rawValue)_\(clampedPt)pt_v1.docx")
+        let destURL = cacheDir.appendingPathComponent("reference_\(preset.rawValue)_\(clampedPt)pt_v2.docx")
 
         if let attrs = try? fm.attributesOfItem(atPath: destURL.path),
            let size = attrs[.size] as? Int64,
@@ -218,11 +251,19 @@ public enum DocumentDocxTemplateBuilder {
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
         let out = Pipe()
+        let err = Pipe()
         proc.standardOutput = out
-        proc.standardError = Pipe()
+        proc.standardError = err
         do {
             try proc.run()
+            let errGroup = DispatchGroup()
+            errGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                _ = err.fileHandleForReading.readDataToEndOfFile()
+                errGroup.leave()
+            }
             let data = out.fileHandleForReading.readDataToEndOfFile()
+            errGroup.wait()
             proc.waitUntilExit()
             return proc.terminationStatus == 0 ? data : nil
         } catch {
@@ -241,8 +282,8 @@ public enum DocumentDocxTemplateBuilder {
         if let currentDirectory {
             proc.currentDirectoryURL = currentDirectory
         }
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
             proc.waitUntilExit()

@@ -176,6 +176,7 @@ final class UIInteractionState {
     var onboardingHealth: EnvironmentHealthReport = .placeholder
     /// Every installed model of every role (HF cache, local folders, kept previous versions, speech folder).
     var installedModels: InstalledModels
+    var modelStorageStatuses: [ModelRootStatus] = []
     var selectedMainTab: MainWindowTab = .capture
     var selectedSettingsTab: SettingsTab = .general
     /// ⌘F in Settings: the query, the card to scroll to, and the card briefly outlined after a jump.
@@ -210,6 +211,25 @@ final class UIInteractionState {
     var pendingFixPatchPreview: PicktypeFixPatchPreview? = nil
     var localMCPStatus: LocalMCPStatus = LocalMCPStatus()
     var showingMCPTokenPlaintext: Bool = false
+    var cachedDiagnosticRawLogText: String = ""
+    var cachedDiagnosticRecentErrors: [String] = []
+    @ObservationIgnored private var logCacheTask: Task<Void, Never>?
+
+    func refreshDiagnosticLogCache() {
+        logCacheTask?.cancel()
+        logCacheTask = Task.detached(priority: .utility) { [weak self] in
+            let combined = DiagnosticSessionStore.shared.readCombinedLogText(maxBytes: 96_000, includeServerLog: true)
+            let errors = DiagnosticSessionStore.shared.recentErrorLines(limit: 40)
+            let stats = DiagnosticSessionStore.shared.storageStats()
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.cachedDiagnosticRawLogText = combined
+                self.cachedDiagnosticRecentErrors = errors
+                self.diagnosticStorageStats = stats
+            }
+        }
+    }
 
     public func selectModelCapability(_ capability: ModelCapability) {
         selectedModelCapability = capability
@@ -363,6 +383,12 @@ final class UIInteractionState {
 
     func refreshAllModels(ocrBasePath: String, transcribeBasePath: String) {
         installedModels = LocalModelScanner.scanAll(ocrBasePath: ocrBasePath, transcribeBasePath: transcribeBasePath)
+    }
+
+    func refreshAllModels(settings: AppSettings) {
+        ModelStorageVault.refreshBookmarksIfNeeded(in: settings)
+        installedModels = LocalModelScanner.scanAll(settings: settings)
+        modelStorageStatuses = ModelStorageVault.allRootStatuses(settings: settings)
     }
 
     func filter(for role: ModelRole) -> ModelFilterCriteria {

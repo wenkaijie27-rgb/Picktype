@@ -9,6 +9,10 @@ public final class ClipboardService {
         self.pasteboard = pasteboard
     }
 
+    public var changeCount: Int {
+        pasteboard.changeCount
+    }
+
     @discardableResult
     public func write(_ text: String) -> Int {
         pasteboard.clearContents()

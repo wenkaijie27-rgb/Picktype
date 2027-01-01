@@ -117,6 +117,8 @@ public final class PipelineStripUIState {
     public var isInputDropTargeted: Bool = false
     public let parallaxStore = ParallaxHoverStore(hoverStyle: .appleTVParallax)
 
+    @ObservationIgnored private var pointerInsideNodeID: PipelineStageID? = nil
+    @ObservationIgnored private var pointerInsidePopupID: PipelineStageID? = nil
     @ObservationIgnored private var hoverTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
 
@@ -131,7 +133,10 @@ public final class PipelineStripUIState {
 
     public func handleHover(_ id: PipelineStageID, inside: Bool) {
         guard draggingNodeID == nil, configuredNodeID == nil else {
-            if !inside && hoveredNodeID == id {
+            if !inside && pointerInsideNodeID == id {
+                pointerInsideNodeID = nil
+            }
+            if !inside && hoveredNodeID == id && pointerInsidePopupID != id {
                 hoverTask?.cancel()
                 hoveredNodeID = nil
             }
@@ -139,18 +144,55 @@ public final class PipelineStripUIState {
         }
         hoverTask?.cancel()
         if inside {
+            pointerInsideNodeID = id
             guard hoveredNodeID != id else { return }
+            if hoveredNodeID != nil {
+                // Switching directly between nodes: show instantly without flicker delay.
+                hoveredNodeID = id
+                return
+            }
             hoverTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(180))
-                guard !Task.isCancelled, let self, self.draggingNodeID == nil, self.configuredNodeID == nil else { return }
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled,
+                      let self,
+                      self.draggingNodeID == nil,
+                      self.configuredNodeID == nil,
+                      self.pointerInsideNodeID == id else { return }
                 self.hoveredNodeID = id
             }
-        } else if hoveredNodeID == id {
-            hoverTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled, let self else { return }
-                if self.hoveredNodeID == id {
-                    self.hoveredNodeID = nil
+        } else {
+            if pointerInsideNodeID == id {
+                pointerInsideNodeID = nil
+            }
+            if hoveredNodeID == id {
+                // 240ms grace bridge so the pointer can cross from the node card into the popup.
+                hoverTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(240))
+                    guard !Task.isCancelled, let self else { return }
+                    if self.pointerInsideNodeID == nil && self.pointerInsidePopupID == nil && self.hoveredNodeID == id {
+                        self.hoveredNodeID = nil
+                    }
+                }
+            }
+        }
+    }
+
+    public func handlePopupHover(_ id: PipelineStageID, inside: Bool) {
+        hoverTask?.cancel()
+        if inside {
+            pointerInsidePopupID = id
+            hoveredNodeID = id
+        } else {
+            if pointerInsidePopupID == id {
+                pointerInsidePopupID = nil
+            }
+            if hoveredNodeID == id {
+                hoverTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(160))
+                    guard !Task.isCancelled, let self else { return }
+                    if self.pointerInsideNodeID == nil && self.pointerInsidePopupID == nil && self.hoveredNodeID == id {
+                        self.hoveredNodeID = nil
+                    }
                 }
             }
         }
@@ -158,6 +200,8 @@ public final class PipelineStripUIState {
 
     public func clearHover() {
         hoverTask?.cancel()
+        pointerInsideNodeID = nil
+        pointerInsidePopupID = nil
         hoveredNodeID = nil
     }
 

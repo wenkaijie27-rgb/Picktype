@@ -52,6 +52,7 @@ public enum MarkdownBlockKind: String, Equatable, Sendable {
     case horizontalRule
     case blank
     case heading
+    case mediaOrTable
     case prose
 }
 
@@ -149,11 +150,11 @@ public enum DocumentMarkdownPipeline {
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             let detail = String(data: data.prefix(240), encoding: .utf8) ?? ""
-            throw DocumentConverterError.pdfRenderFailed("Polish API \(code): \(detail)")
+            throw DocumentConverterError.aiStepFailed("Polish API \(code): \(detail)")
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let polished = obj["polished_text"] as? String else {
-            throw DocumentConverterError.pdfRenderFailed("Polish API response missing polished_text")
+            throw DocumentConverterError.aiStepFailed("Polish API response missing polished_text")
         }
         return polished.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -219,6 +220,18 @@ public enum DocumentMarkdownPipeline {
                 continue
             }
 
+            if trimmed.range(of: #"^!\[[^\]]*\]\([^)]+\)$"#, options: .regularExpression) != nil {
+                flushProse()
+                blocks.append(MarkdownBlock(kind: .mediaOrTable, text: line))
+                continue
+            }
+
+            if isMarkdownTableLine(trimmed) {
+                flushProse()
+                blocks.append(MarkdownBlock(kind: .mediaOrTable, text: line))
+                continue
+            }
+
             if let match = trimmed.range(of: #"^(#{1,6})\s+(.+)$"#, options: .regularExpression) {
                 flushProse()
                 let whole = String(trimmed[match])
@@ -237,6 +250,17 @@ public enum DocumentMarkdownPipeline {
         }
         flushProse()
         return blocks
+    }
+
+    private static func isMarkdownTableLine(_ trimmed: String) -> Bool {
+        guard trimmed.contains("|") else { return false }
+        if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") && trimmed.count >= 3 {
+            return true
+        }
+        if trimmed.range(of: #"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
     }
 
     /// Groups Markdown blocks into chunks up to `maxChars` without splitting fenced code blocks.
@@ -309,6 +333,7 @@ public enum DocumentMarkdownPipeline {
                     output.append("\(block.headingPrefix)\(block.text) / \(cleanTr)")
                 } else {
                     output.append(block.renderedOriginal)
+                    output.append("")
                     let quoted = rawTr
                         .replacingOccurrences(of: "\r\n", with: "\n")
                         .split(separator: "\n", omittingEmptySubsequences: false)
@@ -384,6 +409,7 @@ public enum DocumentMarkdownPipeline {
         let headingThreshold = medianFontSize * 1.28
 
         var outputBlocks: [String] = []
+        var outputBlockFontSizes: [CGFloat] = []
         var seenTopHeading = false
 
         for (pageIdx, lines) in rawPages.enumerated() {
@@ -413,9 +439,10 @@ public enum DocumentMarkdownPipeline {
                     && !ln.text.hasSuffix("\u{FF0C}")
 
                 if isHeadingCandidate {
-                    let levelPrefix = (!seenTopHeading && pageIdx == 0) ? "# " : "## "
+                    let levelPrefix = (!seenTopHeading) ? "# " : "## "
                     seenTopHeading = true
                     outputBlocks.append("\(levelPrefix)\(ln.text)")
+                    outputBlockFontSizes.append(ln.maxFontSize)
                     continue
                 }
 
@@ -423,10 +450,23 @@ public enum DocumentMarkdownPipeline {
                 if idxInPage == 0, pageIdx > 0, let prev = outputBlocks.last,
                    !prev.hasPrefix("#"), !isListMarkerLine(ln.text),
                    !endsWithSentenceTerminator(prev) {
-                    let joiner = shouldInsertSpaceBetweenLines(prev, ln.text) ? " " : ""
-                    outputBlocks[outputBlocks.count - 1] = prev + joiner + ln.text
+                    outputBlocks[outputBlocks.count - 1] = joinWrappedPDFLines(prev, ln.text)
+                    continue
+                }
+
+                // Smart intra-page wrapped-line merging for continuous prose lines.
+                if idxInPage > 0, let prev = outputBlocks.last, let prevSize = outputBlockFontSizes.last,
+                   !prev.hasPrefix("#"),
+                   !isListMarkerLine(ln.text),
+                   !isListMarkerLine(prev),
+                   !endsWithSentenceTerminator(prev),
+                   abs(ln.maxFontSize - prevSize) <= 1.5,
+                   !looksLikeStandaloneChapterLine(ln.text),
+                   isLongEnoughToBeWrappedLine(prev) {
+                    outputBlocks[outputBlocks.count - 1] = joinWrappedPDFLines(prev, ln.text)
                 } else {
                     outputBlocks.append(ln.text)
+                    outputBlockFontSizes.append(ln.maxFontSize)
                 }
             }
         }
@@ -497,6 +537,31 @@ public enum DocumentMarkdownPipeline {
         return "\u{3002}\u{FF01}\u{FF1F}.!?:;\u{FF1A}\u{FF1B}\u{201D}\u{300D}\u{300F}".contains(last)
     }
 
+    private static func joinWrappedPDFLines(_ lhs: String, _ rhs: String) -> String {
+        // De-hyphenate ASCII word wraps such as "comput-" + "er" -> "computer".
+        if lhs.count >= 2, lhs.hasSuffix("-"),
+           let beforeDash = lhs.dropLast().unicodeScalars.last,
+           let nextFirst = rhs.unicodeScalars.first,
+           CharacterSet.letters.contains(beforeDash), beforeDash.isASCII,
+           CharacterSet.lowercaseLetters.contains(nextFirst), nextFirst.isASCII {
+            return String(lhs.dropLast()) + rhs
+        }
+        let joiner = shouldInsertSpaceBetweenLines(lhs, rhs) ? " " : ""
+        return lhs + joiner + rhs
+    }
+
+    private static func isLongEnoughToBeWrappedLine(_ text: String) -> Bool {
+        let hasCJK = text.unicodeScalars.contains {
+            (0x4E00...0x9FFF).contains($0.value) || (0x3400...0x4DBF).contains($0.value)
+        }
+        return hasCJK ? text.count >= 18 : text.count >= 35
+    }
+
+    private static func looksLikeStandaloneChapterLine(_ text: String) -> Bool {
+        let analysis = PlainTextBookStructurer.analyzeChapters(rawText: text)
+        return !analysis.chapters.isEmpty
+    }
+
     private static func shouldInsertSpaceBetweenLines(_ lhs: String, _ rhs: String) -> Bool {
         guard let a = lhs.unicodeScalars.last, let b = rhs.unicodeScalars.first else { return false }
         let cjkA = (0x4E00...0x9FFF).contains(a.value) || (0x3400...0x4DBF).contains(a.value) || (0x3000...0x303F).contains(a.value)
@@ -535,7 +600,7 @@ public enum DocumentMarkdownPipeline {
             ? trimmedBase
             : "\(trimmedBase)/chat/completions"
         guard let url = URL(string: endpointString), !trimmedBase.isEmpty else {
-            throw DocumentConverterError.pdfRenderFailed(L10n.now(
+            throw DocumentConverterError.aiStepFailed(L10n.now(
                 "无效的 API 接口地址：\(baseURL)",
                 "Invalid API base URL: \(baseURL)"
             ))
@@ -549,9 +614,11 @@ public enum DocumentMarkdownPipeline {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
+        let maxTokens = min(8192, max(2048, userContent.count * 2))
         let payload: [String: Any] = [
             "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
             "temperature": 0.1,
+            "max_tokens": maxTokens,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userContent],
@@ -563,14 +630,14 @@ public enum DocumentMarkdownPipeline {
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             let detail = String(data: data.prefix(240), encoding: .utf8) ?? ""
-            throw DocumentConverterError.pdfRenderFailed("API \(code): \(detail)")
+            throw DocumentConverterError.aiStepFailed("API \(code): \(detail)")
         }
 
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = obj["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],
               let content = message["content"] as? String else {
-            throw DocumentConverterError.pdfRenderFailed("API response missing choices[0].message.content")
+            throw DocumentConverterError.aiStepFailed("API response missing choices[0].message.content")
         }
         return content.trimmingCharacters(in: .whitespacesAndNewlines)
     }

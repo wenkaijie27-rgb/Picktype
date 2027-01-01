@@ -90,6 +90,13 @@ public enum PipelineNodeCategory: String, Sendable {
     case output
 }
 
+public enum PipelineNodeActionHint: String, Equatable, Sendable {
+    case jumpBelow
+    case openSettings
+    case pickInput
+    case readOnly
+}
+
 public enum PipelineNodeStatus: Equatable, Sendable {
     case idle
     case pending
@@ -227,6 +234,8 @@ public struct PipelineNodeSpec: Identifiable, Equatable, Sendable {
     public let currentSettings: [PipelineSettingSummary]
     public let unavailableReasonZh: String?
     public let unavailableReasonEn: String?
+    public let actionHint: PipelineNodeActionHint
+    public let canDirectToggle: Bool
 
     public init(
         id: PipelineStageID,
@@ -248,7 +257,9 @@ public struct PipelineNodeSpec: Identifiable, Equatable, Sendable {
         costHint: String? = nil,
         currentSettings: [PipelineSettingSummary] = [],
         unavailableReasonZh: String? = nil,
-        unavailableReasonEn: String? = nil
+        unavailableReasonEn: String? = nil,
+        actionHint: PipelineNodeActionHint = .jumpBelow,
+        canDirectToggle: Bool? = nil
     ) {
         self.id = id
         self.titleZh = titleZh
@@ -270,6 +281,8 @@ public struct PipelineNodeSpec: Identifiable, Equatable, Sendable {
         self.currentSettings = currentSettings
         self.unavailableReasonZh = unavailableReasonZh
         self.unavailableReasonEn = unavailableReasonEn
+        self.actionHint = actionHint
+        self.canDirectToggle = canDirectToggle ?? isOptional
     }
 
     public func localizedTitle(_ lang: AppLanguage) -> String { L10n.t(titleZh, titleEn, lang) }

@@ -576,6 +576,9 @@ final class StatusBarController: NSObject {
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, self.isPopupVisible else { return event }
+            if let win = event.window, win.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
+                return event
+            }
             if event.window !== self.popupPanel && event.window !== self.statusItem.button?.window {
                 self.hidePopup()
             }

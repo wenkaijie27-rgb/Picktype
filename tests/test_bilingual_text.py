@@ -28,6 +28,11 @@ DATA = {
     # Internal CJK traditional vs simplified language-detection character sets (PlainTextBookStructurer)
     "們這來個說時會為經學國發實與點動還開關書語體寫畫見現長門問間體總結",
     "们这来个说时会为经学国发实与点动还开关书语体写画见现长门问间体总结",
+    # Internal CJK narrative prose prefix tokens for compact chapter-line disambiguation (PlainTextBookStructurer)
+    "已经", "开始", "结束",
+    "里", "中", "说", "问", "道", "他", "她", "我", "你",
+    "就", "才", "便", "又", "还", "也", "是", "在", "的",
+    "把", "被", "让", "给", "时", "后", "前",
 }
 
 

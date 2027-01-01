@@ -121,6 +121,10 @@ public final class OCRCoordinator {
             guard let self else { return }
             if hideMainWindowIfNeeded, self.onRequestHideMainWindow?() == true {
                 try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else {
+                    self.setStatus(.idle)
+                    return
+                }
             }
 
             self.setStatus(.capturing)
@@ -129,8 +133,12 @@ public final class OCRCoordinator {
                     self.setStatus(.idle)
                     return
                 }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: captured.fileURL)
+                    self.setStatus(.idle)
+                    return
+                }
                 SoundFeedbackService.shared.play(.captureShutter, enabled: self.settings.playSound)
-                guard !Task.isCancelled else { return }
                 await self.runImagePipeline(
                     fileURL: captured.fileURL,
                     pixelWidth: captured.pixelWidth,
@@ -153,6 +161,11 @@ public final class OCRCoordinator {
         guard Self.supportedDropExtensions.contains(ext) else {
             setStatus(.error(t("不支持的文件格式：.\(ext)", "Unsupported file type: .\(ext)")))
             scheduleIdleReset(after: .seconds(2.5))
+            return
+        }
+        if ext == "cbz" {
+            setStatus(.error(t("CBZ 漫画包请在「批量 OCR / 漫画」工作台中处理", "Please open CBZ comic archives in Batch OCR / Manga")))
+            scheduleIdleReset(after: .seconds(3.0))
             return
         }
 
@@ -237,7 +250,12 @@ public final class OCRCoordinator {
         SoundFeedbackService.shared.play(.copyClick, enabled: settings.playSound)
     }
 
-    public func translateHistoryItem(id: UUID, overwriteClipboardIfConfigured: Bool = false, origin: TranslationOrigin = .window) {
+    public func translateHistoryItem(
+        id: UUID,
+        overwriteClipboardIfConfigured: Bool = false,
+        origin: TranslationOrigin = .window,
+        expectedClipboardChangeCount: Int? = nil
+    ) {
         guard let item = history.first(where: { $0.id == id }) else { return }
         let sourceText = item.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sourceText.isEmpty else { return }
@@ -293,6 +311,9 @@ public final class OCRCoordinator {
                 self.hudTranslationID = nil
                 if Task.isCancelled {
                     self.updateHistoryItem(id: id) { $0.isTranslating = false }
+                    if self.telemetry?.snapshot(for: .screenshotOCR).isRunning == true {
+                        self.telemetry?.reset(.screenshotOCR)
+                    }
                     return
                 }
                 self.updateHistoryItem(id: id) { entry in
@@ -303,10 +324,19 @@ public final class OCRCoordinator {
                 }
                 let shotBP = PipelineBlueprintFactory.screenshotOCR(settings: self.settings, isLite: false, mlxReady: true)
                 self.telemetry?.finishRun(.screenshotOCR, blueprint: shotBP, outputCount: 1)
-                let copied = overwriteClipboardIfConfigured && self.settings.copyTranslationToClipboard && !res.translatedText.isEmpty
-                if copied {
-                    self.clipboard.write(res.translatedText)
-                    SoundFeedbackService.shared.play(.copyClick, enabled: self.settings.playSound)
+                let copied: Bool
+                if overwriteClipboardIfConfigured && self.settings.copyTranslationToClipboard && !res.translatedText.isEmpty {
+                    if origin == .automatic, let expected = expectedClipboardChangeCount {
+                        copied = self.clipboard.overwriteIfUnchanged(res.translatedText, expectedChangeCount: expected)
+                    } else {
+                        self.clipboard.write(res.translatedText)
+                        copied = true
+                    }
+                    if copied {
+                        SoundFeedbackService.shared.play(.copyClick, enabled: self.settings.playSound)
+                    }
+                } else {
+                    copied = false
                 }
                 if copied || origin == .hud {
                     self.onTranslationAnnounced?(id, .done(text: res.translatedText, engineLabel: res.engineLabel, copied: copied))
@@ -319,6 +349,13 @@ public final class OCRCoordinator {
                 self.updateHistoryItem(id: id) { entry in
                     entry.isTranslating = false
                     entry.translationError = cancelled ? nil : error.localizedDescription
+                }
+                if self.telemetry?.snapshot(for: .screenshotOCR).isRunning == true {
+                    if cancelled {
+                        self.telemetry?.reset(.screenshotOCR)
+                    } else {
+                        self.telemetry?.failStage(.screenshotOCR, stage: .shotTranslate, message: error.localizedDescription)
+                    }
                 }
                 if !cancelled {
                     DiagnosticSessionStore.shared.record(
@@ -457,14 +494,23 @@ public final class OCRCoordinator {
                 )
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: fileURL)
+                telemetry?.reset(.screenshotOCR)
+                return
+            }
             retrySource = .image(url: fileURL, width: pixelWidth, height: pixelHeight)
+            telemetry?.failStage(.screenshotOCR, stage: .shotVision, message: error.localizedDescription)
             setStatus(.error(error.localizedDescription))
             scheduleIdleReset(after: .seconds(3.0))
             return
         }
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: fileURL)
+            telemetry?.reset(.screenshotOCR)
+            return
+        }
 
         let visionText = lexiconCorrected(visionResult.text.trimmingCharacters(in: .whitespacesAndNewlines))
         let geometry = ImageGeometry(pixelWidth: pixelWidth, pixelHeight: pixelHeight)
@@ -494,6 +540,8 @@ public final class OCRCoordinator {
                 return
             }
 
+            try? FileManager.default.removeItem(at: fileURL)
+            telemetry?.reset(.screenshotOCR)
             setStatus(.emptyCapture)
             scheduleIdleReset(after: .seconds(1.8))
             return
@@ -527,7 +575,12 @@ public final class OCRCoordinator {
             ))
             if settings.autoTranslateScreenshot {
                 telemetry?.enterStage(.screenshotOCR, stage: .shotTranslate, blueprint: shotBP, progress: 0.85, detail: nil)
-                translateHistoryItem(id: item.id, overwriteClipboardIfConfigured: true, origin: .automatic)
+                translateHistoryItem(
+                    id: item.id,
+                    overwriteClipboardIfConfigured: true,
+                    origin: .automatic,
+                    expectedClipboardChangeCount: visionChangeCount
+                )
             } else {
                 telemetry?.finishRun(.screenshotOCR, blueprint: shotBP, outputCount: 1)
             }
@@ -688,15 +741,29 @@ public final class OCRCoordinator {
                 let existing = history.first(where: { $0.id == itemID })
                 let alreadyTranslatedSame = (existing?.translatedText?.isEmpty == false)
                     && normalizedVision == normalizedChosen
+                let currentClipboardCount = overwritten ? clipboard.changeCount : visionClipboardChangeCount
                 if alreadyTranslatedSame, let tr = existing?.translatedText {
                     telemetry?.finishRun(.screenshotOCR, blueprint: shotBP, outputCount: 1)
                     if settings.copyTranslationToClipboard {
-                        clipboard.write(tr)
-                        onTranslationAnnounced?(itemID, .done(text: tr, engineLabel: existing?.translationEngineLabel ?? "", copied: true))
+                        let copied: Bool
+                        if let expected = currentClipboardCount {
+                            copied = clipboard.overwriteIfUnchanged(tr, expectedChangeCount: expected)
+                        } else {
+                            clipboard.write(tr)
+                            copied = true
+                        }
+                        if copied {
+                            onTranslationAnnounced?(itemID, .done(text: tr, engineLabel: existing?.translationEngineLabel ?? "", copied: true))
+                        }
                     }
                 } else {
                     telemetry?.enterStage(.screenshotOCR, stage: .shotTranslate, blueprint: shotBP, progress: 0.85, detail: nil)
-                    translateHistoryItem(id: itemID, overwriteClipboardIfConfigured: true, origin: .automatic)
+                    translateHistoryItem(
+                        id: itemID,
+                        overwriteClipboardIfConfigured: true,
+                        origin: .automatic,
+                        expectedClipboardChangeCount: currentClipboardCount
+                    )
                 }
             } else {
                 telemetry?.finishRun(.screenshotOCR, blueprint: shotBP, outputCount: 1)
@@ -706,6 +773,7 @@ public final class OCRCoordinator {
             updateHistoryItem(id: itemID) { entry in
                 entry.isRefiningMLX = false
             }
+            telemetry?.reset(.screenshotOCR)
             setStatus(.idle)
         } catch {
             updateHistoryItem(id: itemID) { entry in
@@ -713,11 +781,17 @@ public final class OCRCoordinator {
                 entry.engineLabel = visionText.isEmpty ? t("MLX 失败", "MLX failed") : t("Vision（兜底）", "Vision (fallback)")
             }
             // A newer run took over (a cancelled request can also arrive here as a network error).
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                telemetry?.reset(.screenshotOCR)
+                return
+            }
             retrySource = .item(itemID)
             if visionText.isEmpty {
+                telemetry?.failStage(.screenshotOCR, stage: .shotFineMLX, message: error.localizedDescription)
                 setStatus(.error(error.localizedDescription))
             } else {
+                telemetry?.markFallback(.screenshotOCR, stage: .shotFineMLX, reason: error.localizedDescription)
+                telemetry?.finishRun(.screenshotOCR, blueprint: shotBP, outputCount: 1)
                 setStatus(.fallbackVision(
                     reason: error.localizedDescription,
                     preview: Self.makePreview(visionText)

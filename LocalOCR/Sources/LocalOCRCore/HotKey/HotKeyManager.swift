@@ -55,25 +55,67 @@ struct HotKeySystem {
     ) }
 }
 
+private final class CarbonHotKeyCleanupBox: @unchecked Sendable {
+    var hotKeyRefs: [HotKeyAction: EventHotKeyRef] = [:]
+    var eventHandlerRef: EventHandlerRef?
+    let system: HotKeySystem
+
+    init(system: HotKeySystem) {
+        self.system = system
+    }
+
+    func removeAllHotKeys() {
+        for ref in hotKeyRefs.values {
+            system.unregister(ref)
+        }
+        hotKeyRefs.removeAll()
+    }
+
+    func teardownAll() {
+        removeAllHotKeys()
+        if let eventHandlerRef {
+            RemoveEventHandler(eventHandlerRef)
+            self.eventHandlerRef = nil
+        }
+    }
+
+    deinit {
+        teardownAll()
+    }
+}
+
 @MainActor
 @Observable
 public final class HotKeyManager {
     /// Where an action was started from.
     public enum Source: Sendable { case globalShortcut, menu }
 
-    @ObservationIgnored private var hotKeyRefs: [HotKeyAction: EventHotKeyRef] = [:]
+    @ObservationIgnored private let cleanupBox: CarbonHotKeyCleanupBox
     /// Only the shortcuts that work right now; menus show these.
     private var registeredBindings: [HotKeyAction: HotKeyBinding] = [:]
+    /// True while Carbon hotkeys are temporarily paused during shortcut recording.
+    private var isSuspendedForRecording = false
     /// What each action does. Kept while a shortcut is paused or taken, so it can be registered again.
     @ObservationIgnored private var handlers: [HotKeyAction: @MainActor () -> Void] = [:]
     @ObservationIgnored private var lastRun: [HotKeyAction: (source: Source, at: Date)] = [:]
-    @ObservationIgnored private var eventHandlerRef: EventHandlerRef?
     @ObservationIgnored private let signature: OSType = 0x4C4F4352 // 'LOCR'
 
-    @ObservationIgnored private let system: HotKeySystem
+    private var hotKeyRefs: [HotKeyAction: EventHotKeyRef] {
+        get { cleanupBox.hotKeyRefs }
+        set { cleanupBox.hotKeyRefs = newValue }
+    }
+    private var eventHandlerRef: EventHandlerRef? {
+        get { cleanupBox.eventHandlerRef }
+        set { cleanupBox.eventHandlerRef = newValue }
+    }
+    private var system: HotKeySystem { cleanupBox.system }
 
-    public init() { system = .carbon }
-    init(system: HotKeySystem) { self.system = system }
+    public init() {
+        self.cleanupBox = CarbonHotKeyCleanupBox(system: .carbon)
+    }
+    init(system: HotKeySystem) {
+        self.cleanupBox = CarbonHotKeyCleanupBox(system: system)
+    }
 
     /// Registers the whole set at once (launch, settings import) and returns the ones that failed.
     /// The old set is released first, so two actions can swap their shortcuts.
@@ -157,11 +199,32 @@ public final class HotKeyManager {
     }
 
     public func pauseForRecording() {
-        unregister()
+        unregister(action: .screenshotOCR)
     }
 
     public func pauseActionForRecording(_ action: HotKeyAction) {
         unregister(action: action)
+    }
+
+    /// Temporarily unregisters all Carbon hotkeys without losing `registeredBindings` or `handlers`,
+    /// so recording never triggers sibling shortcuts while conflict checks stay accurate.
+    public func suspendCarbonHotKeys() {
+        guard !isSuspendedForRecording else { return }
+        isSuspendedForRecording = true
+        cleanupBox.removeAllHotKeys()
+    }
+
+    /// Re-registers Carbon hotkeys for all bindings retained across `suspendCarbonHotKeys()`.
+    public func resumeCarbonHotKeys() {
+        guard isSuspendedForRecording else { return }
+        isSuspendedForRecording = false
+        ensureEventHandlerInstalled()
+        for (action, binding) in registeredBindings {
+            let id = EventHotKeyID(signature: signature, id: action.rawValue)
+            if let ref = system.register(binding, id) {
+                hotKeyRefs[action] = ref
+            }
+        }
     }
 
     public func unregister(action: HotKeyAction) {
@@ -172,15 +235,9 @@ public final class HotKeyManager {
     }
 
     public func unregister() {
-        for ref in hotKeyRefs.values {
-            system.unregister(ref)
-        }
-        hotKeyRefs.removeAll()
+        isSuspendedForRecording = false
         registeredBindings.removeAll()
-        if let eventHandlerRef {
-            RemoveEventHandler(eventHandlerRef)
-            self.eventHandlerRef = nil
-        }
+        cleanupBox.teardownAll()
     }
 
     private func ensureEventHandlerInstalled() {

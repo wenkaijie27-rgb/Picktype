@@ -431,7 +431,9 @@
     "lastModelUpdateCheckTime": "本机状态",
     "previousModelByRole": "本机回退记录",
     "lastAppUpdateCheckTime": "本机状态",
-    "skippedAppUpdateVersion": "本机状态"
+    "skippedAppUpdateVersion": "本机状态",
+    "primaryModelsRootBookmark": "本机卷 Bookmark 数据，换机后无效不导出",
+    "extraModelRootBookmarks": "本机卷 Bookmark 数据，换机后无效不导出"
    }
   },
   {
@@ -452,6 +454,7 @@
    "as": "\"{name}\", \"",
    "ignore": {
     "有模型没能用上": "只在出错时出现",
+    "模型存储库不可用": "只在磁盘断开时出现",
     "筛选": "工具条",
     "你自己装的来源": "没有自装来源时不出现"
    }

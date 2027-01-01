@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -289,21 +290,44 @@ def run_subtitle_single_file(
                 str(tmp_wav),
                 "-loglevel", "error",
             ]
-            ff_proc = subprocess.Popen(ff_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ff_proc = subprocess.Popen(ff_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            ff_stderr_chunks: list[str] = []
+
+            def _drain_ff_stderr() -> None:
+                if ff_proc.stderr is None:
+                    return
+                for chunk in ff_proc.stderr:
+                    ff_stderr_chunks.append(chunk)
+                    if len(ff_stderr_chunks) > 200:
+                        ff_stderr_chunks.pop(0)
+
+            ff_reader = threading.Thread(target=_drain_ff_stderr, daemon=True)
+            ff_reader.start()
             try:
                 while ff_proc.poll() is None:
                     if _cancelled():
                         ff_proc.terminate()
-                        ff_proc.wait(timeout=5)
+                        try:
+                            ff_proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            ff_proc.kill()
+                            ff_proc.wait(timeout=3)
                         return None
                     time.sleep(0.12)
+                ff_reader.join(timeout=2)
                 ff_rc = ff_proc.returncode
                 if ff_rc != 0:
-                    err_txt = (ff_proc.stderr.read() if ff_proc.stderr else "").strip()
+                    err_txt = "".join(ff_stderr_chunks).strip()
                     raise RuntimeError(format_ffmpeg_error(err_txt, ff_rc))
             finally:
                 if ff_proc.poll() is None:
                     ff_proc.terminate()
+                    try:
+                        ff_proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        ff_proc.kill()
+                        ff_proc.wait(timeout=3)
+                ff_reader.join(timeout=1)
             wav_input_path = tmp_wav
 
         if _cancelled():
@@ -334,7 +358,7 @@ def run_subtitle_single_file(
 
         w_proc = subprocess.Popen(
             w_cmd,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
@@ -345,7 +369,11 @@ def run_subtitle_single_file(
             for raw_line in w_proc.stderr:
                 if _cancelled():
                     w_proc.terminate()
-                    w_proc.wait(timeout=5)
+                    try:
+                        w_proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        w_proc.kill()
+                        w_proc.wait(timeout=3)
                     return None
                 line = raw_line.strip()
                 if line:
@@ -367,6 +395,11 @@ def run_subtitle_single_file(
         finally:
             if w_proc.poll() is None:
                 w_proc.terminate()
+                try:
+                    w_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    w_proc.kill()
+                    w_proc.wait(timeout=3)
 
     _report(99, "整理字幕文件")
     outputs: list[Path] = []

@@ -94,6 +94,7 @@ struct LiteSettingsView: View {
             uiState.envStatusPandocOK = LocalModelScanner.findExecutable("pandoc") != nil
             uiState.diagnosticStorageStats = DiagnosticSessionStore.shared.storageStats()
             uiState.localMCPStatus = localMCPServer.status
+            uiState.refreshDiagnosticLogCache()
         }
         .sheet(isPresented: $uiState.showingFixImportSheet) {
             PicktypeFixPatchImportSheet(
@@ -1302,8 +1303,8 @@ struct LiteSettingsView: View {
             mcpStatus: uiState.localMCPStatus,
             domain: uiState.selectedDiagnosticDomain,
             userDescription: uiState.diagnosticUserDescription,
-            rawLogText: DiagnosticSessionStore.shared.readCombinedLogText(maxBytes: 96_000, includeServerLog: false),
-            recentErrors: DiagnosticSessionStore.shared.recentErrorLines(limit: 40),
+            rawLogText: uiState.cachedDiagnosticRawLogText,
+            recentErrors: uiState.cachedDiagnosticRecentErrors,
             language: lang
         )
         let promptResult = AIDiagnosticPromptBuilder.build(template: uiState.selectedPromptTemplate, context: context)
@@ -1396,6 +1397,10 @@ struct LiteSettingsView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         Spacer()
+                        Button(t("刷新日志", "Refresh Logs")) {
+                            uiState.refreshDiagnosticLogCache()
+                        }
+                        .controlSize(.small)
                         Button {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(promptResult.prompt, forType: .string)
@@ -1474,7 +1479,7 @@ struct LiteSettingsView: View {
                                 maxAgeDays: settings.diagnosticLogMaxAgeDays,
                                 maxSizeMB: settings.diagnosticLogMaxSizeMB
                             )
-                            uiState.diagnosticStorageStats = DiagnosticSessionStore.shared.storageStats()
+                            uiState.refreshDiagnosticLogCache()
                             uiState.diagnosticStatusMessage = t("已完成日志清理", "Pruned expired logs")
                         }
                         .controlSize(.small)
@@ -1488,7 +1493,7 @@ struct LiteSettingsView: View {
                                 confirmTitle: t("清空", "Clear")
                             ) {
                                 try? DiagnosticSessionStore.shared.clearAllLogs()
-                                uiState.diagnosticStorageStats = DiagnosticSessionStore.shared.storageStats()
+                                uiState.refreshDiagnosticLogCache()
                             }
                         }
                         .controlSize(.small)
@@ -1675,6 +1680,9 @@ struct LiteSettingsView: View {
             _ = configUndoManager.performTransaction(scope: .allSettings, titleZh: "导入设置备份", titleEn: "Import settings backup") {
                 do {
                     importResult = try settings.importBackupData(data, glossaryStore: nil)
+                    if settings.translationEngine == .localMLX {
+                        settings.translationEngine = .google
+                    }
                 } catch {
                     importError = error
                 }

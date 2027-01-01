@@ -152,6 +152,7 @@ final class HUDController {
     }
 
     private func hideHUD() {
+        isHovered = false
         guard let panel, panel.isVisible else { return }
         isFadingOut = true
         NSAnimationContext.runAnimationGroup { ctx in

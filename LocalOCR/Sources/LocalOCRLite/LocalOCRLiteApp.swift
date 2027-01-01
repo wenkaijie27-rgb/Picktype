@@ -58,10 +58,10 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
             isLite: true,
             diagnosticsStore: .shared,
             settingsSnapshotProvider: {
-                MainActor.assumeIsolated { settings.makeSnapshot() }
+                await MainActor.run { settings.makeSnapshot() }
             },
             modelsSummaryProvider: {
-                MainActor.assumeIsolated {
+                await MainActor.run {
                     [
                         ["role": "ocr", "id": "apple-vision", "runtime": "system"],
                         ["role": "translation", "id": settings.translationEngine.rawValue, "runtime": "system/online"]
@@ -70,6 +70,11 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
         )
         super.init()
+        coordinator.onRequestHideMainWindow = { [weak self] in
+            guard let self, let win = self.mainWindow, win.isVisible else { return false }
+            win.orderOut(nil)
+            return true
+        }
         configUndoManager.attach(to: settings) { [weak self] scope in
             self?.handleConfigurationRestored(scope: scope)
         }
@@ -126,12 +131,19 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func handleConfigurationRestored(scope: ConfigUndoScope) {
+        if settings.translationEngine == .localMLX {
+            settings.translationEngine = .google
+        }
         if scope == .appearance || scope == .allSettings {
+            uiState.draftLiteWidgets = settings.litePopoverWidgets
             applyAppearanceAndHoverStyle()
             statusBarController?.syncPopoverSizeFromSettings()
         }
         if scope == .general || scope == .allSettings {
             registerAllGlobalHotKeys()
+        }
+        if scope == .diagnostics || scope == .allSettings {
+            syncLocalMCPServerState()
         }
     }
 
@@ -370,7 +382,7 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
         windowMenu.addItem(mainWindowMenuItem)
         let convertMenuItem = NSMenuItem(title: t("格式转换…", "Format Converter…"), action: #selector(menuConvertMedia), keyEquivalent: "")
         convertMenuItem.target = self
-        actionsMenu.addItem(convertMenuItem)
+        windowMenu.addItem(convertMenuItem)
         windowMenu.addItem(.separator())
         windowMenu.addItem(withTitle: t("关闭窗口", "Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenu.addItem(withTitle: t("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -664,7 +676,7 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let mainVisible = (self.mainWindow?.isVisible == true) && (self.mainWindow !== closing)
             let settingsVisible = (self.settingsWindow?.isVisible == true) && (self.settingsWindow !== closing)
             let onboardingVisible = (self.onboardingWindow?.isVisible == true) && (self.onboardingWindow !== closing)
-            if !mainVisible && !settingsVisible && !onboardingVisible {
+            if !mainVisible && !settingsVisible && !onboardingVisible && !self.scrollCaptureController.isActive {
                 NSApp.setActivationPolicy(.accessory)
             }
         }

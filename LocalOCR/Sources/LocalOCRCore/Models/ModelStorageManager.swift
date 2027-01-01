@@ -76,6 +76,40 @@ public enum ModelStorageManager {
             : resolveTarget(for: model, ocrBasePath: ocrBasePath)
     }
 
+    /// Multi-root resolver matching `model.path` against the owning root across internal and external drives.
+    @MainActor
+    public static func resolveTarget(for model: DiscoveredModel, settings: AppSettings) -> ModelStorageTarget? {
+        if model.role.storesInSpeechFolder {
+            for speechRoot in settings.allSpeechModelSearchRoots {
+                if let hit = resolveSpeechTarget(for: model, speechRoot: speechRoot) { return hit }
+            }
+            return resolveWhisperTarget(for: model, transcribeBasePath: settings.transcribeBasePath)
+        }
+        for modelRoot in settings.allModelSearchRoots {
+            if let hit = resolveTarget(for: model, modelsRoot: modelRoot) { return hit }
+        }
+        return resolveTarget(for: model, ocrBasePath: settings.ocrBasePath)
+    }
+
+    /// Deletes or trashes an installed model from whichever configured root owns it.
+    @MainActor
+    public static func uninstall(_ model: DiscoveredModel, settings: AppSettings, mode: ModelRemovalMode) throws -> ModelUninstallResult {
+        if model.role.storesInSpeechFolder {
+            for speechRoot in settings.allSpeechModelSearchRoots {
+                if resolveSpeechTarget(for: model, speechRoot: speechRoot) != nil {
+                    return try uninstallSpeechModel(model, speechRoot: speechRoot, mode: mode)
+                }
+            }
+            return try uninstallWhisperModel(model, transcribeBasePath: settings.transcribeBasePath, mode: mode)
+        }
+        for modelRoot in settings.allModelSearchRoots {
+            if resolveTarget(for: model, modelsRoot: modelRoot) != nil {
+                return try uninstallModel(model, modelsRoot: modelRoot, mode: mode)
+            }
+        }
+        return try uninstallModel(model, ocrBasePath: settings.ocrBasePath, mode: mode)
+    }
+
     /// Deletes or trashes an installed model of any role.
     public static func uninstall(_ model: DiscoveredModel, ocrBasePath: String, transcribeBasePath: String, mode: ModelRemovalMode) throws -> ModelUninstallResult {
         model.role.storesInSpeechFolder
@@ -84,15 +118,19 @@ public enum ModelStorageManager {
     }
 
     public static func resolveTarget(for model: DiscoveredModel, ocrBasePath: String) -> ModelStorageTarget? {
-        let fm = FileManager.default
         let baseURL = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
-        let modelsRoot = baseURL.appendingPathComponent("models", isDirectory: true).standardizedFileURL
+        return resolveTarget(for: model, modelsRoot: baseURL.appendingPathComponent("models", isDirectory: true))
+    }
+
+    public static func resolveTarget(for model: DiscoveredModel, modelsRoot rawRoot: URL) -> ModelStorageTarget? {
+        let fm = FileManager.default
+        let modelsRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
         let hubRoot = modelsRoot.appendingPathComponent("hub", isDirectory: true).standardizedFileURL
 
         if model.location == .previousVersion {
             // models/previous/models--org--name@abc1234/snapshots/<sha>: delete the whole kept folder.
             let previousRoot = modelsRoot.appendingPathComponent(LocalModelScanner.previousFolderName, isDirectory: true).standardizedFileURL
-            var cur = URL(fileURLWithPath: model.path, isDirectory: true).standardizedFileURL
+            var cur = URL(fileURLWithPath: model.path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
             while cur.deletingLastPathComponent().standardizedFileURL.path != previousRoot.path && cur.path.count > previousRoot.path.count {
                 cur = cur.deletingLastPathComponent().standardizedFileURL
             }
@@ -100,7 +138,7 @@ public enum ModelStorageManager {
             return ModelStorageTarget(
                 displayName: model.displayName,
                 modelID: model.id,
-                revealURL: URL(fileURLWithPath: model.path),
+                revealURL: URL(fileURLWithPath: model.path).resolvingSymlinksInPath(),
                 deleteRootURL: cur,
                 sizeMB: model.sizeMB,
                 isHFCache: false,
@@ -108,8 +146,8 @@ public enum ModelStorageManager {
             )
         }
 
-        if model.location == .hfCache || model.path.contains("/models/hub/models--") {
-            let snapURL = URL(fileURLWithPath: model.path, isDirectory: true).standardizedFileURL
+        if model.location == .hfCache || model.path.contains("/models/hub/models--") || model.path.contains("/hub/models--") {
+            let snapURL = URL(fileURLWithPath: model.path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
             let repoCacheRoot: URL
             if let found = findHFCacheRepoRoot(from: snapURL, hubRoot: hubRoot) {
                 repoCacheRoot = found
@@ -133,7 +171,7 @@ public enum ModelStorageManager {
             )
         }
 
-        let localURL = URL(fileURLWithPath: model.path, isDirectory: true).standardizedFileURL
+        let localURL = URL(fileURLWithPath: model.path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
         let customRoot = modelsRoot.appendingPathComponent("custom", isDirectory: true).standardizedFileURL
         guard isStrictChild(localURL, of: modelsRoot),
               localURL.path != customRoot.path,
@@ -154,10 +192,14 @@ public enum ModelStorageManager {
     }
 
     public static func resolveWhisperTarget(for model: DiscoveredModel, transcribeBasePath: String) -> ModelStorageTarget? {
-        let fm = FileManager.default
         let baseURL = URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
-        let whisperRoot = baseURL.appendingPathComponent("models", isDirectory: true).standardizedFileURL
-        let binURL = URL(fileURLWithPath: model.path, isDirectory: false).standardizedFileURL
+        return resolveSpeechTarget(for: model, speechRoot: baseURL.appendingPathComponent("models", isDirectory: true))
+    }
+
+    public static func resolveSpeechTarget(for model: DiscoveredModel, speechRoot rawRoot: URL) -> ModelStorageTarget? {
+        let fm = FileManager.default
+        let whisperRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
+        let binURL = URL(fileURLWithPath: model.path, isDirectory: false).resolvingSymlinksInPath().standardizedFileURL
 
         guard isStrictChild(binURL, of: whisperRoot),
               fm.fileExists(atPath: binURL.path) else {
@@ -181,14 +223,23 @@ public enum ModelStorageManager {
         ocrBasePath: String,
         mode: ModelRemovalMode
     ) throws -> ModelUninstallResult {
-        guard let target = resolveTarget(for: model, ocrBasePath: ocrBasePath) else {
+        let baseURL = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
+        return try uninstallModel(model, modelsRoot: baseURL.appendingPathComponent("models", isDirectory: true), mode: mode)
+    }
+
+    public static func uninstallModel(
+        _ model: DiscoveredModel,
+        modelsRoot rawRoot: URL,
+        mode: ModelRemovalMode
+    ) throws -> ModelUninstallResult {
+        guard let target = resolveTarget(for: model, modelsRoot: rawRoot) else {
             throw ModelStorageError.targetNotFound(model.id)
         }
 
         let fm = FileManager.default
-        let baseURL = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
-        let modelsRoot = baseURL.appendingPathComponent("models", isDirectory: true).standardizedFileURL
+        let modelsRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
         let hubRoot = modelsRoot.appendingPathComponent("hub", isDirectory: true).standardizedFileURL
+        let previousRoot = modelsRoot.appendingPathComponent(LocalModelScanner.previousFolderName, isDirectory: true).standardizedFileURL
 
         guard isStrictChild(target.deleteRootURL, of: modelsRoot) else {
             throw ModelStorageError.unsafePathOutsideModelsRoot(target.deleteRootURL.path)
@@ -214,11 +265,16 @@ public enum ModelStorageManager {
                 try? fm.removeItem(at: repoLockDir)
             }
 
-            // 3. Garbage-collect only blobs that are NOT referenced by any surviving models--* repository
+            // 3. Garbage-collect only blobs NOT referenced by any surviving models--* repository OR models/previous/ rollback copy!
             if !candidateSharedBlobs.isEmpty {
                 var survivingRefs = Set<String>()
                 if let entries = try? fm.contentsOfDirectory(at: hubRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                     for entry in entries where entry.lastPathComponent.hasPrefix("models--") {
+                        survivingRefs.formUnion(referencedCentralBlobPaths(inside: entry, centralBlobsRoot: centralBlobsRoot))
+                    }
+                }
+                if let prevEntries = try? fm.contentsOfDirectory(at: previousRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                    for entry in prevEntries {
                         survivingRefs.formUnion(referencedCentralBlobPaths(inside: entry, centralBlobsRoot: centralBlobsRoot))
                     }
                 }
@@ -250,13 +306,21 @@ public enum ModelStorageManager {
         transcribeBasePath: String,
         mode: ModelRemovalMode
     ) throws -> ModelUninstallResult {
-        guard let target = resolveWhisperTarget(for: model, transcribeBasePath: transcribeBasePath) else {
+        let baseURL = URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
+        return try uninstallSpeechModel(model, speechRoot: baseURL.appendingPathComponent("models", isDirectory: true), mode: mode)
+    }
+
+    public static func uninstallSpeechModel(
+        _ model: DiscoveredModel,
+        speechRoot rawRoot: URL,
+        mode: ModelRemovalMode
+    ) throws -> ModelUninstallResult {
+        guard let target = resolveSpeechTarget(for: model, speechRoot: rawRoot) else {
             throw ModelStorageError.targetNotFound(model.id)
         }
 
         let fm = FileManager.default
-        let baseURL = URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
-        let whisperRoot = baseURL.appendingPathComponent("models", isDirectory: true).standardizedFileURL
+        let whisperRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
 
         guard isStrictChild(target.deleteRootURL, of: whisperRoot) else {
             throw ModelStorageError.unsafePathOutsideModelsRoot(target.deleteRootURL.path)
@@ -307,10 +371,11 @@ public enum ModelStorageManager {
     }
 
     private static func findHFCacheRepoRoot(from url: URL, hubRoot: URL) -> URL? {
-        var cur = url.standardizedFileURL
-        while cur.path != "/" && cur.path.count > hubRoot.path.count {
-            let parent = cur.deletingLastPathComponent().standardizedFileURL
-            if parent.path == hubRoot.path && cur.lastPathComponent.hasPrefix("models--") {
+        let resolvedHub = hubRoot.resolvingSymlinksInPath().standardizedFileURL
+        var cur = url.resolvingSymlinksInPath().standardizedFileURL
+        while cur.path != "/" && cur.path.count > resolvedHub.path.count {
+            let parent = cur.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            if parent.path == resolvedHub.path && cur.lastPathComponent.hasPrefix("models--") {
                 return cur
             }
             cur = parent
@@ -413,13 +478,13 @@ public enum ModelStorageManager {
 
     private static func cleanupEmptyParentDirs(startingAt dir: URL, stopAt root: URL) {
         let fm = FileManager.default
-        let stopPath = root.standardizedFileURL.path
-        var cur = dir.standardizedFileURL
+        let stopPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        var cur = dir.resolvingSymlinksInPath().standardizedFileURL
         while cur.path != stopPath && cur.path.hasPrefix(stopPath + "/") {
             let contents = (try? fm.contentsOfDirectory(atPath: cur.path)) ?? []
             if contents.isEmpty {
                 try? fm.removeItem(at: cur)
-                cur = cur.deletingLastPathComponent().standardizedFileURL
+                cur = cur.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
             } else {
                 break
             }

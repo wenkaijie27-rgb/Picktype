@@ -96,6 +96,9 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
 
     public var ocrBasePath: String
     public var transcribeBasePath: String
+    /// Optional custom primary/extra model roots (bookmarks stay local per Mac and are never exported).
+    public var primaryModelsRootPath: String?
+    public var extraModelRootPaths: [String]?
 
     /// Selections of the roles added with the model page reorganisation (text regions, inpaint, voice
     /// activity, speakers), keyed by `ModelRole.rawValue`. Optional so older backups still restore.
@@ -360,6 +363,8 @@ extension AppSettings {
             autoDownloadAppUpdates: autoDownloadAppUpdates,
             ocrBasePath: ocrBasePath,
             transcribeBasePath: transcribeBasePath,
+            primaryModelsRootPath: primaryModelsRootPath.isEmpty ? nil : primaryModelsRootPath,
+            extraModelRootPaths: extraModelRootPaths.isEmpty ? nil : extraModelRootPaths,
             extraModelSelections: [
                 ModelRole.textRegions.rawValue: selectedTextRegionsModel,
                 ModelRole.cropText.rawValue: selectedCropTextModel,
@@ -489,6 +494,8 @@ extension AppSettings {
             autoDownloadAppUpdates: false,
             ocrBasePath: current.ocrBasePath,
             transcribeBasePath: current.transcribeBasePath,
+            primaryModelsRootPath: current.primaryModelsRootPath,
+            extraModelRootPaths: current.extraModelRootPaths,
             extraModelSelections: [
                 ModelRole.textRegions.rawValue: ModelCatalog.defaultModelID(for: .textRegions),
                 ModelRole.cropText.rawValue: ModelCatalog.defaultModelID(for: .cropText),
@@ -841,6 +848,19 @@ extension AppSettings {
                 (s.ocrBasePath, { self.ocrBasePath = $0 }),
                 (s.transcribeBasePath, { self.transcribeBasePath = $0 }),
             ]
+            if let primary = s.primaryModelsRootPath {
+                if primary.isEmpty {
+                    setPrimaryModelsRoot(nil)
+                } else if !preservingUnwritablePaths || pathValidator(primary) {
+                    setPrimaryModelsRoot(URL(fileURLWithPath: (primary as NSString).expandingTildeInPath, isDirectory: true))
+                } else {
+                    skippedPaths.append(primary)
+                }
+            }
+            if let extras = s.extraModelRootPaths {
+                let validExtras = extras.filter { !preservingUnwritablePaths || pathValidator($0) }
+                extraModelRootPaths = validExtras
+            }
             for (candidate, setter) in pathAssignments {
                 if !preservingUnwritablePaths || pathValidator(candidate) {
                     setter(candidate)

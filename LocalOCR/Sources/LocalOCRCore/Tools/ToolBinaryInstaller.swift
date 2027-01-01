@@ -425,14 +425,18 @@ public final class ToolBinaryInstaller {
         guard stagedBins[tool.primaryBinary] != nil else {
             throw NSError(domain: "ToolBinaryInstaller", code: -4, userInfo: [NSLocalizedDescriptionKey: "Binary \(tool.primaryBinary) not found in archive"])
         }
+        let expectsProbe = specs.contains { $0.targetBinaries.contains("ffprobe") }
+        if tool == .ffmpeg && expectsProbe && stagedBins["ffprobe"] == nil {
+            throw NSError(domain: "ToolBinaryInstaller", code: -6, userInfo: [NSLocalizedDescriptionKey: "ffprobe not found in FFmpeg archive"])
+        }
 
         var detectedVersion = ""
         for (binName, stagedURL) in stagedBins {
             postProcessBinary(at: stagedURL)
+            guard let ver = verifyBinaryVersion(at: stagedURL.path, flag: tool.versionFlag) else {
+                throw NSError(domain: "ToolBinaryInstaller", code: -5, userInfo: [NSLocalizedDescriptionKey: L10n.t("\(binName) 安装校验失败", "\(binName) failed verification", lang)])
+            }
             if binName == tool.primaryBinary {
-                guard let ver = verifyBinaryVersion(at: stagedURL.path, flag: tool.versionFlag) else {
-                    throw NSError(domain: "ToolBinaryInstaller", code: -5, userInfo: [NSLocalizedDescriptionKey: L10n.t("\(binName) 安装校验失败", "\(binName) failed verification", lang)])
-                }
                 detectedVersion = ver
             }
         }
@@ -489,11 +493,13 @@ public final class ToolBinaryInstaller {
             proc.arguments = ["-xf", archive.path, "-C", directory.path]
         }
         let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
         proc.standardError = errPipe
         try proc.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let errText = String(data: errData, encoding: .utf8) ?? ""
             throw NSError(domain: "ToolBinaryInstaller", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "Archive extract failed: \(errText.prefix(180))"])
         }
     }
@@ -519,16 +525,16 @@ public final class ToolBinaryInstaller {
         let xattr = Process()
         xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         xattr.arguments = ["-dr", "com.apple.quarantine", url.path]
-        xattr.standardOutput = Pipe()
-        xattr.standardError = Pipe()
+        xattr.standardOutput = FileHandle.nullDevice
+        xattr.standardError = FileHandle.nullDevice
         try? xattr.run()
         xattr.waitUntilExit()
 
         let verify = Process()
         verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         verify.arguments = ["--verify", "--strict", url.path]
-        verify.standardOutput = Pipe()
-        verify.standardError = Pipe()
+        verify.standardOutput = FileHandle.nullDevice
+        verify.standardError = FileHandle.nullDevice
         try? verify.run()
         verify.waitUntilExit()
 
@@ -536,8 +542,8 @@ public final class ToolBinaryInstaller {
             let sign = Process()
             sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
             sign.arguments = ["--force", "--sign", "-", url.path]
-            sign.standardOutput = Pipe()
-            sign.standardError = Pipe()
+            sign.standardOutput = FileHandle.nullDevice
+            sign.standardError = FileHandle.nullDevice
             try? sign.run()
             sign.waitUntilExit()
         }
@@ -549,15 +555,16 @@ public final class ToolBinaryInstaller {
         proc.arguments = [flag]
         let out = Pipe()
         proc.standardOutput = out
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+        let data: Data
         do {
             try proc.run()
+            data = out.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
         } catch {
             return nil
         }
         guard proc.terminationStatus == 0 else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
         let firstLine = String(data: data, encoding: .utf8)?
             .split(whereSeparator: \.isNewline)
             .first

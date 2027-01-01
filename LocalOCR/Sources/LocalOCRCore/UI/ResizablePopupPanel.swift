@@ -30,7 +30,34 @@ open class ResizablePopupPanel: NSPanel {
     public var onUserResized: ((NSSize) -> Void)?
     public private(set) var isActivelyResizing = false
 
-    private var activeCursorPushed = false
+    private var currentEdge: PopoverResizeEdge = .none
+
+    /// Clamps a resized panel frame to visible screen bounds while keeping the anchor edge pinned.
+    public static func clampResizedFrame(
+        _ frame: NSRect,
+        startFrame: NSRect,
+        edge: PopoverResizeEdge,
+        screenVisible: NSRect,
+        minSize: NSSize,
+        maxSize: NSSize
+    ) -> NSRect {
+        var newFrame = frame
+        if newFrame.origin.x < screenVisible.minX + 6 {
+            newFrame.origin.x = screenVisible.minX + 6
+            if edge == .left || edge == .bottomLeft {
+                newFrame.size.width = max(minSize.width, min(maxSize.width, startFrame.maxX - newFrame.origin.x))
+            }
+        }
+        if newFrame.maxX > screenVisible.maxX - 6 {
+            let overflow = newFrame.maxX - (screenVisible.maxX - 6)
+            newFrame.size.width = max(minSize.width, newFrame.size.width - overflow)
+        }
+        if newFrame.origin.y < screenVisible.minY + 6 {
+            newFrame.size.height = max(minSize.height, min(maxSize.height, startFrame.maxY - (screenVisible.minY + 6)))
+            newFrame.origin.y = startFrame.maxY - newFrame.size.height
+        }
+        return newFrame
+    }
 
     public func configureResizableDefaults(min: NSSize, max: NSSize) {
         self.minPopupSize = min
@@ -90,18 +117,9 @@ open class ResizablePopupPanel: NSPanel {
     }
 
     private func updateCursor(for edge: PopoverResizeEdge) {
-        if edge == .none {
-            if activeCursorPushed {
-                NSCursor.pop()
-                activeCursorPushed = false
-            }
-        } else {
-            if activeCursorPushed {
-                NSCursor.pop()
-            }
-            edge.cursor.push()
-            activeCursorPushed = true
-        }
+        guard edge != currentEdge else { return }
+        currentEdge = edge
+        edge.cursor.set()
     }
 
     private func trackResizeDrag(edge: PopoverResizeEdge) {
@@ -174,18 +192,15 @@ open class ResizablePopupPanel: NSPanel {
                 break
             }
 
-            // Keep inside screen visible frame
-            if newFrame.origin.x < screenVisible.minX + 6 {
-                newFrame.origin.x = screenVisible.minX + 6
-            }
-            if newFrame.maxX > screenVisible.maxX - 6 {
-                let overflow = newFrame.maxX - (screenVisible.maxX - 6)
-                newFrame.size.width = max(minPopupSize.width, newFrame.size.width - overflow)
-            }
-            if newFrame.origin.y < screenVisible.minY + 6 {
-                newFrame.size.height = max(minPopupSize.height, startFrame.maxY - (screenVisible.minY + 6))
-                newFrame.origin.y = startFrame.maxY - newFrame.size.height
-            }
+            // Keep inside screen visible frame without dragging the pinned edge across the screen
+            newFrame = Self.clampResizedFrame(
+                newFrame,
+                startFrame: startFrame,
+                edge: edge,
+                screenVisible: screenVisible,
+                minSize: minPopupSize,
+                maxSize: maxPopupSize
+            )
 
             latestFrame = newFrame
             didResize = true

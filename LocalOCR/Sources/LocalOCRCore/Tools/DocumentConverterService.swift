@@ -165,6 +165,7 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
     public var epubVerticalWriting: Bool = false
     public var epubLanguageOverride: String = ""
     public var epubExcludedChapterLines: [Int] = []
+    public var epubExcludedChapterLinesByPath: [String: [Int]] = [:]
     public var outputDirectory: String = ""
     // Layer 3 Document Intelligence options
     public var parseFramework: DocumentParseFramework = .auto
@@ -175,6 +176,17 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
     public var targetLanguage: TranslationLanguage = .zhHans
 
     public init() {}
+
+    public func excludedChapterLines(for fileURL: URL) -> Set<Int> {
+        let key = fileURL.standardizedFileURL.path
+        if let perFile = epubExcludedChapterLinesByPath[key] {
+            return Set(perFile)
+        }
+        if epubExcludedChapterLinesByPath.isEmpty {
+            return Set(epubExcludedChapterLines)
+        }
+        return []
+    }
 
     public var usesStagedLayer3Pipeline: Bool {
         aiPolishLayout
@@ -189,7 +201,7 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
         case pdfIncludeHeaderFooter, pdfGenerateBookmarks, pdfLineSpacing, htmlExtractArticle, cleanConvertedMarkdown
         case includeTOC, tocDepth, extractMedia, useGFM, epubTitle, epubAuthor, epubCoverPath, outputDirectory
         case epubAutoDetectChapters, epubChapterRule, epubCustomChapterRegex, epubParagraphMode
-        case epubFirstLineIndent, epubOptimizeCover, epubVerticalWriting, epubLanguageOverride, epubExcludedChapterLines
+        case epubFirstLineIndent, epubOptimizeCover, epubVerticalWriting, epubLanguageOverride, epubExcludedChapterLines, epubExcludedChapterLinesByPath
         case parseFramework, skipHeadersFooters, aiPolishLayout, translateMode, useCustomTargetLanguage, targetLanguage
     }
 
@@ -222,6 +234,7 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
         epubVerticalWriting = try c.decodeIfPresent(Bool.self, forKey: .epubVerticalWriting) ?? false
         epubLanguageOverride = try c.decodeIfPresent(String.self, forKey: .epubLanguageOverride) ?? ""
         epubExcludedChapterLines = try c.decodeIfPresent([Int].self, forKey: .epubExcludedChapterLines) ?? []
+        epubExcludedChapterLinesByPath = try c.decodeIfPresent([String: [Int]].self, forKey: .epubExcludedChapterLinesByPath) ?? [:]
         outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? ""
         parseFramework = try c.decodeIfPresent(DocumentParseFramework.self, forKey: .parseFramework) ?? .auto
         skipHeadersFooters = try c.decodeIfPresent(Bool.self, forKey: .skipHeadersFooters) ?? true
@@ -379,6 +392,7 @@ public enum DocumentConverterError: LocalizedError, Equatable, Sendable {
     case toolMissing(String)
     case processFailed(tool: String, code: Int32, detail: String)
     case pdfRenderFailed(String)
+    case aiStepFailed(String)
     case fileWriteFailed(String)
     case cancelled
 
@@ -406,6 +420,8 @@ public enum DocumentConverterError: LocalizedError, Equatable, Sendable {
             return L10n.t("\(tool) 失败（\(code)）：\(short)", "\(tool) failed (\(code)): \(short)", lang)
         case .pdfRenderFailed(let reason):
             return L10n.t("PDF 排版渲染失败：\(reason)", "PDF rendering failed: \(reason)", lang)
+        case .aiStepFailed(let reason):
+            return L10n.t("AI 处理失败：\(reason)", "AI processing failed: \(reason)", lang)
         case .fileWriteFailed(let reason):
             return L10n.t("写入文件失败：\(reason)", "Failed to write file: \(reason)", lang)
         case .cancelled:
@@ -583,7 +599,8 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
         let slices = DocumentConverterService.computePageSlices(
             totalHeight: totalHeight,
             pageHeight: printableHeight,
-            blockBounds: metrics.blocks
+            blockBounds: metrics.blocks,
+            headingTops: metrics.headings.map(\.top)
         )
 
         // Render full-length vector PDF once via WKWebView.createPDF (zero NSPrintOperation deadlock risk).
@@ -631,7 +648,7 @@ final class WebKitPDFRenderer: NSObject, WKNavigationDelegate {
             document.body ? document.body.scrollHeight : 0,
             document.body ? document.body.getBoundingClientRect().height : 0
           );
-          const selectors = 'h1,h2,h3,h4,p,pre,blockquote,table,ul,ol,li,figure,img,hr';
+          const selectors = 'h1,h2,h3,h4,p,pre,blockquote,table,li,figure,img,hr';
           const nodes = Array.from(document.querySelectorAll(selectors));
           const blocks = [];
           const headings = [];
@@ -1026,7 +1043,7 @@ public final class DocumentConverterService {
             return
         }
 
-        let packageName = framework.rawValue
+        let packageName = framework == .markitdown ? "markitdown[all]" : framework.rawValue
         installingFramework = framework
         frameworkInstallMessage = L10n.t("正在安装 \(framework.localizedLabel(lang))…", "Installing \(framework.localizedLabel(lang))…", lang)
 
@@ -1039,20 +1056,7 @@ public final class DocumentConverterService {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await Task.detached(priority: .userInitiated) { () -> (Int32, String) in
-                let proc = Process()
-                proc.executableURL = pipURL
-                proc.arguments = pipArgs
-                let errPipe = Pipe()
-                proc.standardError = errPipe
-                proc.standardOutput = Pipe()
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    return (proc.terminationStatus, String(data: errData, encoding: .utf8) ?? "")
-                } catch {
-                    return (-1, error.localizedDescription)
-                }
+                Self.runPipSync(pipURL: pipURL, arguments: pipArgs)
             }.value
 
             self.installingFramework = nil
@@ -1078,6 +1082,31 @@ public final class DocumentConverterService {
         }
     }
 
+    private nonisolated static func runPipSync(pipURL: URL, arguments: [String]) -> (Int32, String) {
+        let proc = Process()
+        proc.executableURL = pipURL
+        proc.arguments = arguments
+        let errPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardError = errPipe
+        proc.standardOutput = outPipe
+        do {
+            try proc.run()
+            let outGroup = DispatchGroup()
+            outGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                _ = outPipe.fileHandleForReading.readDataToEndOfFile()
+                outGroup.leave()
+            }
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            outGroup.wait()
+            proc.waitUntilExit()
+            return (proc.terminationStatus, String(data: errData, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+    }
+
     private nonisolated static func probePythonFrameworks(
         pythonPath: String,
         scriptPath: String
@@ -1087,12 +1116,12 @@ public final class DocumentConverterService {
         proc.arguments = [scriptPath, "--probe"]
         let outPipe = Pipe()
         proc.standardOutput = outPipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else { return (false, false) }
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
             guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return (false, false)
             }
@@ -1159,6 +1188,7 @@ public final class DocumentConverterService {
     public nonisolated static func resolveOutputURL(
         for inputURL: URL,
         options: DocumentConversionOptions,
+        resolvedTargetLanguage: TranslationLanguage? = nil,
         suffixOverride: String? = nil
     ) -> URL {
         let fm = FileManager.default
@@ -1174,7 +1204,7 @@ public final class DocumentConverterService {
         let tag = suffixOverride ?? {
             switch options.translateMode {
             case .off: return ""
-            case .translatedOnly: return "_\(options.targetLanguage.rawValue)"
+            case .translatedOnly: return "_\((resolvedTargetLanguage ?? options.targetLanguage).rawValue)"
             case .bilingual: return "_bilingual"
             }
         }()
@@ -1201,6 +1231,11 @@ public final class DocumentConverterService {
         let ext = rawExt.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard supportedInputExtensions.contains(ext) else {
             return .failure(.unsupportedInput(ext))
+        }
+
+        // Fail fast when targeting EPUB without Pandoc (never run slow OCR/translation only to fail at Stage 4).
+        if options.outputFormat == .epub && !hasPandoc {
+            return .failure(.pandocRequired(sourceExt: ext, targetFormat: .epub))
         }
 
         // Presentation & spreadsheet inputs require optional Layer 3 frameworks (Full only).
@@ -1287,11 +1322,11 @@ public final class DocumentConverterService {
         // Zero-dependency fallbacks when Pandoc is not installed.
         if isMarkdown {
             switch target {
-            case .html, .txt:
+            case .md, .html, .txt:
                 return .success(DocumentConversionPlan(route: .nativeMarkdown, requiresPandoc: false, requiresTypst: false))
             case .docx, .rtf:
                 return .success(DocumentConversionPlan(route: .nativeMarkdownThenTextutil, requiresPandoc: false, requiresTypst: false))
-            case .md, .epub:
+            case .epub:
                 return .failure(.pandocRequired(sourceExt: ext, targetFormat: target))
             case .pdf:
                 return .success(DocumentConversionPlan(route: .webKitPDF, requiresPandoc: false, requiresTypst: false))
@@ -1318,12 +1353,22 @@ public final class DocumentConverterService {
         languageCode: String? = nil,
         epubSplitLevel: Int? = nil,
         coverImageOverride: URL? = nil,
-        referenceDocURL: URL? = nil
+        referenceDocURL: URL? = nil,
+        resourceSearchPaths: [URL] = []
     ) -> [String] {
         var args: [String] = [inputURL.path, "-o", outputURL.path]
 
         if let inputFormatOverride, !inputFormatOverride.isEmpty {
             args.append(contentsOf: ["-f", inputFormatOverride])
+        }
+
+        let uniquePaths = resourceSearchPaths
+            .map(\.path)
+            .filter { !$0.isEmpty }
+        if !uniquePaths.isEmpty {
+            var seen = Set<String>()
+            let deduped = uniquePaths.filter { seen.insert($0).inserted }
+            args.append(contentsOf: ["--resource-path", deduped.joined(separator: ":")])
         }
 
         switch options.outputFormat {
@@ -1379,6 +1424,9 @@ public final class DocumentConverterService {
             if let cssURL {
                 args.append(contentsOf: ["--css", cssURL.path])
             }
+            if options.epubVerticalWriting {
+                args.append(contentsOf: ["--metadata", "page-progression-direction=rtl"])
+            }
         case .docx, .rtf:
             args.append("--standalone")
             if options.outputFormat == .docx,
@@ -1390,13 +1438,17 @@ public final class DocumentConverterService {
             args.append(contentsOf: ["-t", "plain", "--wrap=none"])
         case .pdf:
             if let typstPath, !typstPath.isEmpty {
+                let typstFont: String = switch options.stylePreset {
+                case .print, .academic: "Songti SC"
+                case .notes: "PingFang SC"
+                }
                 args.append(contentsOf: [
                     "--pdf-engine", typstPath,
                     "-V", "papersize=\(options.paperSize.typstPaperName)",
                     "-V", "margin-x=\(max(8, min(36, options.marginMillimeters)))mm",
                     "-V", "margin-y=\(max(8, min(36, options.marginMillimeters)))mm",
                     "-V", "fontsize=\(max(9, min(16, options.fontSizePt)))pt",
-                    "-V", "mainfont=PingFang SC"
+                    "-V", "mainfont=\(typstFont)"
                 ])
             }
         }
@@ -1697,6 +1749,8 @@ public final class DocumentConverterService {
             var s = escapeHTML(raw)
             // Inline code first using simple split/replace
             s = replaceRegex(s, pattern: "`([^`]+)`", template: "<code>$1</code>")
+            // Images ![alt](url) must run BEFORE links [label](url)
+            s = replaceRegex(s, pattern: "!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)", template: "<img src=\"$2\" alt=\"$1\">")
             // Links [label](url)
             s = replaceRegex(s, pattern: "\\[([^\\]]+)\\]\\(([^)\\s]+)\\)", template: "<a href=\"$2\">$1</a>")
             // Bold **text**
@@ -1780,11 +1834,12 @@ public final class DocumentConverterService {
         return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
     }
 
-    /// Computes smart vertical page slices snapping breaks before blocks that would otherwise straddle a boundary.
+    /// Computes smart vertical page slices snapping breaks before blocks or orphan headings that would otherwise straddle a boundary.
     public nonisolated static func computePageSlices(
         totalHeight: CGFloat,
         pageHeight: CGFloat,
-        blockBounds: [(top: CGFloat, bottom: CGFloat)]
+        blockBounds: [(top: CGFloat, bottom: CGFloat)],
+        headingTops: [CGFloat] = []
     ) -> [(top: CGFloat, height: CGFloat)] {
         let safeTotal = max(1, totalHeight)
         let safePage = max(1, pageHeight)
@@ -1795,6 +1850,7 @@ public final class DocumentConverterService {
         let sortedBlocks = blockBounds
             .filter { $0.bottom > $0.top + 1 && $0.top >= 0 && $0.top < safeTotal }
             .sorted { $0.top == $1.top ? $0.bottom < $1.bottom : $0.top < $1.top }
+        let sortedHeadings = headingTops.sorted()
 
         var slices: [(top: CGFloat, height: CGFloat)] = []
         var cursor: CGFloat = 0
@@ -1823,6 +1879,12 @@ public final class DocumentConverterService {
             }
             if let candidate = bestCandidate {
                 breakY = candidate
+            }
+
+            // Avoid leaving an orphan heading in the bottom 12% of a page with little room for its first paragraph.
+            let orphanZoneStart = max(minAcceptableBreak, maxEnd - safePage * 0.12)
+            if let orphanHeading = sortedHeadings.last(where: { $0 >= orphanZoneStart && $0 < breakY }) {
+                breakY = orphanHeading
             }
 
             let height = max(1, breakY - cursor)
@@ -2049,7 +2111,8 @@ public final class DocumentConverterService {
                 }
                 guard let idx = self.items.firstIndex(where: { $0.id == id }) else { continue }
                 let inputURL = self.items[idx].inputURL
-                let outputURL = Self.resolveOutputURL(for: inputURL, options: optsSnapshot)
+                let resolvedTargetLang = optsSnapshot.useCustomTargetLanguage ? optsSnapshot.targetLanguage : context?.settings.translationTargetLang
+                let outputURL = Self.resolveOutputURL(for: inputURL, options: optsSnapshot, resolvedTargetLanguage: resolvedTargetLang)
                 let start = Date()
 
                 do {
@@ -2287,20 +2350,43 @@ public final class DocumentConverterService {
             markdown = fm.body
         }
 
-        // Structure plain text into chapters before optional polishing/translation/EPUB export.
-        if ext == "txt" && options.outputFormat == .epub && options.epubAutoDetectChapters {
+        // Structure plain text & Markdown/DOCX/HTML/PDF headings for EPUB export.
+        if options.outputFormat == .epub && options.epubAutoDetectChapters {
+            let excluded = options.excludedChapterLines(for: inputURL)
+            if ext == "txt" {
+                let structured = PlainTextBookStructurer.structureToMarkdown(
+                    rawText: markdown,
+                    rulePreset: options.epubChapterRule,
+                    customRegex: options.epubCustomChapterRegex,
+                    paragraphMode: options.epubParagraphMode,
+                    excludedLineIndices: excluded
+                )
+                markdown = structured.markdown
+                detectedLanguage = structured.analysis.detectedLanguage
+                if !structured.analysis.chapters.isEmpty {
+                    detectedSplitLevel = structured.analysis.hasVolumes ? 2 : 1
+                }
+            } else {
+                let promoted = PlainTextBookStructurer.promoteMarkdownHeadingsIfNeeded(
+                    markdown,
+                    rulePreset: options.epubChapterRule,
+                    customRegex: options.epubCustomChapterRegex,
+                    excludedLineIndices: excluded
+                )
+                markdown = promoted.markdown
+                if let lvl = promoted.splitLevel { detectedSplitLevel = lvl }
+                if detectedLanguage == nil { detectedLanguage = promoted.detectedLanguage }
+            }
+        } else if ext == "txt" {
             let structured = PlainTextBookStructurer.structureToMarkdown(
                 rawText: markdown,
                 rulePreset: options.epubChapterRule,
                 customRegex: options.epubCustomChapterRegex,
                 paragraphMode: options.epubParagraphMode,
-                excludedLineIndices: Set(options.epubExcludedChapterLines)
+                excludedLineIndices: []
             )
             markdown = structured.markdown
-            detectedLanguage = structured.analysis.detectedLanguage
-            if !structured.analysis.chapters.isEmpty {
-                detectedSplitLevel = structured.analysis.hasVolumes ? 2 : 1
-            }
+            if detectedLanguage == nil { detectedLanguage = structured.analysis.detectedLanguage }
         } else if detectedLanguage == nil {
             detectedLanguage = PlainTextBookStructurer.detectDocumentLanguage(markdown)
         }
@@ -2453,10 +2539,12 @@ public final class DocumentConverterService {
             effectiveInput = articleURL
         }
         let interimMD = tempDir.appendingPathComponent("interim.md")
+        let mediaDir = tempDir.appendingPathComponent("media", isDirectory: true)
         var mdOpts = DocumentConversionOptions()
         mdOpts.outputFormat = .md
         mdOpts.useGFM = true
-        mdOpts.extractMedia = false
+        mdOpts.extractMedia = ["docx", "epub", "html", "htm", "doc", "rtfd"].contains(ext)
+        let resourcePaths = [inputURL.deletingLastPathComponent(), tempDir]
 
         let rawMarkdown: String
         if (ext == "doc" || ext == "rtfd"), let textutilPath, let pandocPath {
@@ -2466,11 +2554,24 @@ public final class DocumentConverterService {
                 arguments: ["-convert", "html", "-output", interimHTML.path, effectiveInput.path],
                 toolName: "textutil"
             )
-            let args = Self.buildPandocArguments(inputURL: interimHTML, outputURL: interimMD, inputFormatOverride: "html", options: mdOpts)
+            let args = Self.buildPandocArguments(
+                inputURL: interimHTML,
+                outputURL: interimMD,
+                inputFormatOverride: "html",
+                options: mdOpts,
+                mediaExtractDir: mdOpts.extractMedia ? mediaDir : nil,
+                resourceSearchPaths: resourcePaths
+            )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
             rawMarkdown = try TextEncodingDetector.readTextFile(at: interimMD).text
         } else if let pandocPath {
-            let args = Self.buildPandocArguments(inputURL: effectiveInput, outputURL: interimMD, options: mdOpts)
+            let args = Self.buildPandocArguments(
+                inputURL: effectiveInput,
+                outputURL: interimMD,
+                options: mdOpts,
+                mediaExtractDir: mdOpts.extractMedia ? mediaDir : nil,
+                resourceSearchPaths: resourcePaths
+            )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
             rawMarkdown = try TextEncodingDetector.readTextFile(at: interimMD).text
         } else if Self.textutilSupportedInputExtensions.contains(ext), let textutilPath {
@@ -2508,13 +2609,13 @@ public final class DocumentConverterService {
 
         switch backend {
         case .unavailableSpecialistOnly(let model):
-            throw DocumentConverterError.pdfRenderFailed(L10n.t(
+            throw DocumentConverterError.aiStepFailed(L10n.t(
                 "当前仅选用了专用翻译模型（\(model)），排版精修需要通用语言模型（如 Qwen3）或云端接口。",
                 "Only a dedicated translation model (\(model)) is selected. Layout polish requires a general LLM (e.g. Qwen3) or cloud API.",
                 lang
             ))
         case .unavailableNoAPIKey:
-            throw DocumentConverterError.pdfRenderFailed(L10n.t(
+            throw DocumentConverterError.aiStepFailed(L10n.t(
                 "请先在翻译设置中填写自定义接口密钥以启用排版精修。",
                 "Configure a cloud API key in Translation Settings to enable AI layout polish.",
                 lang
@@ -2608,23 +2709,151 @@ public final class DocumentConverterService {
         )
 
         var translations: [Int: String] = [:]
-        for (step, blockIndex) in targetIndices.enumerated() {
+
+        // Split oversized single blocks (> 2200 chars) on sentence/newline boundaries before translating.
+        func splitOversized(_ text: String, maxChars: Int = 2200) -> [String] {
+            guard text.count > maxChars else { return [text] }
+            var parts: [String] = []
+            var buffer = ""
+            let paragraphs = text.components(separatedBy: "\n")
+            for para in paragraphs {
+                if para.count > maxChars {
+                    if !buffer.isEmpty { parts.append(buffer); buffer = "" }
+                    var chunk = ""
+                    for ch in para {
+                        chunk.append(ch)
+                        if chunk.count >= maxChars - 120 && "。！？.!?；;".contains(ch) {
+                            parts.append(chunk)
+                            chunk = ""
+                        } else if chunk.count >= maxChars {
+                            parts.append(chunk)
+                            chunk = ""
+                        }
+                    }
+                    if !chunk.isEmpty { parts.append(chunk) }
+                } else if buffer.isEmpty {
+                    buffer = para
+                } else if buffer.count + 1 + para.count <= maxChars {
+                    buffer += "\n" + para
+                } else {
+                    parts.append(buffer)
+                    buffer = para
+                }
+            }
+            if !buffer.isEmpty { parts.append(buffer) }
+            return parts
+        }
+
+        func translateWithRetry(_ text: String) async throws -> String {
+            do {
+                return try await context.translationService.translate(
+                    text: text,
+                    targetLang: targetLang,
+                    engine: engine,
+                    mlxManager: context.isLite ? nil : context.mlxManager,
+                    options: reqOptions
+                ).translatedText
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try? await Task.sleep(for: .milliseconds(500))
+                if Task.isCancelled || cancelledItemIDs.contains(itemID) {
+                    throw DocumentConverterError.cancelled
+                }
+                return try await context.translationService.translate(
+                    text: text,
+                    targetLang: targetLang,
+                    engine: engine,
+                    mlxManager: context.isLite ? nil : context.mlxManager,
+                    options: reqOptions
+                ).translatedText
+            }
+        }
+
+        // Batch adjacent short translatable blocks up to ~1,200 chars using sentinel delimiters.
+        var batches: [[Int]] = []
+        var curBatch: [Int] = []
+        var curLen = 0
+        for idx in targetIndices {
+            let len = blocks[idx].text.count
+            if len > 1000 {
+                if !curBatch.isEmpty { batches.append(curBatch); curBatch = []; curLen = 0 }
+                batches.append([idx])
+            } else if !curBatch.isEmpty && curLen + len + 20 > 1200 {
+                batches.append(curBatch)
+                curBatch = [idx]
+                curLen = len
+            } else {
+                curBatch.append(idx)
+                curLen += len + 20
+            }
+        }
+        if !curBatch.isEmpty { batches.append(curBatch) }
+
+        var doneBlocks = 0
+        for batch in batches {
             if Task.isCancelled || cancelledItemIDs.contains(itemID) {
                 throw DocumentConverterError.cancelled
             }
             markItemStatus(
                 itemID,
-                .converting(stage: L10n.t("正在翻译 \(step + 1)/\(targetIndices.count)…", "Translating \(step + 1)/\(targetIndices.count)…", lang))
+                .converting(stage: L10n.t("正在翻译 \(doneBlocks + 1)/\(targetIndices.count)…", "Translating \(doneBlocks + 1)/\(targetIndices.count)…", lang))
             )
-            let sourceText = blocks[blockIndex].text
-            let res = try await context.translationService.translate(
-                text: sourceText,
-                targetLang: targetLang,
-                engine: engine,
-                mlxManager: context.isLite ? nil : context.mlxManager,
-                options: reqOptions
-            )
-            translations[blockIndex] = res.translatedText
+
+            if batch.count == 1 {
+                let bIdx = batch[0]
+                let pieces = splitOversized(blocks[bIdx].text)
+                var translatedPieces: [String] = []
+                for p in pieces {
+                    translatedPieces.append(try await translateWithRetry(p))
+                }
+                translations[bIdx] = translatedPieces.joined(separator: "\n")
+                doneBlocks += 1
+                continue
+            }
+
+            let sentinelPrefix = "<<<PT_SEP_"
+            let sentinelSuffix = ">>>"
+            var joined = ""
+            for (pos, bIdx) in batch.enumerated() {
+                if pos > 0 { joined += "\n\(sentinelPrefix)\(pos)\(sentinelSuffix)\n" }
+                joined += blocks[bIdx].text
+            }
+            let rawBatch = try await translateWithRetry(joined)
+
+            // Split cleanly on exact sentinels; fall back to individual requests if any sentinel was dropped.
+            var parsed: [String] = []
+            var remainder = rawBatch
+            var aligned = true
+            for pos in 1..<batch.count {
+                let token = "\(sentinelPrefix)\(pos)\(sentinelSuffix)"
+                if let range = remainder.range(of: token) {
+                    parsed.append(String(remainder[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
+                    remainder = String(remainder[range.upperBound...])
+                } else {
+                    aligned = false
+                    break
+                }
+            }
+            if aligned {
+                parsed.append(remainder.trimmingCharacters(in: .whitespacesAndNewlines))
+                if parsed.count == batch.count {
+                    for (pos, bIdx) in batch.enumerated() {
+                        translations[bIdx] = parsed[pos]
+                    }
+                    doneBlocks += batch.count
+                    continue
+                }
+            }
+
+            // Fallback: translate each block in this batch individually.
+            for bIdx in batch {
+                if Task.isCancelled || cancelledItemIDs.contains(itemID) {
+                    throw DocumentConverterError.cancelled
+                }
+                translations[bIdx] = try await translateWithRetry(blocks[bIdx].text)
+                doneBlocks += 1
+            }
         }
 
         return DocumentMarkdownPipeline.assembleTranslated(
@@ -2670,7 +2899,10 @@ public final class DocumentConverterService {
         var resolvedLang = (languageOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var resolvedSplitLevel = epubSplitLevelOverride
 
-        // Preprocess plain text & Markdown metadata for direct EPUB / encoding-safe conversions.
+        let excluded = options.excludedChapterLines(for: originalInputURL)
+        let resourcePaths = [originalInputURL.deletingLastPathComponent(), tempDir]
+
+        // Preprocess plain text, encoding normalization, and full-format EPUB chapter detection.
         if ext == "txt" {
             let decoded = try TextEncodingDetector.readTextFile(at: inputURL)
             if options.outputFormat == .epub && options.epubAutoDetectChapters {
@@ -2679,7 +2911,7 @@ public final class DocumentConverterService {
                     rulePreset: options.epubChapterRule,
                     customRegex: options.epubCustomChapterRegex,
                     paragraphMode: options.epubParagraphMode,
-                    excludedLineIndices: Set(options.epubExcludedChapterLines)
+                    excludedLineIndices: excluded
                 )
                 let structuredURL = tempDir.appendingPathComponent("structured.md")
                 try structured.markdown.write(to: structuredURL, atomically: true, encoding: .utf8)
@@ -2689,36 +2921,95 @@ public final class DocumentConverterService {
                 if resolvedSplitLevel == nil && !structured.analysis.chapters.isEmpty {
                     resolvedSplitLevel = structured.analysis.hasVolumes ? 2 : 1
                 }
-            } else {
+            } else if options.outputFormat == .txt {
                 let utf8URL = tempDir.appendingPathComponent("decoded.txt")
                 try decoded.text.write(to: utf8URL, atomically: true, encoding: .utf8)
                 effectiveInputURL = utf8URL
                 if resolvedLang.isEmpty {
                     resolvedLang = PlainTextBookStructurer.detectDocumentLanguage(decoded.text)
                 }
+            } else {
+                // Structure prose paragraphs and escape Markdown triggers so TXT -> PDF/DOCX/HTML/MD is cleanly typeset.
+                let structured = PlainTextBookStructurer.structureToMarkdown(
+                    rawText: decoded.text,
+                    rulePreset: options.epubChapterRule,
+                    customRegex: options.epubCustomChapterRegex,
+                    paragraphMode: options.epubParagraphMode,
+                    excludedLineIndices: []
+                )
+                let structuredURL = tempDir.appendingPathComponent("structured.md")
+                try structured.markdown.write(to: structuredURL, atomically: true, encoding: .utf8)
+                effectiveInputURL = structuredURL
+                inputFormatOverride = "markdown"
+                if resolvedLang.isEmpty { resolvedLang = structured.analysis.detectedLanguage }
             }
-        } else if (ext == "md" || ext == "markdown"), options.outputFormat == .epub {
+        } else if ext == "md" || ext == "markdown" {
             if let decoded = try? TextEncodingDetector.readTextFile(at: inputURL) {
-                let fm = PlainTextBookStructurer.parseYAMLFrontmatter(decoded.text)
-                if let t = fm.title, (displayTitleOverride ?? "").isEmpty { resolvedTitle = t }
-                if let a = fm.author, (authorOverride ?? "").isEmpty { resolvedAuthor = a }
-                if resolvedLang.isEmpty {
-                    resolvedLang = fm.lang ?? PlainTextBookStructurer.detectDocumentLanguage(fm.body)
-                }
-                if resolvedSplitLevel == nil {
-                    let hasH1 = fm.body.range(of: #"(?m)^#\s+"#, options: .regularExpression) != nil
-                    let hasH2 = fm.body.range(of: #"(?m)^##\s+"#, options: .regularExpression) != nil
-                    if hasH1 || hasH2 {
-                        resolvedSplitLevel = (hasH1 && hasH2) ? 2 : 1
+                var bodyText = decoded.text
+                if options.outputFormat == .epub {
+                    let fm = PlainTextBookStructurer.parseYAMLFrontmatter(decoded.text)
+                    if let t = fm.title, (displayTitleOverride ?? "").isEmpty { resolvedTitle = t }
+                    if let a = fm.author, (authorOverride ?? "").isEmpty { resolvedAuthor = a }
+                    if resolvedLang.isEmpty {
+                        resolvedLang = fm.lang ?? PlainTextBookStructurer.detectDocumentLanguage(fm.body)
+                    }
+                    bodyText = fm.body
+                    if options.epubAutoDetectChapters {
+                        let promoted = PlainTextBookStructurer.promoteMarkdownHeadingsIfNeeded(
+                            bodyText,
+                            rulePreset: options.epubChapterRule,
+                            customRegex: options.epubCustomChapterRegex,
+                            excludedLineIndices: excluded
+                        )
+                        bodyText = promoted.markdown
+                        if resolvedSplitLevel == nil { resolvedSplitLevel = promoted.splitLevel }
                     }
                 }
+                if decoded.encodingName != "UTF-8" || (options.outputFormat == .epub && options.epubAutoDetectChapters) {
+                    let utf8MD = tempDir.appendingPathComponent("normalized.md")
+                    try bodyText.write(to: utf8MD, atomically: true, encoding: .utf8)
+                    effectiveInputURL = utf8MD
+                    inputFormatOverride = "markdown"
+                }
             }
-        } else if (ext == "html" || ext == "htm") && options.htmlExtractArticle {
+        } else if (ext == "docx" || ext == "doc" || ext == "rtf" || ext == "rtfd" || ext == "html" || ext == "htm"),
+                  options.outputFormat == .epub,
+                  options.epubAutoDetectChapters,
+                  pandocPath != nil {
+            let extractedMD = try await extractToMarkdownForPipeline(
+                inputURL: inputURL,
+                ext: ext,
+                tempDir: tempDir,
+                pandocPath: pandocPath,
+                textutilPath: textutilPath,
+                options: options
+            )
+            let promoted = PlainTextBookStructurer.promoteMarkdownHeadingsIfNeeded(
+                extractedMD,
+                rulePreset: options.epubChapterRule,
+                customRegex: options.epubCustomChapterRegex,
+                excludedLineIndices: excluded
+            )
+            let structuredURL = tempDir.appendingPathComponent("structured_epub.md")
+            try promoted.markdown.write(to: structuredURL, atomically: true, encoding: .utf8)
+            effectiveInputURL = structuredURL
+            inputFormatOverride = "markdown"
+            if resolvedLang.isEmpty { resolvedLang = promoted.detectedLanguage }
+            if resolvedSplitLevel == nil { resolvedSplitLevel = promoted.splitLevel }
+        } else if ext == "html" || ext == "htm" {
             if let decoded = try? TextEncodingDetector.readTextFile(at: inputURL) {
-                let articleHTML = DocumentMarkdownCleanup.extractMainArticleHTML(decoded.text)
-                let articleURL = tempDir.appendingPathComponent("article.html")
-                try articleHTML.write(to: articleURL, atomically: true, encoding: .utf8)
-                effectiveInputURL = articleURL
+                let text = options.htmlExtractArticle ? DocumentMarkdownCleanup.extractMainArticleHTML(decoded.text) : decoded.text
+                if options.htmlExtractArticle || decoded.encodingName != "UTF-8" {
+                    let articleURL = tempDir.appendingPathComponent("article.html")
+                    try text.write(to: articleURL, atomically: true, encoding: .utf8)
+                    effectiveInputURL = articleURL
+                }
+            }
+        } else if ext == "tex" {
+            if let decoded = try? TextEncodingDetector.readTextFile(at: inputURL), decoded.encodingName != "UTF-8" {
+                let utf8Tex = tempDir.appendingPathComponent("normalized.tex")
+                try decoded.text.write(to: utf8Tex, atomically: true, encoding: .utf8)
+                effectiveInputURL = utf8Tex
             }
         }
         if options.outputFormat == .epub && resolvedLang.isEmpty {
@@ -2741,14 +3032,16 @@ public final class DocumentConverterService {
             return PlainTextBookStructurer.optimizeCoverImage(at: coverSrc, into: dest)
         }()
 
-        let referenceDocURL: URL? = {
-            guard options.outputFormat == .docx, let pandocPath else { return nil }
-            return DocumentDocxTemplateBuilder.prepareReferenceDocx(
+        let referenceDocURL: URL?
+        if options.outputFormat == .docx, let pandocPath {
+            referenceDocURL = await DocumentDocxTemplateBuilder.prepareReferenceDocxAsync(
                 pandocPath: pandocPath,
                 preset: options.stylePreset,
                 fontSizePt: options.fontSizePt
             )
-        }()
+        } else {
+            referenceDocURL = nil
+        }
 
         let mediaExtractDir: URL? = {
             guard options.extractMedia, (options.outputFormat == .md || options.outputFormat == .html) else {
@@ -2760,10 +3053,11 @@ public final class DocumentConverterService {
         switch route {
         case .pandoc:
             guard let pandocPath else { throw DocumentConverterError.toolMissing("pandoc") }
+            let effectiveFormat = inputFormatOverride
             let args = Self.buildPandocArguments(
                 inputURL: effectiveInputURL,
                 outputURL: outputURL,
-                inputFormatOverride: inputFormatOverride,
+                inputFormatOverride: effectiveFormat,
                 options: options,
                 cssURL: (options.outputFormat == .html || options.outputFormat == .epub) ? cssURL : nil,
                 mediaExtractDir: mediaExtractDir,
@@ -2772,7 +3066,8 @@ public final class DocumentConverterService {
                 languageCode: resolvedLang.isEmpty ? nil : resolvedLang,
                 epubSplitLevel: resolvedSplitLevel,
                 coverImageOverride: optimizedCoverURL,
-                referenceDocURL: referenceDocURL
+                referenceDocURL: referenceDocURL,
+                resourceSearchPaths: resourcePaths
             )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
             if options.outputFormat == .md
@@ -2791,16 +3086,26 @@ public final class DocumentConverterService {
         case .textutilThenPandoc:
             guard let textutilPath else { throw DocumentConverterError.toolMissing("textutil") }
             guard let pandocPath else { throw DocumentConverterError.toolMissing("pandoc") }
-            let interimHTML = tempDir.appendingPathComponent("interim.html")
-            try await runProcess(
-                executable: textutilPath,
-                arguments: ["-convert", "html", "-output", interimHTML.path, effectiveInputURL.path],
-                toolName: "textutil"
-            )
+            let usePreStructured = (inputFormatOverride == "markdown" && effectiveInputURL != inputURL)
+            let pandocInput: URL
+            let pandocFormat: String
+            if usePreStructured {
+                pandocInput = effectiveInputURL
+                pandocFormat = "markdown"
+            } else {
+                let interimHTML = tempDir.appendingPathComponent("interim.html")
+                try await runProcess(
+                    executable: textutilPath,
+                    arguments: ["-convert", "html", "-output", interimHTML.path, effectiveInputURL.path],
+                    toolName: "textutil"
+                )
+                pandocInput = interimHTML
+                pandocFormat = "html"
+            }
             let args = Self.buildPandocArguments(
-                inputURL: interimHTML,
+                inputURL: pandocInput,
                 outputURL: outputURL,
-                inputFormatOverride: "html",
+                inputFormatOverride: pandocFormat,
                 options: options,
                 cssURL: (options.outputFormat == .html || options.outputFormat == .epub) ? cssURL : nil,
                 mediaExtractDir: mediaExtractDir,
@@ -2810,7 +3115,8 @@ public final class DocumentConverterService {
                 languageCode: resolvedLang.isEmpty ? nil : resolvedLang,
                 epubSplitLevel: resolvedSplitLevel,
                 coverImageOverride: optimizedCoverURL,
-                referenceDocURL: referenceDocURL
+                referenceDocURL: referenceDocURL,
+                resourceSearchPaths: resourcePaths
             )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
             if options.outputFormat == .md
@@ -2822,7 +3128,7 @@ public final class DocumentConverterService {
 
         case .nativeMarkdown:
             let mdText = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
-            if options.outputFormat == .txt {
+            if options.outputFormat == .txt || options.outputFormat == .md {
                 try mdText.write(to: outputURL, atomically: true, encoding: .utf8)
             } else {
                 let fragment = Self.fallbackMarkdownToHTML(mdText, title: resolvedTitle)
@@ -2843,33 +3149,40 @@ public final class DocumentConverterService {
         case .typstPDF:
             guard let pandocPath else { throw DocumentConverterError.toolMissing("pandoc") }
             guard let typstPath else { throw DocumentConverterError.toolMissing("typst") }
+            let tempTypstMedia = tempDir.appendingPathComponent("typst_media", isDirectory: true)
             let args = Self.buildPandocArguments(
                 inputURL: effectiveInputURL,
                 outputURL: outputURL,
+                inputFormatOverride: inputFormatOverride,
                 options: options,
-                typstPath: typstPath
+                mediaExtractDir: tempTypstMedia,
+                typstPath: typstPath,
+                resourceSearchPaths: resourcePaths
             )
             try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
 
         case .webKitPDF:
             let tempHTML = tempDir.appendingPathComponent("print.html")
             let tempMediaDir = tempDir.appendingPathComponent("media", isDirectory: true)
+            let baseDir = originalInputURL.deletingLastPathComponent()
+            let baseTag = "<base href=\"\(Self.escapeHTML(baseDir.absoluteString))\">"
             if ext == "html" || ext == "htm" {
                 let rawHTML = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
                 let styled: String
                 if rawHTML.lowercased().contains("<html") {
                     styled = rawHTML.replacingOccurrences(
                         of: "</head>",
-                        with: "<style>\n\(css)\n</style>\n</head>",
+                        with: "\(baseTag)\n<style>\n\(css)\n</style>\n</head>",
                         options: .caseInsensitive
                     )
                 } else {
                     styled = Self.wrapHTMLDocument(bodyHTML: rawHTML, title: resolvedTitle, css: css)
+                        .replacingOccurrences(of: "</head>", with: "\(baseTag)\n</head>", options: .caseInsensitive)
                 }
                 try styled.write(to: tempHTML, atomically: true, encoding: .utf8)
                 try await Self.renderHTMLFileToPDF(
                     htmlFileURL: tempHTML,
-                    readAccessURL: originalInputURL.deletingLastPathComponent(),
+                    readAccessURL: baseDir,
                     outputURL: outputURL,
                     options: options,
                     documentTitle: resolvedTitle
@@ -2881,9 +3194,11 @@ public final class DocumentConverterService {
                 let args = Self.buildPandocArguments(
                     inputURL: effectiveInputURL,
                     outputURL: tempHTML,
+                    inputFormatOverride: inputFormatOverride,
                     options: htmlOpts,
                     cssURL: cssURL,
-                    mediaExtractDir: tempMediaDir
+                    mediaExtractDir: tempMediaDir,
+                    resourceSearchPaths: resourcePaths
                 )
                 try await runProcess(executable: pandocPath, arguments: args, toolName: "pandoc")
                 try await Self.renderHTMLFileToPDF(
@@ -2895,17 +3210,13 @@ public final class DocumentConverterService {
                 )
             } else if ext == "md" || ext == "markdown" || ext == "txt" {
                 let raw = try TextEncodingDetector.readTextFile(at: effectiveInputURL).text
-                let fragment: String
-                if ext == "txt" {
-                    fragment = "<pre style=\"white-space: pre-wrap; border: none; background: transparent; padding: 0;\">\(Self.escapeHTML(raw))</pre>"
-                } else {
-                    fragment = Self.fallbackMarkdownToHTML(raw, title: resolvedTitle)
-                }
+                let fragment = Self.fallbackMarkdownToHTML(raw, title: resolvedTitle)
                 let doc = Self.wrapHTMLDocument(bodyHTML: fragment, title: resolvedTitle, css: css)
+                    .replacingOccurrences(of: "</head>", with: "\(baseTag)\n</head>", options: .caseInsensitive)
                 try doc.write(to: tempHTML, atomically: true, encoding: .utf8)
                 try await Self.renderHTMLFileToPDF(
                     htmlFileURL: tempHTML,
-                    readAccessURL: tempDir,
+                    readAccessURL: baseDir,
                     outputURL: outputURL,
                     options: options,
                     documentTitle: resolvedTitle
@@ -2951,8 +3262,9 @@ public final class DocumentConverterService {
         proc.environment = env
 
         let stderrPipe = Pipe()
+        let stdoutPipe = Pipe()
         proc.standardError = stderrPipe
-        proc.standardOutput = Pipe()
+        proc.standardOutput = stdoutPipe
         self.activeProcess = proc
 
         defer {
@@ -2961,15 +3273,44 @@ public final class DocumentConverterService {
             }
         }
 
+        final class PipeAccumulator: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func append(_ chunk: Data) {
+                lock.withLock {
+                    data.append(chunk)
+                    if data.count > 16_384 {
+                        data.removeFirst(data.count - 8_192)
+                    }
+                }
+            }
+            func string() -> String {
+                lock.withLock { String(decoding: data, as: UTF8.self) }
+            }
+        }
+
+        let errAcc = PipeAccumulator()
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            _ = handle.availableData
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if !chunk.isEmpty { errAcc.append(chunk) }
+        }
+
         let exitResult: (Int32, String) = try await withCheckedThrowingContinuation { cont in
             proc.terminationHandler = { finished in
-                let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                let errStr = String(data: errData, encoding: .utf8) ?? ""
-                cont.resume(returning: (finished.terminationStatus, errStr))
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                let remainingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                if !remainingErr.isEmpty { errAcc.append(remainingErr) }
+                cont.resume(returning: (finished.terminationStatus, errAcc.string()))
             }
             do {
                 try proc.run()
             } catch {
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
                 cont.resume(throwing: error)
             }
         }

@@ -334,6 +334,7 @@
             <option value="mlx">本地 MLX</option>
             <option value="openai_compat">云端 AI (BYOK)</option>
           </select>
+          <select id="subTrModel" class="hidden"></select>
           <select id="subTrPersona" title="AI 翻译人设">
             <option value="subtitle" selected>人设: 影视字幕</option>
             <option value="general">人设: 通用自然</option>
@@ -448,6 +449,25 @@
       return `${(bytes / 1024).toFixed(1)} KB`;
     }
 
+    async function copyTextToClipboard(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(ta);
+      }
+    }
+
     // Tabs
     const tabBtnOcr = document.getElementById('tabBtnOcr');
     const tabBtnSub = document.getElementById('tabBtnSub');
@@ -511,6 +531,7 @@
     const subTrMode = document.getElementById('subTrMode');
     const subTrLang = document.getElementById('subTrLang');
     const subTrEngine = document.getElementById('subTrEngine');
+    const subTrModel = document.getElementById('subTrModel');
     const subTrPersona = document.getElementById('subTrPersona');
     const subJobPanel = document.getElementById('subJobPanel');
     const subJobTitle = document.getElementById('subJobTitle');
@@ -537,12 +558,17 @@
     let selectedFiles = [];
     let currentJobId = null;
     let pollTimer = null;
+    let pollErrorCount = 0;
     let selectedSubFiles = [];
     let currentSubJobId = null;
     let subPollTimer = null;
+    let subPollErrorCount = 0;
 
     ocrTrEngine.addEventListener('change', () => {
       ocrTrModel.classList.toggle('hidden', ocrTrEngine.value !== 'mlx');
+    });
+    subTrEngine.addEventListener('change', () => {
+      subTrModel.classList.toggle('hidden', subTrEngine.value !== 'mlx');
     });
     trEngineSelect.addEventListener('change', () => {
       trModelSelect.classList.toggle('hidden', trEngineSelect.value !== 'mlx');
@@ -569,6 +595,7 @@
           const trOptions = trModels.map(x => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.display_name)} (${x.size_mb} MB)</option>`).join('') ||
             '<option value="mlx-community/HY-MT1.5-1.8B-4bit">HY-MT1.5-1.8B-4bit</option>';
           ocrTrModel.innerHTML = trOptions;
+          subTrModel.innerHTML = trOptions;
           trModelSelect.innerHTML = trOptions;
         }
         if (sRes.ok) {
@@ -658,6 +685,7 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || '上传失败');
         currentJobId = data.job_id;
+        pollErrorCount = 0;
         pollJob();
       } catch (err) {
         jobTitle.textContent = '启动失败: ' + err.message;
@@ -670,7 +698,7 @@
       if (currentJobId) await fetch(`/api/batch/${currentJobId}/cancel`, { method: 'POST' });
     });
     copyPreviewBtn.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(previewText.textContent || '');
+      await copyTextToClipboard(previewText.textContent || '');
       copyPreviewBtn.textContent = '✓ 已复制';
       setTimeout(() => copyPreviewBtn.textContent = '复制文本', 1200);
     });
@@ -680,8 +708,20 @@
       if (!currentJobId) return;
       try {
         const res = await fetch(`/api/batch/${currentJobId}`);
+        if (res.status === 401) {
+          location.reload();
+          return;
+        }
+        if (res.status === 404) {
+          jobTitle.textContent = '任务已失效（后端可能已重启）';
+          startBtn.disabled = false;
+          cancelBtn.classList.add('hidden');
+          currentJobId = null;
+          return;
+        }
         const job = await res.json();
         if (!res.ok) throw new Error(job.detail || '任务状态查询失败');
+        pollErrorCount = 0;
 
         const pct = Math.max(2, Number(job.overall_percent || 0));
         progressFill.style.width = `${pct}%`;
@@ -734,6 +774,13 @@
           }
         }
       } catch (e) {
+        pollErrorCount += 1;
+        if (pollErrorCount >= 6) {
+          jobTitle.textContent = '轮询失败次数过多，已停止：' + (e.message || '网络异常');
+          startBtn.disabled = false;
+          cancelBtn.classList.add('hidden');
+          return;
+        }
         pollTimer = setTimeout(pollJob, 1200);
       }
     }
@@ -783,6 +830,7 @@
         translate_mode: trModeVal,
         translate_target_lang: subTrLang.value || 'zh-Hans',
         translate_engine: subTrEngine.value || 'google',
+        translate_model: subTrModel.value || 'mlx-community/HY-MT1.5-1.8B-4bit',
         translate_persona: subTrPersona.value || 'subtitle'
       });
       const promptVal = (subPromptInput.value || '').trim();
@@ -801,6 +849,7 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || '上传失败');
         currentSubJobId = data.job_id;
+        subPollErrorCount = 0;
         pollSubJob();
       } catch (err) {
         subJobTitle.textContent = '启动失败: ' + err.message;
@@ -813,7 +862,7 @@
       if (currentSubJobId) await fetch(`/api/subtitles/${currentSubJobId}/cancel`, { method: 'POST' });
     });
     subCopyPreviewBtn.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(subPreviewText.textContent || '');
+      await copyTextToClipboard(subPreviewText.textContent || '');
       subCopyPreviewBtn.textContent = '✓ 已复制';
       setTimeout(() => subCopyPreviewBtn.textContent = '复制字幕', 1200);
     });
@@ -823,8 +872,20 @@
       if (!currentSubJobId) return;
       try {
         const res = await fetch(`/api/subtitles/${currentSubJobId}`);
+        if (res.status === 401) {
+          location.reload();
+          return;
+        }
+        if (res.status === 404) {
+          subJobTitle.textContent = '字幕任务已失效（后端可能已重启）';
+          subStartBtn.disabled = false;
+          subCancelBtn.classList.add('hidden');
+          currentSubJobId = null;
+          return;
+        }
         const job = await res.json();
         if (!res.ok) throw new Error(job.detail || '字幕状态查询失败');
+        subPollErrorCount = 0;
 
         const pct = Math.max(2, Number(job.overall_percent || 0));
         subProgressFill.style.width = `${pct}%`;
@@ -868,6 +929,13 @@
           }
         }
       } catch (e) {
+        subPollErrorCount += 1;
+        if (subPollErrorCount >= 6) {
+          subJobTitle.textContent = '字幕轮询失败次数过多，已停止：' + (e.message || '网络异常');
+          subStartBtn.disabled = false;
+          subCancelBtn.classList.add('hidden');
+          return;
+        }
         subPollTimer = setTimeout(pollSubJob, 1200);
       }
     }
@@ -905,7 +973,7 @@
     });
 
     trCopyBtn.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(trOutputText.value || '');
+      await copyTextToClipboard(trOutputText.value || '');
       trCopyBtn.textContent = '✓ 已复制';
       setTimeout(() => trCopyBtn.textContent = '复制译文', 1200);
     });

@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 /// Pure, unit-testable coordinate math for the T=0 frozen screen capture overlay.
@@ -68,10 +68,12 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
     }
 
     public func captureInteractive(excludeOwnApp: Bool) async throws -> CapturedImage? {
+        await FrozenCaptureOverlayCoordinator.shared.cancelActiveIfNeeded()
         let snapshots = try await Self.captureAllDisplays(excludeOwnApp: excludeOwnApp)
         guard !snapshots.isEmpty else {
             throw ScreenCaptureError.launchFailed(L10n.now("未能获取屏幕画面", "No display image was available"))
         }
+        guard !Task.isCancelled else { return nil }
 
         let lang = L10n.currentLanguage
         let selection: FrozenCropOutcome? = await FrozenCaptureOverlayCoordinator.shared.present(
@@ -140,9 +142,13 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
             jobs.append((DisplayJob(displayID: meta.displayID, frame: meta.frame, width: width, height: height), scDisplay))
         }
 
-        var results: [DisplaySnapshot] = []
-        results.reserveCapacity(jobs.count)
-        for entry in jobs {
+        struct CaptureRequest: @unchecked Sendable {
+            let index: Int
+            let frame: CGRect
+            let filter: SCContentFilter
+            let config: SCStreamConfiguration
+        }
+        let requests: [CaptureRequest] = jobs.enumerated().map { index, entry in
             let filter = SCContentFilter(
                 display: entry.display,
                 excludingApplications: ownApps,
@@ -154,11 +160,24 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
             config.showsCursor = false
             config.capturesAudio = false
             config.pixelFormat = kCVPixelFormatType_32BGRA
-            if let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
-                results.append(DisplaySnapshot(frame: entry.job.frame, image: cg))
+            return CaptureRequest(index: index, frame: entry.job.frame, filter: filter, config: config)
+        }
+
+        var orderedResults = Array<DisplaySnapshot?>(repeating: nil, count: requests.count)
+        await withTaskGroup(of: (Int, DisplaySnapshot?).self) { group in
+            for req in requests {
+                group.addTask {
+                    guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: req.filter, configuration: req.config) else {
+                        return (req.index, nil)
+                    }
+                    return (req.index, DisplaySnapshot(frame: req.frame, image: cg))
+                }
+            }
+            for await (idx, snap) in group {
+                orderedResults[idx] = snap
             }
         }
-        return results
+        return orderedResults.compactMap { $0 }
     }
 
     private static func saveTemporaryPNG(_ cgImage: CGImage) throws -> URL {
@@ -192,52 +211,82 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
         private var panels: [FrozenCaptureOverlayPanel] = []
         private var continuation: CheckedContinuation<FrozenCropOutcome?, Never>?
         private var keyMonitor: Any?
+        private var globalKeyMonitor: Any?
         private var cursorPushed = false
+
+        func cancelActiveIfNeeded() {
+            finish(with: nil)
+        }
 
         func present(snapshots: [DisplaySnapshot], lang: AppLanguage) async -> FrozenCropOutcome? {
             // Cancel any stale session cleanly before starting a new one.
             finish(with: nil)
 
-            return await withCheckedContinuation { (cont: CheckedContinuation<FrozenCropOutcome?, Never>) in
-                self.continuation = cont
-
-                NSCursor.crosshair.push()
-                self.cursorPushed = true
-
-                for snap in snapshots {
-                    let panel = FrozenCaptureOverlayPanel(
-                        frame: snap.frame,
-                        image: snap.image,
-                        lang: lang,
-                        onCommit: { [weak self] cropped in
-                            self?.finish(with: FrozenCropOutcome(cgImage: cropped))
-                        },
-                        onCancel: { [weak self] in
-                            self?.finish(with: nil)
-                        }
-                    )
-                    self.panels.append(panel)
-                    panel.orderFrontRegardless()
-                }
-
-                let mouseLoc = NSEvent.mouseLocation
-                if let active = self.panels.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? self.panels.first {
-                    active.makeKey()
-                }
-
-                self.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-                    guard let self else { return event }
-                    if event.type == .keyDown, event.keyCode == 53 {
-                        self.finish(with: nil)
-                        return nil
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<FrozenCropOutcome?, Never>) in
+                    guard !Task.isCancelled else {
+                        cont.resume(returning: nil)
+                        return
                     }
-                    if event.keyCode == 49 { // Space bar moves the active selection rect
-                        for panel in self.panels {
-                            panel.canvasView.setSpaceHeld(event.type == .keyDown)
-                        }
-                        return nil
+                    self.continuation = cont
+
+                    NSCursor.crosshair.push()
+                    self.cursorPushed = true
+
+                    for snap in snapshots {
+                        let panel = FrozenCaptureOverlayPanel(
+                            frame: snap.frame,
+                            image: snap.image,
+                            lang: lang,
+                            onCommit: { [weak self] cropped in
+                                self?.finish(with: FrozenCropOutcome(cgImage: cropped))
+                            },
+                            onCancel: { [weak self] in
+                                self?.finish(with: nil)
+                            }
+                        )
+                        self.panels.append(panel)
+                        panel.orderFrontRegardless()
                     }
-                    return event
+
+                    let mouseLoc = NSEvent.mouseLocation
+                    if let active = self.panels.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? self.panels.first {
+                        active.makeKey()
+                    }
+
+                    self.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                        guard let self else { return event }
+                        if event.type == .keyDown, event.keyCode == 53 {
+                            self.finish(with: nil)
+                            return nil
+                        }
+                        if event.keyCode == 49 { // Space bar moves the active selection rect
+                            for panel in self.panels {
+                                panel.canvasView.setSpaceHeld(event.type == .keyDown)
+                            }
+                            return nil
+                        }
+                        return event
+                    }
+                    self.globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                        guard event.keyCode == 53 || event.keyCode == 49 else { return }
+                        let isKeyDown = event.type == .keyDown
+                        let code = event.keyCode
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.panels.isEmpty else { return }
+                            if code == 53, isKeyDown {
+                                self.finish(with: nil)
+                            } else if code == 49 {
+                                for panel in self.panels {
+                                    panel.canvasView.setSpaceHeld(isKeyDown)
+                                }
+                            }
+                        }
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.finish(with: nil)
                 }
             }
         }
@@ -246,6 +295,10 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
             if let keyMonitor {
                 NSEvent.removeMonitor(keyMonitor)
                 self.keyMonitor = nil
+            }
+            if let globalKeyMonitor {
+                NSEvent.removeMonitor(globalKeyMonitor)
+                self.globalKeyMonitor = nil
             }
             if cursorPushed {
                 NSCursor.pop()
@@ -513,6 +566,12 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
             refreshOverlay()
         }
 
+        override func mouseExited(with event: NSEvent) {
+            guard !isDragging else { return }
+            hoverPoint = nil
+            refreshOverlay()
+        }
+
         override func mouseDown(with event: NSEvent) {
             guard !finished else { return }
             let pt = convert(event.locationInWindow, from: nil)
@@ -542,8 +601,6 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
         override func mouseUp(with event: NSEvent) {
             guard !finished, isDragging else { return }
             isDragging = false
-            finished = true
-            refreshOverlay()
 
             let pixelRect = FrozenCaptureGeometry.cropRectInPixels(
                 localSelection: selectionRect,
@@ -551,9 +608,18 @@ public struct FrozenScreenCaptureProvider: ScreenCaptureProviding {
                 imageWidth: frozenImage.width,
                 imageHeight: frozenImage.height
             )
+            // Ignore accidental tiny clicks so users can immediately drag again instead of aborting.
             guard selectionRect.width >= 4, selectionRect.height >= 4,
-                  pixelRect.width >= 4, pixelRect.height >= 4,
-                  let cropped = frozenImage.cropping(to: pixelRect) else {
+                  pixelRect.width >= 4, pixelRect.height >= 4 else {
+                dragStart = nil
+                selectionRect = .zero
+                refreshOverlay()
+                return
+            }
+
+            finished = true
+            refreshOverlay()
+            guard let cropped = frozenImage.cropping(to: pixelRect) else {
                 onCancel()
                 return
             }

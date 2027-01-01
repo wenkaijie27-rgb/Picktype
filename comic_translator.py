@@ -1856,7 +1856,7 @@ def prepare_comic_translation_payload(
                 model_tag = (api_model or "").strip()
                 for b, (tr, _) in zip(blocks, page_res):
                     _cache_put(
-                        _build_cache_key(engine, model_tag, target_lang, persona or "comic", eff_glossary, b["text"]),
+                        _build_cache_key(engine, model_tag, target_lang, "auto", persona or "comic", eff_glossary, b["text"]),
                         tr,
                         use_tm=True,
                     )

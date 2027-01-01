@@ -6,6 +6,10 @@ import Observation
 public final class AppSettings {
     private enum Keys {
         static let ocrBasePath = "localocr.ocrBasePath"
+        static let primaryModelsRootPath = "localocr.primaryModelsRootPath"
+        static let primaryModelsRootBookmark = "localocr.primaryModelsRootBookmark"
+        static let extraModelRootPaths = "localocr.extraModelRootPaths"
+        static let extraModelRootBookmarks = "localocr.extraModelRootBookmarks"
         static let routingMode = "localocr.routingMode"
         static let freezeScreenOnCapture = "localocr.freezeScreenOnCapture"
         static let mlxIdleTimeoutMinutes = "localocr.mlxIdleTimeoutMinutes"
@@ -190,6 +194,70 @@ public final class AppSettings {
 
     public var ocrBasePath: String {
         didSet { defaults.set(ocrBasePath, forKey: Keys.ocrBasePath); notifySettingChanged("ocrBasePath") }
+    }
+
+    /// Optional custom primary model library root (e.g. on an external drive).
+    /// Empty string falls back to `<ocrBasePath>/models`.
+    public var primaryModelsRootPath: String {
+        didSet { defaults.set(primaryModelsRootPath, forKey: Keys.primaryModelsRootPath); notifySettingChanged("primaryModelsRootPath") }
+    }
+
+    public var primaryModelsRootBookmark: Data? {
+        didSet {
+            if let data = primaryModelsRootBookmark {
+                defaults.set(data, forKey: Keys.primaryModelsRootBookmark)
+            } else {
+                defaults.removeObject(forKey: Keys.primaryModelsRootBookmark)
+            }
+        }
+    }
+
+    /// Additional model search roots (internal + external drives scanned seamlessly together).
+    public var extraModelRootPaths: [String] {
+        didSet { defaults.set(extraModelRootPaths, forKey: Keys.extraModelRootPaths); notifySettingChanged("extraModelRootPaths") }
+    }
+
+    public var extraModelRootBookmarks: [String: Data] {
+        didSet {
+            if extraModelRootBookmarks.isEmpty {
+                defaults.removeObject(forKey: Keys.extraModelRootBookmarks)
+            } else {
+                defaults.set(extraModelRootBookmarks, forKey: Keys.extraModelRootBookmarks)
+            }
+        }
+    }
+
+    public func setPrimaryModelsRoot(_ url: URL?) {
+        guard let url else {
+            primaryModelsRootPath = ""
+            primaryModelsRootBookmark = nil
+            return
+        }
+        let expanded = URL(fileURLWithPath: (url.path as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        primaryModelsRootPath = expanded.path
+        primaryModelsRootBookmark = ModelStorageVault.createBookmark(for: expanded)
+    }
+
+    public func addExtraModelRoot(_ url: URL) {
+        let expanded = URL(fileURLWithPath: (url.path as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        let path = expanded.path
+        guard !extraModelRootPaths.contains(where: {
+            URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.path.lowercased() == path.lowercased()
+        }) else {
+            return
+        }
+        extraModelRootPaths.append(path)
+        if let bm = ModelStorageVault.createBookmark(for: expanded) {
+            extraModelRootBookmarks[path] = bm
+        }
+    }
+
+    public func removeExtraModelRoot(_ path: String) {
+        let norm = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path.lowercased()
+        extraModelRootPaths.removeAll {
+            URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.path.lowercased() == norm
+        }
+        extraModelRootBookmarks.removeValue(forKey: path)
     }
 
     public var routingMode: RoutingMode {
@@ -1021,7 +1089,16 @@ public final class AppSettings {
     }
 
     public var modelsDirectoryURL: URL {
-        URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
+        let trimmed = primaryModelsRootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            if let data = primaryModelsRootBookmark,
+               let (resolved, _) = ModelStorageVault.resolveBookmark(data),
+               FileManager.default.fileExists(atPath: resolved.path) {
+                return resolved.standardizedFileURL
+            }
+            return URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
     }
 
@@ -1036,6 +1113,54 @@ public final class AppSettings {
     public var whisperModelsDirectoryURL: URL {
         URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
+    }
+
+    /// Ordered, deduplicated model storage roots: primary vault first, then user-added extra roots,
+    /// then the default `<ocrBasePath>/models` folder if it exists separately.
+    public var allModelSearchRoots: [URL] {
+        let fm = FileManager.default
+        var roots: [URL] = []
+        var seen = Set<String>()
+        func add(_ url: URL) {
+            let expanded = URL(fileURLWithPath: (url.path as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+            let key = expanded.path.lowercased()
+            guard seen.insert(key).inserted else { return }
+            roots.append(expanded)
+        }
+        add(modelsDirectoryURL)
+        for raw in extraModelRootPaths {
+            if let data = extraModelRootBookmarks[raw],
+               let (resolved, _) = ModelStorageVault.resolveBookmark(data),
+               fm.fileExists(atPath: resolved.path) {
+                add(resolved)
+            } else {
+                add(URL(fileURLWithPath: (raw as NSString).expandingTildeInPath, isDirectory: true))
+            }
+        }
+        let defaultModels = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+        if fm.fileExists(atPath: defaultModels.path) {
+            add(defaultModels)
+        }
+        return roots
+    }
+
+    /// Ordered speech model roots covering both `transcribeBasePath/models` and any external model roots.
+    public var allSpeechModelSearchRoots: [URL] {
+        var roots: [URL] = []
+        var seen = Set<String>()
+        func add(_ url: URL) {
+            let expanded = URL(fileURLWithPath: (url.path as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+            let key = expanded.path.lowercased()
+            guard seen.insert(key).inserted else { return }
+            roots.append(expanded)
+        }
+        add(whisperModelsDirectoryURL)
+        for modelRoot in allModelSearchRoots {
+            add(modelRoot.appendingPathComponent("speech", isDirectory: true))
+            add(modelRoot)
+        }
+        return roots
     }
 
     /// MLX idle-unload default by unified memory: small Macs give memory back sooner,
@@ -1060,6 +1185,10 @@ public final class AppSettings {
             ? legacyOCR.path
             : appSupportLocalOCR.appendingPathComponent("runtime", isDirectory: true).path
         self.ocrBasePath = defaults.string(forKey: Keys.ocrBasePath) ?? defaultOCRPath
+        self.primaryModelsRootPath = defaults.string(forKey: Keys.primaryModelsRootPath) ?? ""
+        self.primaryModelsRootBookmark = defaults.data(forKey: Keys.primaryModelsRootBookmark)
+        self.extraModelRootPaths = defaults.stringArray(forKey: Keys.extraModelRootPaths) ?? []
+        self.extraModelRootBookmarks = (defaults.dictionary(forKey: Keys.extraModelRootBookmarks) as? [String: Data]) ?? [:]
         if let rawRouting = defaults.string(forKey: Keys.routingMode),
            let mode = RoutingMode(rawValue: rawRouting) {
             self.routingMode = mode

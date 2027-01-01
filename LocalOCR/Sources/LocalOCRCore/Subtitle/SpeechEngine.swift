@@ -52,25 +52,31 @@ public enum SpeechModelKind {
     }
 
     /// Copies a downloaded snapshot (whose files are links into the download's blob store) into a plain folder.
+    /// Uses resolved path components so symlinked `models/` directories never slice paths incorrectly, and always
+    /// copies (APFS CoW) instead of moving so shared content-addressed blobs remain intact.
     public static func materialize(snapshot: URL, into dest: URL) throws {
         let fm = FileManager.default
+        let resolvedRoot = snapshot.resolvingSymlinksInPath().standardizedFileURL
         try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-        guard let walker = fm.enumerator(at: snapshot, includingPropertiesForKeys: [.isDirectoryKey], options: []) else { return }
-        let base = snapshot.standardizedFileURL.path
+        guard let walker = fm.enumerator(at: resolvedRoot, includingPropertiesForKeys: [.isDirectoryKey], options: []) else { return }
+        let baseCount = resolvedRoot.pathComponents.count
         for case let item as URL in walker {
-            let relative = String(item.standardizedFileURL.path.dropFirst(base.count + 1))
-            let target = dest.appendingPathComponent(relative)
+            let relComps = Array(item.standardizedFileURL.pathComponents.dropFirst(baseCount))
+            guard !relComps.isEmpty else { continue }
+            var target = dest
+            for comp in relComps { target.appendPathComponent(comp) }
             let real = item.resolvingSymlinksInPath()
             var isDir: ObjCBool = false
-            fm.fileExists(atPath: real.path, isDirectory: &isDir)
+            guard fm.fileExists(atPath: real.path, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
                 try fm.createDirectory(at: target, withIntermediateDirectories: true)
                 continue
             }
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if (try? fm.moveItem(at: real, to: target)) == nil {
-                try fm.copyItem(at: real, to: target)
+            if fm.fileExists(atPath: target.path) {
+                try fm.removeItem(at: target)
             }
+            try fm.copyItem(at: real, to: target)
         }
     }
 }

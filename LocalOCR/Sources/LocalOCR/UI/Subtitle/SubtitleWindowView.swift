@@ -11,6 +11,7 @@ struct SubtitleWindowView: View {
     let uiState: UIInteractionState
     let openSubtitleSettings: (() -> Void)?
     let openModels: (() -> Void)?
+    let openModelsForRole: ((ModelRole) -> Void)?
 
     init(
         settings: AppSettings,
@@ -18,7 +19,8 @@ struct SubtitleWindowView: View {
         lexiconStore: LexiconStore? = nil,
         uiState: UIInteractionState,
         openSubtitleSettings: (() -> Void)? = nil,
-        openModels: (() -> Void)? = nil
+        openModels: (() -> Void)? = nil,
+        openModelsForRole: ((ModelRole) -> Void)? = nil
     ) {
         self.settings = settings
         self.subtitleManager = subtitleManager
@@ -26,6 +28,7 @@ struct SubtitleWindowView: View {
         self.uiState = uiState
         self.openSubtitleSettings = openSubtitleSettings
         self.openModels = openModels
+        self.openModelsForRole = openModelsForRole
     }
 
     private var lang: AppLanguage { settings.appLanguage }
@@ -743,9 +746,21 @@ struct SubtitleWindowView: View {
                     } else {
                         uiState.focusSubtitleSection("subTranscribe")
                     }
-                case .subVAD, .subTranscribe:
+                case .subVAD:
+                    if let openModelsForRole {
+                        openModelsForRole(.voiceActivity)
+                    } else {
+                        uiState.focusSubtitleSection("subTranscribe")
+                    }
+                case .subTranscribe:
                     uiState.focusSubtitleSection("subTranscribe")
-                case .subLexiconPrompt, .subSpeakers, .subPhoneticFix, .subLLMProofread:
+                case .subPhoneticFix:
+                    if let openSubtitleSettings {
+                        openSubtitleSettings()
+                    } else {
+                        uiState.focusSubtitleSection("subLexicon")
+                    }
+                case .subLexiconPrompt, .subSpeakers, .subLLMProofread:
                     uiState.focusSubtitleSection("subLexicon")
                 case .subTranslate:
                     uiState.focusSubtitleSection("subTranslate")

@@ -12,6 +12,8 @@ public final class HotKeyRecorderState {
     private var hintPair: (zh: String, en: String)?
 
     private var keyMonitor: Any?
+    private var mouseMonitor: Any?
+    private weak var activeHotKeyManager: HotKeyManager?
 
     public init() {}
 
@@ -34,11 +36,21 @@ public final class HotKeyRecorderState {
         self.isError = false
     }
 
-    public func stopRecording(onCancel: (() -> Void)? = nil) {
+    private func removeMonitorsAndResume() {
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+        if let mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+            self.mouseMonitor = nil
+        }
+        activeHotKeyManager?.resumeCarbonHotKeys()
+        activeHotKeyManager = nil
+    }
+
+    public func stopRecording(onCancel: (() -> Void)? = nil) {
+        removeMonitorsAndResume()
         if isRecording {
             isRecording = false
             onCancel?()
@@ -93,12 +105,17 @@ public final class HotKeyRecorderState {
 
         clearHint()
         onBeforeRecord()
-        if let action {
-            hotKeyManager.pauseActionForRecording(action)
-        } else {
-            hotKeyManager.pauseForRecording()
-        }
+        activeHotKeyManager = hotKeyManager
+        hotKeyManager.suspendCarbonHotKeys()
         isRecording = true
+
+        // Clicking outside cancels recording cleanly.
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.isRecording else { return event }
+            self.clearHint()
+            self.stopRecording(onCancel: onCancel)
+            return event
+        }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isRecording else { return event }
@@ -120,10 +137,7 @@ public final class HotKeyRecorderState {
                 return nil
             }
 
-            if let monitor = self.keyMonitor {
-                NSEvent.removeMonitor(monitor)
-                self.keyMonitor = nil
-            }
+            self.removeMonitorsAndResume()
             self.isRecording = false
 
             let registered = onCaptured(binding)

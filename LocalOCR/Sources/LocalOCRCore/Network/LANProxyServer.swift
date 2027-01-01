@@ -81,7 +81,16 @@ public final class LANProxyServer {
                 Task { @MainActor in
                     self?.mlxManager.touchActivity()
                 }
-                Self.bridgeConnection(incoming, accessCode: accessCode, queue: DispatchQueue(label: "localocr.lan.conn.\(UUID().uuidString)"))
+                Self.bridgeConnection(
+                    incoming,
+                    accessCode: accessCode,
+                    queue: DispatchQueue(label: "localocr.lan.conn.\(UUID().uuidString)"),
+                    onActivity: { [weak self] in
+                        Task { @MainActor in
+                            self?.mlxManager.touchActivity()
+                        }
+                    }
+                )
             }
 
             newListener.start(queue: queue)
@@ -149,7 +158,12 @@ public final class LANProxyServer {
         return settings.lanRequireAccessCode ? "\(listenURL)/?code=\(settings.lanAccessCode)" : listenURL
     }
 
-    private nonisolated static func bridgeConnection(_ client: NWConnection, accessCode: String?, queue: DispatchQueue) {
+    private nonisolated static func bridgeConnection(
+        _ client: NWConnection,
+        accessCode: String?,
+        queue: DispatchQueue,
+        onActivity: @escaping @Sendable () -> Void = {}
+    ) {
         let upstream = NWConnection(host: .ipv4(.loopback), port: 8765, using: .tcp)
 
         final class RelayState: @unchecked Sendable {
@@ -172,6 +186,22 @@ public final class LANProxyServer {
                 }
             }
 
+            var lastActivityAt: CFAbsoluteTime = 0
+
+            func recordActivity(_ onActivity: @Sendable () -> Void) {
+                let now = CFAbsoluteTimeGetCurrent()
+                var shouldNotify = false
+                lock.lock()
+                if now - lastActivityAt >= 15.0 {
+                    lastActivityAt = now
+                    shouldNotify = true
+                }
+                lock.unlock()
+                if shouldNotify {
+                    onActivity()
+                }
+            }
+
             func closeBoth(_ a: NWConnection, _ b: NWConnection) {
                 lock.lock()
                 if closed {
@@ -189,6 +219,7 @@ public final class LANProxyServer {
         @Sendable func pump(from src: NWConnection, to dst: NWConnection, isClientToUpstream: Bool) {
             src.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
                 if let data, !data.isEmpty {
+                    state.recordActivity(onActivity)
                     dst.send(content: data, completion: .contentProcessed { sendErr in
                         if sendErr != nil {
                             state.closeBoth(client, upstream)
@@ -219,7 +250,7 @@ public final class LANProxyServer {
         upstream.stateUpdateHandler = { upState in
             switch upState {
             case .ready:
-                let startPumps = {
+                let startPumps: @Sendable () -> Void = {
                     pump(from: client, to: upstream, isClientToUpstream: true)
                     pump(from: upstream, to: client, isClientToUpstream: false)
                 }

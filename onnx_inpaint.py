@@ -35,7 +35,13 @@ def _session(path: Path, compute_device: str = "auto"):
         units = "ALL"
     providers: list[Any] = ["CPUExecutionProvider"]
     if compute_device != "cpu" and units != "CPU_ONLY" and "CoreMLExecutionProvider" in ort.get_available_providers():
-        providers = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": units}), "CPUExecutionProvider"]
+        cache_dir = Path.home() / "Library" / "Caches" / "LocalOCR" / "ort-coreml-cache"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            ep_opts = {"ModelFormat": "MLProgram", "MLComputeUnits": units, "ModelCacheDirectory": str(cache_dir)}
+        except OSError:
+            ep_opts = {"ModelFormat": "MLProgram", "MLComputeUnits": units}
+        providers = [("CoreMLExecutionProvider", ep_opts), "CPUExecutionProvider"]
     try:
         return ort.InferenceSession(str(path), sess_options=opts, providers=providers)
     except Exception:
@@ -207,7 +213,7 @@ class OnnxInpainter:
         lo, hi = float(out.min()), float(out.max())
         if self.uint8 or hi > 1.5:
             pass
-        elif lo < -0.2:
+        elif conv.get("range") == "pm1" or lo < -0.2:
             out = (out + 1.0) * 127.5
         else:
             out = out * 255.0

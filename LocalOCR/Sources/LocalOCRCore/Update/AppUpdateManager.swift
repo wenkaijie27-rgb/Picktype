@@ -333,19 +333,22 @@ public final class AppUpdateManager {
                     .path
                 let ensureScript = EnvironmentSetupManager.makeEnsureSigningIdentityScript(keychainPath: keychainPath)
                 let ensureRes = try await Self.runTool(executable: "/bin/bash", arguments: ["-c", ensureScript])
-                if ensureRes.code == 0,
-                   let identityHash = EnvironmentSetupManager.extractIdentityHash(from: ensureRes.output) {
-                    let signScript = EnvironmentSetupManager.makeSignAppBundleScript(
-                        appBundlePath: stagedAppURL.path,
-                        identityHash: identityHash,
-                        keychainPath: keychainPath
-                    )
-                    let signRes = try await Self.runTool(executable: "/bin/bash", arguments: ["-c", signScript])
-                    if signRes.code != 0 {
-                        throw NSError(domain: "AppUpdate", code: 5, userInfo: [
-                            NSLocalizedDescriptionKey: L10n.t("新版应用本地持久重签失败，权限可能无法自动继承：\(signRes.output)", "Failed to re-sign staged update with persistent certificate: \(signRes.output)", settings.appLanguage),
-                        ])
-                    }
+                guard ensureRes.code == 0,
+                      let identityHash = EnvironmentSetupManager.extractIdentityHash(from: ensureRes.output) else {
+                    throw NSError(domain: "AppUpdate", code: 5, userInfo: [
+                        NSLocalizedDescriptionKey: L10n.t("未能准备本地持久签名证书，为避免更新后权限失效已停止自动安装：\(ensureRes.output)", "Failed to prepare persistent signing certificate; stopped automatic install to preserve permissions: \(ensureRes.output)", settings.appLanguage),
+                    ])
+                }
+                let signScript = EnvironmentSetupManager.makeSignAppBundleScript(
+                    appBundlePath: stagedAppURL.path,
+                    identityHash: identityHash,
+                    keychainPath: keychainPath
+                )
+                let signRes = try await Self.runTool(executable: "/bin/bash", arguments: ["-c", signScript])
+                if signRes.code != 0 {
+                    throw NSError(domain: "AppUpdate", code: 5, userInfo: [
+                        NSLocalizedDescriptionKey: L10n.t("新版应用本地持久重签失败，权限可能无法自动继承：\(signRes.output)", "Failed to re-sign staged update with persistent certificate: \(signRes.output)", settings.appLanguage),
+                    ])
                 }
 
                 self.state = .readyToRestart(release, stagedAppPath: stagedAppURL.path)
@@ -393,7 +396,8 @@ public final class AppUpdateManager {
             stagedAppPath: stagedAppPath,
             targetAppPath: targetAppPath,
             stagingDirPath: stageDir,
-            needsAdmin: needsAdmin
+            needsAdmin: needsAdmin,
+            relaunchUser: needsAdmin ? NSUserName() : nil
         )
 
         do {
@@ -401,32 +405,33 @@ public final class AppUpdateManager {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperScriptURL.path)
 
             if needsAdmin {
-                // Trigger admin prompt while app is still interactive; script pauses for PID exit right after copy or swaps directly.
-                let prepScript = Self.makeImmediateAdminSwapPreparation(
-                    stagedAppPath: stagedAppPath,
-                    targetAppPath: targetAppPath
-                )
-                let escaped = prepScript
+                // Launch the detached swap-and-relaunch script as admin; it waits for oldPID to exit before touching targetAppPath.
+                let escHelper = helperScriptURL.path.replacingOccurrences(of: "'", with: "'\"'\"'")
+                let shellCmd = "nohup /bin/bash '\(escHelper)' >/dev/null 2>&1 &"
+                let escaped = shellCmd
                     .replacingOccurrences(of: "\\", with: "\\\\")
                     .replacingOccurrences(of: "\"", with: "\\\"")
                 let appleScript = "do shell script \"\(escaped)\" with administrator privileges"
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
                 proc.arguments = ["-e", appleScript]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
                 try proc.run()
                 proc.waitUntilExit()
                 guard proc.terminationStatus == 0 else {
+                    try? fm.removeItem(at: helperScriptURL)
                     state = .failed(L10n.t("没有管理员权限，无法替换 \(release.assetName ?? "App")。", "Administrator permission is needed to replace \(release.assetName ?? "the app").", lang))
                     return
                 }
+            } else {
+                let launcher = Process()
+                launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
+                launcher.arguments = [helperScriptURL.path]
+                launcher.standardOutput = FileHandle.nullDevice
+                launcher.standardError = FileHandle.nullDevice
+                try launcher.run()
             }
-
-            let launcher = Process()
-            launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
-            launcher.arguments = [helperScriptURL.path]
-            launcher.standardOutput = FileHandle.nullDevice
-            launcher.standardError = FileHandle.nullDevice
-            try launcher.run()
 
             quitGuard?.markConfirmed()
             NSApp.terminate(nil)
@@ -579,6 +584,18 @@ public final class AppUpdateManager {
                (200...299).contains(http.statusCode) {
                 resolvedAssetURL = candidateURL
                 resolvedSize = max(0, http.expectedContentLength)
+            } else {
+                var rangeGet = URLRequest(url: candidateURL, timeoutInterval: 10)
+                rangeGet.httpMethod = "GET"
+                rangeGet.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+                rangeGet.setValue("Mozilla/5.0 Picktype-Updater", forHTTPHeaderField: "User-Agent")
+                if let (_, rangeResp) = try? await URLSession.shared.data(for: rangeGet),
+                   let http = rangeResp as? HTTPURLResponse,
+                   http.statusCode == 200 || http.statusCode == 206 {
+                    resolvedAssetURL = candidateURL
+                    resolvedSize = parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range"))
+                        ?? max(0, http.expectedContentLength)
+                }
             }
         }
 
@@ -594,6 +611,15 @@ public final class AppUpdateManager {
             assetSHA256: nil,
             checksumURL: resolvedAssetURL.flatMap { URL(string: $0.absoluteString + ".sha256") }
         )
+    }
+
+    /// Parses the total byte count from an HTTP `Content-Range` header (e.g. `"bytes 0-0/12345"` → `12345`).
+    public nonisolated static func parseContentRangeTotal(_ header: String?) -> Int64? {
+        guard let header else { return nil }
+        guard let slash = header.lastIndex(of: "/") else { return nil }
+        let raw = header[header.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw != "*", let total = Int64(raw), total >= 0 else { return nil }
+        return total
     }
 
     /// Accepts GitHub's "sha256:<hex>" digest format (or bare hex) and returns lowercase hex.
@@ -664,60 +690,41 @@ public final class AppUpdateManager {
         return nil
     }
 
-    private nonisolated static func makeImmediateAdminSwapPreparation(
+    nonisolated static func makeAtomicSwapAndRelaunchScript(
+        oldPID: Int32,
         stagedAppPath: String,
-        targetAppPath: String
+        targetAppPath: String,
+        stagingDirPath: String,
+        needsAdmin: Bool,
+        relaunchUser: String? = nil
     ) -> String {
         let escStaged = stagedAppPath.replacingOccurrences(of: "'", with: "'\"'\"'")
         let escTarget = targetAppPath.replacingOccurrences(of: "'", with: "'\"'\"'")
-        return """
-        set -euo pipefail
+        let escStageDir = stagingDirPath.replacingOccurrences(of: "'", with: "'\"'\"'")
+        let copyCmd = needsAdmin ? "/usr/bin/ditto '\(escStaged)' '\(escTarget)'" : "mv '\(escStaged)' '\(escTarget)'"
+        let relaunchCmd: String
+        if needsAdmin, let relaunchUser, !relaunchUser.isEmpty {
+            let escUser = relaunchUser.replacingOccurrences(of: "'", with: "'\"'\"'")
+            relaunchCmd = "/usr/bin/sudo -u '\(escUser)' /usr/bin/open -n '\(escTarget)'"
+        } else {
+            relaunchCmd = "/usr/bin/open -n '\(escTarget)'"
+        }
+        let swapBlock = """
         BACKUP='\(escTarget).localocr_old'
         rm -rf "$BACKUP"
         if [ -e '\(escTarget)' ]; then
           mv '\(escTarget)' "$BACKUP"
         fi
-        if /usr/bin/ditto '\(escStaged)' '\(escTarget)'; then
+        if \(copyCmd); then
           /usr/bin/xattr -cr '\(escTarget)' 2>/dev/null || true
           rm -rf "$BACKUP"
         else
           rm -rf '\(escTarget)'
           [ -e "$BACKUP" ] && mv "$BACKUP" '\(escTarget)'
+          \(relaunchCmd) || true
           exit 1
         fi
         """
-    }
-
-    private nonisolated static func makeAtomicSwapAndRelaunchScript(
-        oldPID: Int32,
-        stagedAppPath: String,
-        targetAppPath: String,
-        stagingDirPath: String,
-        needsAdmin: Bool
-    ) -> String {
-        let escStaged = stagedAppPath.replacingOccurrences(of: "'", with: "'\"'\"'")
-        let escTarget = targetAppPath.replacingOccurrences(of: "'", with: "'\"'\"'")
-        let escStageDir = stagingDirPath.replacingOccurrences(of: "'", with: "'\"'\"'")
-        let swapBlock: String
-        if needsAdmin {
-            swapBlock = "# Admin swap already completed prior to process termination"
-        } else {
-            swapBlock = """
-            BACKUP='\(escTarget).localocr_old'
-            rm -rf "$BACKUP"
-            if [ -e '\(escTarget)' ]; then
-              mv '\(escTarget)' "$BACKUP"
-            fi
-            if mv '\(escStaged)' '\(escTarget)'; then
-              /usr/bin/xattr -cr '\(escTarget)' 2>/dev/null || true
-              rm -rf "$BACKUP"
-            else
-              [ -e "$BACKUP" ] && mv "$BACKUP" '\(escTarget)'
-              open -n '\(escTarget)' || true
-              exit 1
-            fi
-            """
-        }
 
         return """
         #!/usr/bin/env bash
@@ -735,7 +742,7 @@ public final class AppUpdateManager {
         fi
         \(swapBlock)
         rm -rf '\(escStageDir)' "$0" 2>/dev/null || true
-        open -n '\(escTarget)'
+        \(relaunchCmd)
         """
     }
 
@@ -745,31 +752,87 @@ public final class AppUpdateManager {
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
         final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-            var continuation: CheckedContinuation<URL, Error>?
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<URL, Error>?
+            private var downloadTask: URLSessionDownloadTask?
+            private var finished = false
             let onFraction: @Sendable (Double) -> Void
+
             init(onFraction: @escaping @Sendable (Double) -> Void) {
                 self.onFraction = onFraction
             }
+
+            func attach(continuation: CheckedContinuation<URL, Error>, task: URLSessionDownloadTask) {
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    task.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                self.downloadTask = task
+                lock.unlock()
+                task.resume()
+            }
+
+            func cancel() {
+                lock.lock()
+                let task = downloadTask
+                let cont = continuation
+                continuation = nil
+                downloadTask = nil
+                finished = true
+                lock.unlock()
+                task?.cancel()
+                cont?.resume(throwing: CancellationError())
+            }
+
+            private func resumeOnce(with result: Result<URL, Error>) {
+                lock.lock()
+                let cont = continuation
+                continuation = nil
+                downloadTask = nil
+                finished = true
+                lock.unlock()
+                guard let cont else { return }
+                switch result {
+                case .success(let url): cont.resume(returning: url)
+                case .failure(let err): cont.resume(throwing: err)
+                }
+            }
+
             func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
                 if totalBytesExpectedToWrite > 0 {
                     onFraction(min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))))
                 }
             }
             func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+                if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    resumeOnce(with: .failure(NSError(
+                        domain: "AppUpdate",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: L10n.now("下载升级包失败 (HTTP \(http.statusCode))", "Failed to download update archive (HTTP \(http.statusCode))")]
+                    )))
+                    return
+                }
                 let copyURL = FileManager.default.temporaryDirectory.appendingPathComponent("dl_upd_\(UUID().uuidString).zip")
                 do {
                     try FileManager.default.copyItem(at: location, to: copyURL)
-                    continuation?.resume(returning: copyURL)
-                    continuation = nil
+                    resumeOnce(with: .success(copyURL))
                 } catch {
-                    continuation?.resume(throwing: error)
-                    continuation = nil
+                    resumeOnce(with: .failure(error))
                 }
             }
             func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
                 if let error {
-                    continuation?.resume(throwing: error)
-                    continuation = nil
+                    resumeOnce(with: .failure(error))
+                } else {
+                    resumeOnce(with: .failure(NSError(
+                        domain: "AppUpdate",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: L10n.now("下载意外中断，未收到完整文件", "Download ended unexpectedly before the archive completed")]
+                    )))
                 }
             }
         }
@@ -778,10 +841,14 @@ public final class AppUpdateManager {
         let session = URLSession(configuration: .default, delegate: box, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let tempLocation: URL = try await withCheckedThrowingContinuation { cont in
-            box.continuation = cont
-            let req = URLRequest(url: remoteURL, timeoutInterval: 60)
-            session.downloadTask(with: req).resume()
+        let tempLocation: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let req = URLRequest(url: remoteURL, timeoutInterval: 60)
+                let task = session.downloadTask(with: req)
+                box.attach(continuation: cont, task: task)
+            }
+        } onCancel: {
+            box.cancel()
         }
 
         let fm = FileManager.default
@@ -791,7 +858,7 @@ public final class AppUpdateManager {
         try fm.moveItem(at: tempLocation, to: destinationURL)
     }
 
-    private nonisolated static func runTool(
+    nonisolated static func runTool(
         executable: String,
         arguments: [String]
     ) async throws -> (code: Int32, output: String) {
@@ -803,8 +870,9 @@ public final class AppUpdateManager {
             proc.standardOutput = pipe
             proc.standardError = pipe
             try proc.run()
-            proc.waitUntilExit()
+            // Drain combined stdout/stderr before waitUntilExit to prevent 64KB pipe deadlock.
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
             let out = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return (proc.terminationStatus, out)
         }.value

@@ -72,32 +72,82 @@ public extension AppSettings {
 public enum ModelLocator {
     @MainActor
     public static func locate(id: String, role: ModelRole, settings: AppSettings) -> URL? {
-        locate(id: id, role: role, ocrBasePath: settings.ocrBasePath, transcribeBasePath: settings.transcribeBasePath)
+        locate(
+            id: id,
+            role: role,
+            modelRoots: settings.allModelSearchRoots,
+            speechRoots: settings.allSpeechModelSearchRoots
+        )
     }
 
     /// The installed folder (HF snapshot, local folder) or file (speech models) for `id`, or nil.
     public static func locate(id: String, role: ModelRole, ocrBasePath: String, transcribeBasePath: String) -> URL? {
+        let modelRoot = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+        let speechRoot = URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+        return locate(id: id, role: role, modelRoots: [modelRoot], speechRoots: [speechRoot])
+    }
+
+    public static func locate(id: String, role: ModelRole, modelRoots: [URL], speechRoots: [URL]) -> URL? {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("system.") else { return nil }
         let fm = FileManager.default
+
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
-            let url = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath)
-            return fm.fileExists(atPath: url.path) ? url : nil
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded)
+            if fm.fileExists(atPath: url.path) { return url }
+            // Relocated drive fallback: match by leaf name inside current search roots.
+            let leaf = url.lastPathComponent
+            if !leaf.isEmpty {
+                let searchRoots = role.storesInSpeechFolder ? speechRoots : modelRoots
+                for root in searchRoots {
+                    for candidate in [
+                        root.appendingPathComponent(leaf),
+                        root.appendingPathComponent("custom/\(leaf)"),
+                        root.appendingPathComponent("\(LocalModelScanner.previousFolderName)/\(leaf)"),
+                    ] where fm.fileExists(atPath: candidate.path) {
+                        return candidate
+                    }
+                }
+            }
+            return nil
         }
+
         if role.storesInSpeechFolder {
-            let dir = URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
-                .appendingPathComponent("models", isDirectory: true)
-            // A whisper.cpp file name, or a speech model folder named after its repository.
-            let file = dir.appendingPathComponent(trimmed.contains("/") ? SpeechModelKind.folderName(for: trimmed) : trimmed)
-            return fm.fileExists(atPath: file.path) ? file : nil
+            let targetName = trimmed.contains("/") ? SpeechModelKind.folderName(for: trimmed) : trimmed
+            for dir in speechRoots {
+                let file = dir.appendingPathComponent(targetName)
+                if fm.fileExists(atPath: file.path) { return file }
+                let prev = dir.appendingPathComponent("\(LocalModelScanner.previousFolderName)/\(targetName)")
+                if fm.fileExists(atPath: prev.path) { return prev }
+            }
+            return nil
         }
-        let hub = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
-            .appendingPathComponent("models/hub", isDirectory: true)
+
         let wanted = "models--" + trimmed.replacingOccurrences(of: "/", with: "--")
-        // HF cache folder names keep the repo's case; ids typed by hand may not.
-        let names = (try? fm.contentsOfDirectory(atPath: hub.path)) ?? []
-        guard let folder = names.first(where: { $0.lowercased() == wanted.lowercased() }) else { return nil }
-        return LocalModelScanner.latestSnapshot(in: hub.appendingPathComponent(folder, isDirectory: true))
+        for root in modelRoots where fm.fileExists(atPath: root.path) {
+            // Relative custom/ or previous/ references
+            if trimmed.hasPrefix("custom/") || trimmed.hasPrefix("\(LocalModelScanner.previousFolderName)/") {
+                let rel = root.appendingPathComponent(trimmed)
+                if fm.fileExists(atPath: rel.path) { return rel }
+            }
+            let hub = root.appendingPathComponent("hub", isDirectory: true)
+            let names = (try? fm.contentsOfDirectory(atPath: hub.path)) ?? []
+            if let folder = names.first(where: { $0.lowercased() == wanted.lowercased() }),
+               let snap = LocalModelScanner.latestSnapshot(in: hub.appendingPathComponent(folder, isDirectory: true)) {
+                return snap
+            }
+            // Also check local custom/ and top-level folders
+            if !trimmed.contains("/") {
+                let custom = root.appendingPathComponent("custom/\(trimmed)", isDirectory: true)
+                if fm.fileExists(atPath: custom.path) { return custom }
+                let top = root.appendingPathComponent(trimmed, isDirectory: true)
+                if fm.fileExists(atPath: top.path) { return top }
+            }
+        }
+        return nil
     }
 }
 
@@ -184,6 +234,8 @@ public enum ModelResolver {
         role: ModelRole,
         selectedID: String,
         previousID: String?,
+        hasOfflineStorage: Bool = false,
+        offlineStorageName: String? = nil,
         locate: (String) -> URL?,
         validate: (URL, String) -> ModelCheckResult
     ) -> (model: ResolvedModel?, notice: ModelFallbackNotice?) {
@@ -204,6 +256,12 @@ public enum ModelResolver {
             }
             missing = false
             reason = check.message ?? L10n.now("文件损坏", "the file is damaged")
+        } else if missing && hasOfflineStorage {
+            if let vol = offlineStorageName, !vol.isEmpty {
+                reason = L10n.now("外置盘「\(vol)」未连接，已暂停加载避免重复下载", "External drive “\(vol)” is offline; paused to avoid re-downloading")
+            } else {
+                reason = L10n.now("模型目录不可用或外置盘未连接", "Model storage is offline or broken")
+            }
         }
 
         if let previous = previousID, previous.lowercased() != selected.lowercased(), let url = locate(previous), validate(url, previous).ok {
@@ -211,9 +269,15 @@ public enum ModelResolver {
             return (ResolvedModel(role: role, id: previous, path: url, origin: .previousVersion), notice)
         }
 
-        if let systemID = role.systemFallbackID, !missing || selected.isEmpty {
+        if let systemID = role.systemFallbackID, !missing || selected.isEmpty || hasOfflineStorage {
             let notice = ModelFallbackNotice(role: role, failedID: selected, usedID: systemID, reason: reason)
             return (ResolvedModel(role: role, id: systemID, path: nil, origin: .systemBuiltIn), notice)
+        }
+
+        // Guard against accidental multi-GB HF re-downloads when an external drive is detached.
+        if !selected.isEmpty, missing, hasOfflineStorage {
+            let notice = ModelFallbackNotice(role: role, failedID: selected, usedID: nil, reason: reason)
+            return (nil, notice)
         }
 
         // Not on disk and nothing to fall back to: an MLX role still runs by id (the server downloads it);
@@ -232,10 +296,14 @@ public enum ModelResolver {
     /// The resolver against the real disk, posting any fallback to `ModelNoticeCenter`.
     @MainActor
     public static func resolve(_ role: ModelRole, settings: AppSettings, postNotice: Bool = true) -> ResolvedModel? {
+        let offlineRoots = ModelStorageVault.offlineOrBrokenRoots(settings: settings)
+        let offlineName = offlineRoots.first?.health.offlineVolumeName
         let result = resolve(
             role: role,
             selectedID: settings.selectedModelID(for: role),
             previousID: settings.previousModelID(for: role),
+            hasOfflineStorage: !offlineRoots.isEmpty,
+            offlineStorageName: offlineName,
             locate: { ModelLocator.locate(id: $0, role: role, settings: settings) },
             validate: { url, id in
                 let runtime = ModelCatalog.entry(id: id)?.runtime ?? runtimeOnDisk(url, role: role)

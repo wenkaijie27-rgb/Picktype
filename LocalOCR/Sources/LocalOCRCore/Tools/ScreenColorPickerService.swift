@@ -144,21 +144,75 @@ public struct PickedColor: Identifiable, Equatable, Codable, Sendable {
 }
 
 /// Immutable O(1) pixel snapshot backing a display for zero-latency 120Hz loupe zooming & color sampling.
+/// Uses direct `CGDataProvider` memory for standard 8-bpc 32-bpp BGRA/RGBA images to avoid copying
+/// ~60 MB per 5K Retina display into a separate `CGContext` at picker startup.
 public struct PixelSnapshotBuffer: @unchecked Sendable {
     public let width: Int
     public let height: Int
     public let screenFrame: CGRect
     public let backingScale: CGFloat
-    public let rgbaBytes: [UInt8]
+    public let colorSpaceName: String
     public let cgImage: CGImage
+
+    private let rawData: Data
+    private let bytesPerRow: Int
+    private let isBGRA: Bool
+    private let alphaIsLast: Bool
+    private let hasPremultipliedAlpha: Bool
 
     public init?(cgImage: CGImage, screenFrame: CGRect, backingScale: CGFloat) {
         let w = cgImage.width
         let h = cgImage.height
         guard w > 0, h > 0, screenFrame.width > 0, screenFrame.height > 0 else { return nil }
 
-        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        let detectedSpace: String = {
+            if let name = cgImage.colorSpace?.name as String? {
+                if name.localizedCaseInsensitiveContains("DisplayP3") || name.localizedCaseInsensitiveContains("P3") {
+                    return "Display P3"
+                }
+                if name.localizedCaseInsensitiveContains("sRGB") {
+                    return "sRGB"
+                }
+                return cgImage.colorSpace?.name as String? ?? "sRGB"
+            }
+            return "sRGB"
+        }()
+
+        let info = cgImage.bitmapInfo
+        let alphaInfo = cgImage.alphaInfo
+        let is32bpp8bpc = (cgImage.bitsPerComponent == 8 && cgImage.bitsPerPixel == 32)
+        let isLittle32 = info.contains(.byteOrder32Little)
+        let isBig32 = info.contains(.byteOrder32Big)
+        let canReadDirectly: Bool = is32bpp8bpc && (
+            (isLittle32 && (alphaInfo == .premultipliedFirst || alphaInfo == .noneSkipFirst || alphaInfo == .first))
+            || (!isLittle32 && !isBig32 && (alphaInfo == .premultipliedLast || alphaInfo == .noneSkipLast || alphaInfo == .last))
+            || (isBig32 && (alphaInfo == .premultipliedLast || alphaInfo == .noneSkipLast || alphaInfo == .last))
+        )
+
+        if canReadDirectly, let cfData = cgImage.dataProvider?.data {
+            let bpr = cgImage.bytesPerRow
+            let needed = bpr * h
+            if CFDataGetLength(cfData) >= needed {
+                self.width = w
+                self.height = h
+                self.screenFrame = screenFrame
+                self.backingScale = max(1.0, backingScale)
+                self.colorSpaceName = detectedSpace
+                self.cgImage = cgImage
+                self.rawData = Data(bytes: CFDataGetBytePtr(cfData), count: needed)
+                self.bytesPerRow = bpr
+                self.isBGRA = isLittle32
+                self.alphaIsLast = !isLittle32
+                self.hasPremultipliedAlpha = (alphaInfo == .premultipliedFirst || alphaInfo == .premultipliedLast)
+                return
+            }
+        }
+
+        // Fallback for non-standard pixel layouts
+        let fallbackSpace = cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let cs = fallbackSpace else { return nil }
+        let bpr = w * 4
+        var bytes = [UInt8](repeating: 0, count: bpr * h)
         let renderedOK: Bool = bytes.withUnsafeMutableBytes { rawPtr in
             guard let base = rawPtr.baseAddress,
                   let ctx = CGContext(
@@ -166,8 +220,8 @@ public struct PixelSnapshotBuffer: @unchecked Sendable {
                       width: w,
                       height: h,
                       bitsPerComponent: 8,
-                      bytesPerRow: w * 4,
-                      space: srgb,
+                      bytesPerRow: bpr,
+                      space: cs,
                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                   ) else {
                 return false
@@ -181,8 +235,13 @@ public struct PixelSnapshotBuffer: @unchecked Sendable {
         self.height = h
         self.screenFrame = screenFrame
         self.backingScale = max(1.0, backingScale)
-        self.rgbaBytes = bytes
+        self.colorSpaceName = detectedSpace
         self.cgImage = cgImage
+        self.rawData = Data(bytes)
+        self.bytesPerRow = bpr
+        self.isBGRA = false
+        self.alphaIsLast = true
+        self.hasPremultipliedAlpha = true
     }
 
     public func pixelCoordinate(forScreenPoint point: CGPoint) -> (px: Int, py: Int)? {
@@ -197,18 +256,37 @@ public struct PixelSnapshotBuffer: @unchecked Sendable {
 
     public func sampleColor(atScreenPoint point: CGPoint) -> PickedColor? {
         guard let (px, py) = pixelCoordinate(forScreenPoint: point) else { return nil }
-        let idx = (py * width + px) * 4
-        guard idx + 3 < rgbaBytes.count else { return nil }
-        var r = Int(rgbaBytes[idx])
-        var g = Int(rgbaBytes[idx + 1])
-        var b = Int(rgbaBytes[idx + 2])
-        let a = Int(rgbaBytes[idx + 3])
-        if a > 0 && a < 255 {
+        let idx = py * bytesPerRow + px * 4
+        guard idx + 3 < rawData.count else { return nil }
+        var r = 0
+        var g = 0
+        var b = 0
+        var a = 255
+        rawData.withUnsafeBytes { ptr in
+            let p = ptr.bindMemory(to: UInt8.self)
+            if isBGRA {
+                b = Int(p[idx])
+                g = Int(p[idx + 1])
+                r = Int(p[idx + 2])
+                a = Int(p[idx + 3])
+            } else if alphaIsLast {
+                r = Int(p[idx])
+                g = Int(p[idx + 1])
+                b = Int(p[idx + 2])
+                a = Int(p[idx + 3])
+            } else {
+                a = Int(p[idx])
+                r = Int(p[idx + 1])
+                g = Int(p[idx + 2])
+                b = Int(p[idx + 3])
+            }
+        }
+        if hasPremultipliedAlpha && a > 0 && a < 255 {
             r = min(255, (r * 255) / a)
             g = min(255, (g * 255) / a)
             b = min(255, (b * 255) / a)
         }
-        return PickedColor(red: r, green: g, blue: b, alpha: 1.0, colorSpaceName: "sRGB")
+        return PickedColor(red: r, green: g, blue: b, alpha: 1.0, colorSpaceName: colorSpaceName)
     }
 
     public func cropPixelGrid(aroundScreenPoint point: CGPoint, gridSize: Int) -> CGImage? {
@@ -269,8 +347,11 @@ public final class ScreenColorPickerService {
     @ObservationIgnored private var snapshots: [PixelSnapshotBuffer] = []
     @ObservationIgnored private var apertureGridSize: Int = 13
     @ObservationIgnored private var localEventMonitor: Any?
+    @ObservationIgnored private var globalKeyMonitor: Any?
     @ObservationIgnored private var globalMouseMovedMonitor: Any?
     @ObservationIgnored private var activeSettings: AppSettings?
+    @ObservationIgnored private var cursorPushed = false
+    @ObservationIgnored private var lastLoupePoint: NSPoint?
 
     public init() {}
 
@@ -342,20 +423,40 @@ public final class ScreenColorPickerService {
             }
             guard !jobs.isEmpty else { return [] }
 
-            var results: [PixelSnapshotBuffer] = []
-            for (scDisplay, frame, scale) in jobs {
+            struct PickerCaptureRequest: @unchecked Sendable {
+                let index: Int
+                let frame: CGRect
+                let scale: CGFloat
+                let filter: SCContentFilter
+                let config: SCStreamConfiguration
+            }
+            let requests: [PickerCaptureRequest] = jobs.enumerated().map { index, entry in
+                let (scDisplay, frame, scale) = entry
                 let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
                 let cfg = SCStreamConfiguration()
                 cfg.width = max(64, Int((frame.width * scale).rounded()))
                 cfg.height = max(64, Int((frame.height * scale).rounded()))
                 cfg.showsCursor = false
                 cfg.pixelFormat = kCVPixelFormatType_32BGRA
-                if let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
-                   let buf = PixelSnapshotBuffer(cgImage: cg, screenFrame: frame, backingScale: scale) {
-                    results.append(buf)
+                return PickerCaptureRequest(index: index, frame: frame, scale: scale, filter: filter, config: cfg)
+            }
+
+            var ordered = Array<PixelSnapshotBuffer?>(repeating: nil, count: requests.count)
+            await withTaskGroup(of: (Int, PixelSnapshotBuffer?).self) { group in
+                for req in requests {
+                    group.addTask {
+                        guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: req.filter, configuration: req.config),
+                              let buf = PixelSnapshotBuffer(cgImage: cg, screenFrame: req.frame, backingScale: req.scale) else {
+                            return (req.index, nil)
+                        }
+                        return (req.index, buf)
+                    }
+                }
+                for await (idx, buf) in group {
+                    ordered[idx] = buf
                 }
             }
-            return results
+            return ordered.compactMap { $0 }
         } catch {
             return []
         }
@@ -365,6 +466,10 @@ public final class ScreenColorPickerService {
 
     private func presentNativePixelLoupe(lang: AppLanguage) {
         teardownOverlays()
+        lastLoupePoint = nil
+
+        NSCursor.crosshair.push()
+        cursorPushed = true
 
         let loupe = ColorLoupePanel(lang: lang)
         self.loupePanel = loupe
@@ -394,16 +499,20 @@ public final class ScreenColorPickerService {
             activeWin.makeKey()
         }
 
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .mouseMoved]) { [weak self] event in
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, self.isPicking else { return event }
-            if event.type == .keyDown, event.keyCode == 53 {
+            if event.keyCode == 53 {
                 Task { @MainActor [weak self] in self?.cancelNativePicker() }
                 return nil
             }
-            if event.type == .mouseMoved {
-                self.updateLoupe(at: NSEvent.mouseLocation)
-            }
             return event
+        }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.isPicking else { return }
+                self.cancelNativePicker()
+            }
         }
         globalMouseMovedMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -412,12 +521,14 @@ public final class ScreenColorPickerService {
             }
         }
 
-        updateLoupe(at: startLoc)
+        updateLoupe(at: startLoc, force: true)
         loupe.orderFrontRegardless()
     }
 
-    private func updateLoupe(at globalPoint: NSPoint) {
+    private func updateLoupe(at globalPoint: NSPoint, force: Bool = false) {
         guard isPicking, let loupe = loupePanel else { return }
+        if !force, let last = lastLoupePoint, last == globalPoint { return }
+        lastLoupePoint = globalPoint
         let snap = snapshot(containing: globalPoint)
         let color = snap?.sampleColor(atScreenPoint: globalPoint)
         let gridCG = snap?.cropPixelGrid(aroundScreenPoint: globalPoint, gridSize: apertureGridSize)
@@ -431,7 +542,7 @@ public final class ScreenColorPickerService {
         } else if deltaY < -0.2 {
             apertureGridSize = min(21, apertureGridSize + 2)
         }
-        updateLoupe(at: NSEvent.mouseLocation)
+        updateLoupe(at: NSEvent.mouseLocation, force: true)
     }
 
     private func commitPick(at globalPoint: NSPoint) {
@@ -471,10 +582,19 @@ public final class ScreenColorPickerService {
             NSEvent.removeMonitor(localEventMonitor)
             self.localEventMonitor = nil
         }
+        if let globalKeyMonitor {
+            NSEvent.removeMonitor(globalKeyMonitor)
+            self.globalKeyMonitor = nil
+        }
         if let globalMouseMovedMonitor {
             NSEvent.removeMonitor(globalMouseMovedMonitor)
             self.globalMouseMovedMonitor = nil
         }
+        if cursorPushed {
+            NSCursor.pop()
+            cursorPushed = false
+        }
+        lastLoupePoint = nil
         let wins = overlayWindows
         overlayWindows.removeAll()
         for win in wins {
@@ -491,7 +611,7 @@ public final class ScreenColorPickerService {
     }
 
     private func snapshot(containing point: NSPoint) -> PixelSnapshotBuffer? {
-        snapshots.first(where: { $0.screenFrame.contains(point) }) ?? snapshots.first
+        snapshots.first(where: { NSMouseInRect(point, $0.screenFrame.insetBy(dx: -1, dy: -1), false) })
     }
 
     private func fallbackToSystemColorSampler(settings: AppSettings) {
@@ -587,6 +707,7 @@ private final class ColorPickerOverlayNSView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()

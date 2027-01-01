@@ -73,6 +73,10 @@ final class LiteStatusBarController: NSObject {
         self.recordingMark = RecordingMark(button: statusItem.button, recorder: meetingRecorder, settings: settings)
         super.init()
 
+        self.recordingMark.onRecordingStateChanged = { [weak self] _ in
+            guard let self else { return }
+            self.update(for: self.coordinator.status)
+        }
         configureButton()
         configurePopupPanel()
     }
@@ -87,6 +91,15 @@ final class LiteStatusBarController: NSObject {
             let badge = L10n.t("译", "TR", lang)
             applySpinnerFrame(title: badge, tooltip: tip, to: button)
             startSpinner(title: badge, tooltip: tip)
+            return
+        }
+
+        if meetingRecorder.state.isRecording, case .idle = status {
+            applyBrandIcon(
+                title: "",
+                tooltip: L10n.t("正在录制会议 (\(meetingRecorder.formattedElapsed))", "Recording meeting (\(meetingRecorder.formattedElapsed))", lang),
+                to: button
+            )
             return
         }
 
@@ -496,6 +509,9 @@ final class LiteStatusBarController: NSObject {
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, self.isPopupVisible else { return event }
+            if let win = event.window, win.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
+                return event
+            }
             if event.window !== self.popupPanel && event.window !== self.statusItem.button?.window {
                 self.hidePopup()
             }

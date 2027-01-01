@@ -9,6 +9,7 @@ public final class ColorPickedHUDController {
     private var hostingView: NSHostingView<ColorPickedHUDToastView>?
     private var dismissTask: Task<Void, Never>?
     private var isHovered = false
+    private var isFadingOut = false
     private var copiedBadge: String?
 
     public init(service: ScreenColorPickerService, settings: AppSettings) {
@@ -22,7 +23,8 @@ public final class ColorPickedHUDController {
         hostingView?.rootView = makeToastView(color: color, format: activeFormat)
         positionPanelAtTopCenter(panel)
 
-        if !panel.isVisible {
+        if !panel.isVisible || isFadingOut {
+            isFadingOut = false
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { ctx in
@@ -34,13 +36,17 @@ public final class ColorPickedHUDController {
     }
 
     private func hideHUD() {
+        isHovered = false
         guard let panel, panel.isVisible else { return }
+        isFadingOut = true
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             panel.animator().alphaValue = 0
         } completionHandler: { [weak self] in
             Task { @MainActor in
-                self?.panel?.orderOut(nil)
+                guard let self, self.isFadingOut else { return }
+                self.isFadingOut = false
+                self.panel?.orderOut(nil)
             }
         }
     }

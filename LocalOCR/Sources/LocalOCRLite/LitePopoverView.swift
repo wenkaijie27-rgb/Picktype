@@ -280,7 +280,7 @@ struct LitePopoverView: View {
                     settings.scrollCaptureIncludeShadow.toggle()
                 }
             ) {
-                closePopover()
+                closePopoverImmediately()
                 onStartScrollCapture()
             }
         case .colorPicker:
@@ -300,7 +300,7 @@ struct LitePopoverView: View {
                     }
                 }
             ) {
-                closePopover()
+                closePopoverImmediately()
                 onStartColorPicker()
             }
         case .meetingRecorder:

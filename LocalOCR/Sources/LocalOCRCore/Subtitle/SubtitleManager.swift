@@ -1,28 +1,37 @@
+@preconcurrency import AVFoundation
 import Foundation
 import Observation
 
 private final class ActiveProcessBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var process: Process?
+    private var processes: [ObjectIdentifier: Process] = [:]
     private var cancelled = false
 
-    func set(_ proc: Process?) {
+    func add(_ proc: Process) {
+        let key = ObjectIdentifier(proc)
         lock.lock()
-        process = proc
+        processes[key] = proc
         let shouldTerminate = cancelled
         lock.unlock()
-        if shouldTerminate, let proc, proc.isRunning {
-            proc.terminate()
+        if shouldTerminate {
+            Self.terminateWithEscalation(proc)
         }
+    }
+
+    func remove(_ proc: Process) {
+        let key = ObjectIdentifier(proc)
+        lock.lock()
+        processes.removeValue(forKey: key)
+        lock.unlock()
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
-        let proc = process
+        let active = Array(processes.values)
         lock.unlock()
-        if let proc, proc.isRunning {
-            proc.terminate()
+        for proc in active {
+            Self.terminateWithEscalation(proc)
         }
     }
 
@@ -30,6 +39,17 @@ private final class ActiveProcessBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return cancelled
+    }
+
+    private static func terminateWithEscalation(_ proc: Process) {
+        guard proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        proc.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+            if proc.isRunning {
+                kill(pid, SIGKILL)
+            }
+        }
     }
 }
 
@@ -1151,6 +1171,18 @@ public final class SubtitleManager {
         box: ActiveProcessBox,
         segment: (start: Double, duration: Double)? = nil
     ) async throws {
+        // On macOS 15/26, SCRecordingOutput writes system audio and microphone into separate tracks.
+        // Detect multi-track Meeting-*.mp4 files and mix all audio tracks so microphone voice is never dropped.
+        let fileName = URL(fileURLWithPath: inputPath).lastPathComponent
+        var audioTrackCount = 1
+        if fileName.hasPrefix("Meeting-") {
+            let asset = AVURLAsset(url: URL(fileURLWithPath: inputPath))
+            if let tracks = try? await asset.loadTracks(withMediaType: .audio), tracks.count >= 2 {
+                audioTrackCount = tracks.count
+            }
+        }
+        let mixCount = audioTrackCount
+
         try await Task.detached(priority: .utility) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: ffmpegBin)
@@ -1158,22 +1190,32 @@ public final class SubtitleManager {
             if let segment {
                 args += ["-ss", String(format: "%.3f", segment.start), "-t", String(format: "%.3f", segment.duration)]
             }
+            args += ["-i", inputPath]
+            if mixCount >= 2 {
+                let inputs = (0..<mixCount).map { "[0:a:\($0)]" }.joined()
+                args += [
+                    "-filter_complex", "\(inputs)amix=inputs=\(mixCount):duration=longest:normalize=0[aout]",
+                    "-map", "[aout]",
+                ]
+            } else {
+                args += ["-map", "0:a:0?"]
+            }
             args += [
-                "-i", inputPath,
-                "-map", "0:a:0?", "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
                 outputWavPath, "-loglevel", "error",
             ]
             proc.arguments = args
             let errPipe = Pipe()
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = errPipe
-            box.set(proc)
+            box.add(proc)
+            defer { box.remove(proc) }
             try proc.run()
+            // Drain stderr before waiting for exit to avoid 64KB pipe buffer deadlock.
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
-            box.set(nil)
             if box.isCancelled { throw CancellationError() }
             if proc.terminationStatus != 0 {
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw SubtitleRunnerError.message(msg?.isEmpty == false ? msg! : L10n.now("ffmpeg 提取音轨失败", "ffmpeg could not extract the audio"))
             }
@@ -1253,7 +1295,8 @@ public final class SubtitleManager {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-        box.set(proc)
+        box.add(proc)
+        defer { box.remove(proc) }
         try proc.run()
         let stdout = Task.detached(priority: .utility) { () -> String in
             String(decoding: (try? outPipe.fileHandleForReading.readToEnd()) ?? Data(), as: UTF8.self)
@@ -1261,7 +1304,11 @@ public final class SubtitleManager {
         var lastLines: [String] = []
         do {
             for try await line in errPipe.fileHandleForReading.bytes.lines {
-                if box.isCancelled { break }
+                if box.isCancelled {
+                    box.cancel()
+                    try? errPipe.fileHandleForReading.close()
+                    break
+                }
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let pct = WhisperProgressParser.parsePercent(from: trimmed) {
                     onPercent(pct)
@@ -1273,8 +1320,11 @@ public final class SubtitleManager {
         } catch {
             if !box.isCancelled { throw error }
         }
+        if box.isCancelled {
+            box.cancel()
+            try? errPipe.fileHandleForReading.close()
+        }
         await Task.detached(priority: .utility) { proc.waitUntilExit() }.value
-        box.set(nil)
         if box.isCancelled { throw CancellationError() }
         let output = await stdout.value
         if proc.terminationStatus != 0 || SpeechWorkerRunner.summary(fromOutput: output) == nil {
@@ -1333,7 +1383,8 @@ public final class SubtitleManager {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        box.set(proc)
+        box.add(proc)
+        defer { box.remove(proc) }
         try proc.run()
 
         // Drain stdout in background so pipe never fills
@@ -1344,7 +1395,11 @@ public final class SubtitleManager {
         var lastLines: [String] = []
         do {
             for try await line in errPipe.fileHandleForReading.bytes.lines {
-                if box.isCancelled { break }
+                if box.isCancelled {
+                    box.cancel()
+                    try? errPipe.fileHandleForReading.close()
+                    break
+                }
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     lastLines.append(trimmed)
@@ -1359,11 +1414,14 @@ public final class SubtitleManager {
                 throw error
             }
         }
+        if box.isCancelled {
+            box.cancel()
+            try? errPipe.fileHandleForReading.close()
+        }
 
         await Task.detached(priority: .utility) {
             proc.waitUntilExit()
         }.value
-        box.set(nil)
 
         if box.isCancelled {
             throw CancellationError()

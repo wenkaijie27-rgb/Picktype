@@ -564,6 +564,70 @@ public final class TranslationService: Sendable {
         return result
     }
 
+    /// Formats a glossary (JSON dictionary, JSON array, or plain text) into bounded complete entries
+    /// so the prompt never cuts a JSON payload in half.
+    public nonisolated static func formatGlossaryForPrompt(_ raw: String, maxChars: Int = 1600) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, maxChars > 0 else { return "" }
+
+        func packLines(_ lines: [String], separator: String) -> String {
+            var acc = ""
+            for line in lines {
+                let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                let addition = acc.isEmpty ? clean : (separator + clean)
+                if acc.count + addition.count > maxChars {
+                    if acc.isEmpty {
+                        return String(clean.prefix(maxChars))
+                    }
+                    break
+                }
+                acc += addition
+            }
+            return acc
+        }
+
+        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")),
+           let data = trimmed.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) {
+            if let dict = parsed as? [String: Any] {
+                let entries = dict.keys.sorted().compactMap { key -> String? in
+                    guard let val = dict[key] else { return nil }
+                    let valStr = String(describing: val).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !valStr.isEmpty else { return nil }
+                    return "\(key) -> \(valStr)"
+                }
+                return packLines(entries, separator: "\n")
+            }
+            if let objArray = parsed as? [[String: Any]] {
+                let entries = objArray.compactMap { item -> String? in
+                    let src = (item["term"] ?? item["source"] ?? item["src"] ?? item["original"])
+                        .map { String(describing: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                    let dst = (item["translation"] ?? item["target"] ?? item["dst"] ?? item["replacement"] ?? item["value"])
+                        .map { String(describing: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                    if !src.isEmpty && !dst.isEmpty { return "\(src) -> \(dst)" }
+                    if !src.isEmpty { return src }
+                    return nil
+                }
+                return packLines(entries, separator: "\n")
+            }
+            if let strArray = parsed as? [String] {
+                return packLines(strArray, separator: ", ")
+            }
+        }
+
+        let lines = trimmed.components(separatedBy: .newlines)
+        if lines.count > 1 {
+            return packLines(lines, separator: "\n")
+        }
+        let commaParts = trimmed.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" || $0 == "；" })
+            .map(String.init)
+        if commaParts.count > 1 {
+            return packLines(commaParts, separator: ", ")
+        }
+        return String(trimmed.prefix(maxChars))
+    }
+
     // MARK: - L4 BYOK OpenAI-Compatible Client
 
     private func translateOpenAICompat(
@@ -603,7 +667,10 @@ public final class TranslationService: Sendable {
             userLines.append("Use [PREV_CONTEXT] and [NEXT_CONTEXT] strictly as read-only plot/dialogue reference; do NOT translate or output lines from context blocks.")
         }
         if let g = options.glossary?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
-            userLines.append("Preferred terminology / glossary (follow strictly): \(String(g.prefix(1200)))")
+            let formattedGlossary = Self.formatGlossaryForPrompt(g)
+            if !formattedGlossary.isEmpty {
+                userLines.append("Preferred terminology / glossary (follow strictly):\n\(formattedGlossary)")
+            }
         }
         userLines.append("")
         userLines.append(text)

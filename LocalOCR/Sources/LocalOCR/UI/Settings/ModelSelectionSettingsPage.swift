@@ -16,12 +16,29 @@ struct ModelSelectionSettingsPage: View {
     private static let pickerWidth: CGFloat = 290
 
     var body: some View {
+        let offlineRoots = ModelStorageVault.offlineOrBrokenRoots(settings: settings)
         VStack(alignment: .leading, spacing: DS.Space.l) {
+            if !offlineRoots.isEmpty {
+                offlineStorageBanner(offlineRoots)
+            }
             if !noticeCenter.notices.isEmpty {
                 noticesCard
             }
             inUseCard.searchTarget(t("正在使用的模型", "Models in use"))
             installedOverviewCard.searchTarget(t("已安装模型概览", "Installed overview"))
+        }
+    }
+
+    private func offlineStorageBanner(_ offline: [ModelRootStatus]) -> some View {
+        SettingsCard(t("模型存储库不可用", "Model storage unavailable")) {
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                ForEach(offline) { item in
+                    StatusLine(
+                        item.health.localizedSummary(lang) + t("（已暂停自动重下）", " (auto re-download paused)"),
+                        kind: .warning
+                    )
+                }
+            }
         }
     }
 

@@ -8,16 +8,30 @@ public struct ModelInstallPaths: Sendable, Equatable {
     public let modelsDir: URL
     public let speechModelsDir: URL
 
+    public init(ocrBase: URL, modelsDir: URL, speechModelsDir: URL) {
+        self.ocrBase = ocrBase
+        self.modelsDir = modelsDir
+        self.speechModelsDir = speechModelsDir
+    }
+
     public init(ocrBasePath: String, transcribeBasePath: String) {
-        ocrBase = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
-        modelsDir = ocrBase.appendingPathComponent("models", isDirectory: true)
-        speechModelsDir = URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
-            .appendingPathComponent("models", isDirectory: true)
+        let base = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
+        self.init(
+            ocrBase: base,
+            modelsDir: base.appendingPathComponent("models", isDirectory: true),
+            speechModelsDir: URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
+                .appendingPathComponent("models", isDirectory: true)
+        )
     }
 
     @MainActor
     public init(settings: AppSettings) {
-        self.init(ocrBasePath: settings.ocrBasePath, transcribeBasePath: settings.transcribeBasePath)
+        let runtimeBase = URL(fileURLWithPath: (settings.ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
+        self.init(
+            ocrBase: runtimeBase,
+            modelsDir: settings.modelsDirectoryURL,
+            speechModelsDir: settings.whisperModelsDirectoryURL
+        )
     }
 
     public var hubDir: URL { modelsDir.appendingPathComponent("hub", isDirectory: true) }
@@ -153,6 +167,7 @@ public struct HuggingFaceModelFetcher: ModelFetching {
 /// the reason, instead of offering the same download again; a later successful install clears the record.
 public enum ModelTrialRecord {
     static let key = "localocr.failedModelTrials"
+    static let buildKey = "localocr.failedModelTrialsBuild"
 
     public static func failure(for id: String, defaults: UserDefaults = .standard) -> String? {
         (defaults.dictionary(forKey: key) as? [String: String])?[id.lowercased()]
@@ -168,6 +183,20 @@ public enum ModelTrialRecord {
         var all = (defaults.dictionary(forKey: key) as? [String: String]) ?? [:]
         guard all.removeValue(forKey: id.lowercased()) != nil else { return }
         defaults.set(all, forKey: key)
+    }
+
+    public static func clearAll(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
+    }
+
+    /// Clears stale test-run blacklists automatically after an app upgrade so fixed bugs
+    /// (such as CoreML symlink compilation) never keep models permanently disabled.
+    public static func autoClearIfBuildChanged(currentBuild: String, defaults: UserDefaults = .standard) {
+        let last = defaults.string(forKey: buildKey)
+        if last != currentBuild {
+            clearAll(defaults: defaults)
+            defaults.set(currentBuild, forKey: buildKey)
+        }
     }
 
     /// The entry as the list shows it: not supported, with the reason, when it failed here and is not installed.
@@ -337,27 +366,35 @@ public enum ModelInstallPipeline {
         }
         // huggingface_hub 2.x keeps large files once per cache, in <hub>/blobs/xx/<sha256>, and links the repo's blobs
         // there ("../../blobs/xx/…"). Those live in the staging cache and must come along.
-        mergeSharedBlobs(from: repoFolder.deletingLastPathComponent().appendingPathComponent("blobs", isDirectory: true),
-                         into: paths.hubDir.appendingPathComponent("blobs", isDirectory: true))
+        try mergeSharedBlobs(
+            from: repoFolder.deletingLastPathComponent().appendingPathComponent("blobs", isDirectory: true),
+            into: paths.hubDir.appendingPathComponent("blobs", isDirectory: true)
+        )
         try fm.moveItem(at: repoFolder, to: dest)
         return (dest.appendingPathComponent("snapshots/\(staged.lastPathComponent)", isDirectory: true), kept)
     }
 
-    /// Moves the cache-wide blob store of a staging cache into the real one: missing files are moved, reference
-    /// lists (`.refs`) are joined.
-    static func mergeSharedBlobs(from source: URL, into target: URL) {
+    /// Moves the cache-wide blob store of a staging cache into the real one: missing files are moved
+    /// (falling back to copy+remove across devices), and reference lists (`.refs`) are joined.
+    static func mergeSharedBlobs(from source: URL, into target: URL) throws {
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(atPath: source.path) else { return }
-        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        guard fm.fileExists(atPath: source.path) else { return }
+        let items = try fm.contentsOfDirectory(atPath: source.path)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
         for name in items {
             let src = source.appendingPathComponent(name)
             let dst = target.appendingPathComponent(name)
             var isDir: ObjCBool = false
             fm.fileExists(atPath: src.path, isDirectory: &isDir)
             if isDir.boolValue {
-                mergeSharedBlobs(from: src, into: dst)
+                try mergeSharedBlobs(from: src, into: dst)
             } else if !fm.fileExists(atPath: dst.path) {
-                try? fm.moveItem(at: src, to: dst)
+                do {
+                    try fm.moveItem(at: src, to: dst)
+                } catch {
+                    try fm.copyItem(at: src, to: dst)
+                    try? fm.removeItem(at: src)
+                }
             } else if name.hasSuffix(".refs"),
                       let add = try? String(contentsOf: src, encoding: .utf8),
                       let have = try? String(contentsOf: dst, encoding: .utf8) {
@@ -369,16 +406,25 @@ public enum ModelInstallPipeline {
     }
 
     /// A repo folder moved out of the cache (kept as the previous version) points its blobs at the cache-wide
-    /// store with relative links; make them absolute so they still resolve from the new place.
+    /// store with relative links (`../../blobs/...`). From `models/previous/<repo>/blobs/<name>`, three levels up
+    /// reaches `models/`, so rewrite them to `../../../hub/blobs/...` when both share the same `models/` root,
+    /// keeping the entire folder 100% relocatable across drives.
     static func pinSharedBlobLinks(in repoFolder: URL, hub: URL) {
         let fm = FileManager.default
         let blobs = repoFolder.appendingPathComponent("blobs", isDirectory: true)
+        let repoParentModels = repoFolder.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let hubParentModels = hub.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let sameModelsRoot = (repoParentModels.path == hubParentModels.path)
+
         for name in (try? fm.contentsOfDirectory(atPath: blobs.path)) ?? [] {
             let link = blobs.appendingPathComponent(name)
             guard let target = try? fm.destinationOfSymbolicLink(atPath: link.path), target.hasPrefix("../../blobs/") else { continue }
-            let absolute = hub.appendingPathComponent(String(target.dropFirst("../../".count))).path
+            let suffix = String(target.dropFirst("../../".count)) // "blobs/xx/sha256"
+            let newDest = sameModelsRoot
+                ? "../../../\(hub.lastPathComponent)/\(suffix)"
+                : hub.appendingPathComponent(suffix).path
             try? fm.removeItem(at: link)
-            try? fm.createSymbolicLink(atPath: link.path, withDestinationPath: absolute)
+            try? fm.createSymbolicLink(atPath: link.path, withDestinationPath: newDest)
         }
     }
 
@@ -677,8 +723,12 @@ enum FileDownloader {
     static func download(from remoteURL: URL, to destinationURL: URL, onFraction: @escaping @Sendable (Double) -> Void) async throws {
         final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
             var continuation: CheckedContinuation<URL, Error>?
+            let stagingDir: URL
             let onFraction: @Sendable (Double) -> Void
-            init(onFraction: @escaping @Sendable (Double) -> Void) { self.onFraction = onFraction }
+            init(stagingDir: URL, onFraction: @escaping @Sendable (Double) -> Void) {
+                self.stagingDir = stagingDir
+                self.onFraction = onFraction
+            }
             func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
                 if totalBytesExpectedToWrite > 0 {
                     onFraction(min(1, max(0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))))
@@ -690,12 +740,20 @@ enum FileDownloader {
                     continuation = nil
                     return
                 }
-                let copy = FileManager.default.temporaryDirectory.appendingPathComponent("dl_\(UUID().uuidString)")
+                let fm = FileManager.default
+                let copy = stagingDir.appendingPathComponent(".dl_\(UUID().uuidString)")
                 do {
-                    try FileManager.default.moveItem(at: location, to: copy)
+                    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    try fm.moveItem(at: location, to: copy)
                     continuation?.resume(returning: copy)
                 } catch {
-                    continuation?.resume(throwing: error)
+                    // Fallback to copy+remove if system temp and target live on different volumes.
+                    do {
+                        try fm.copyItem(at: location, to: copy)
+                        continuation?.resume(returning: copy)
+                    } catch {
+                        continuation?.resume(throwing: error)
+                    }
                 }
                 continuation = nil
             }
@@ -707,7 +765,8 @@ enum FileDownloader {
             }
         }
 
-        let delegate = Delegate(onFraction: onFraction)
+        let stagingDir = destinationURL.deletingLastPathComponent()
+        let delegate = Delegate(stagingDir: stagingDir, onFraction: onFraction)
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let downloadTaskBox = DownloadTaskBox()
@@ -722,7 +781,8 @@ enum FileDownloader {
             downloadTaskBox.task?.cancel()
         }
         let fm = FileManager.default
-        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: temp) }
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         if fm.fileExists(atPath: destinationURL.path) { try fm.removeItem(at: destinationURL) }
         try fm.moveItem(at: temp, to: destinationURL)
     }

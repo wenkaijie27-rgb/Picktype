@@ -23,13 +23,24 @@ public final class DocumentConverterUIState {
     public var showChapterPreviewSheet = false
     public var previewChapters: [DetectedChapter] = []
     public var previewHasVolumes = false
+    public var previewSourcePath = ""
     public var previewSourceFilename = ""
     public var previewDetectedEncoding = ""
     public var previewDetectedLanguage = ""
+    public var previewIsLoading = false
     public var previewError: String? = nil
-    public var excludedChapterLines: Set<Int> = []
+    public var excludedChapterLinesByPath: [String: Set<Int>] = [:]
+    public var excludedChapterLines: Set<Int> {
+        get { excludedChapterLinesByPath[previewSourcePath] ?? [] }
+        set { excludedChapterLinesByPath[previewSourcePath] = newValue }
+    }
 
     public init() {}
+
+    public func previewableItems(from service: DocumentConverterService) -> [DocumentConversionItem] {
+        let supported: Set<String> = ["txt", "md", "markdown", "docx", "html", "htm"]
+        return service.items.filter { supported.contains($0.inputURL.pathExtension.lowercased()) }
+    }
 
     public func applyPreset(_ preset: DocumentConversionPreset) {
         let keepDir = options.outputDirectory
@@ -56,54 +67,153 @@ public final class DocumentConverterUIState {
     }
 
     /// Snapshots current options & preset, resets to defaults, and returns a restore closure for undo.
-    public func resetToDefaults() -> (previousOptions: DocumentConversionOptions, previousPresetID: String?, previousExcluded: Set<Int>) {
-        let snapshot = (options, selectedPresetID, excludedChapterLines)
+    public func resetToDefaults() -> (previousOptions: DocumentConversionOptions, previousPresetID: String?, previousExcluded: [String: Set<Int>]) {
+        let snapshot = (options, selectedPresetID, excludedChapterLinesByPath)
         options = DocumentConversionOptions()
         selectedPresetID = "to-pdf-print"
-        excludedChapterLines.removeAll()
+        excludedChapterLinesByPath.removeAll()
         return snapshot
     }
 
-    public func restoreSnapshot(_ snapshot: (previousOptions: DocumentConversionOptions, previousPresetID: String?, previousExcluded: Set<Int>)) {
+    public func restoreSnapshot(_ snapshot: (previousOptions: DocumentConversionOptions, previousPresetID: String?, previousExcluded: [String: Set<Int>])) {
         options = snapshot.previousOptions
         selectedPresetID = snapshot.previousPresetID
-        excludedChapterLines = snapshot.previousExcluded
+        excludedChapterLinesByPath = snapshot.previousExcluded
     }
 
     public func syncExcludedChaptersToOptions() {
-        options.epubExcludedChapterLines = Array(excludedChapterLines).sorted()
+        var map: [String: [Int]] = [:]
+        for (path, lines) in excludedChapterLinesByPath where !path.isEmpty && !lines.isEmpty {
+            map[path] = Array(lines).sorted()
+        }
+        options.epubExcludedChapterLinesByPath = map
+        options.epubExcludedChapterLines = excludedChapterLinesByPath[previewSourcePath].map { Array($0).sorted() } ?? []
     }
 
-    public func refreshChapterPreview(from service: DocumentConverterService, lang: AppLanguage) {
-        guard let first = service.items.first(where: {
-            let e = $0.inputURL.pathExtension.lowercased()
-            return e == "txt" || e == "md" || e == "markdown"
-        }) else {
+    public func refreshChapterPreview(from service: DocumentConverterService, lang: AppLanguage, targetURL: URL? = nil) {
+        let candidates = previewableItems(from: service)
+        let chosen: URL? = {
+            if let targetURL { return targetURL }
+            if !previewSourcePath.isEmpty,
+               let existing = candidates.first(where: { $0.inputURL.standardizedFileURL.path == previewSourcePath }) {
+                return existing.inputURL
+            }
+            return candidates.first?.inputURL
+        }()
+        guard let fileURL = chosen else {
             previewChapters = []
             previewHasVolumes = false
+            previewSourcePath = ""
             previewSourceFilename = ""
             previewDetectedEncoding = ""
             previewDetectedLanguage = ""
-            previewError = L10n.t("队列中没有可预览章节的 TXT 或 Markdown 文件", "No TXT or Markdown file in queue to preview", lang)
+            previewIsLoading = false
+            previewError = L10n.t("队列中没有可预览章节的文件", "No previewable document in queue", lang)
             return
         }
-        previewSourceFilename = first.inputURL.lastPathComponent
-        do {
-            let decoded = try TextEncodingDetector.readTextFile(at: first.inputURL)
-            previewDetectedEncoding = decoded.encodingName
-            let analysis = PlainTextBookStructurer.analyzeChapters(
-                rawText: decoded.text,
-                rulePreset: options.epubChapterRule,
-                customRegex: options.epubCustomChapterRegex
-            )
-            previewChapters = analysis.chapters
-            previewHasVolumes = analysis.hasVolumes
-            previewDetectedLanguage = analysis.detectedLanguage
-            previewError = nil
-        } catch {
-            previewChapters = []
-            previewHasVolumes = false
-            previewError = error.localizedDescription
+        let stdPath = fileURL.standardizedFileURL.path
+        previewSourcePath = stdPath
+        previewSourceFilename = fileURL.lastPathComponent
+        previewError = nil
+
+        let ext = fileURL.pathExtension.lowercased()
+        let rule = options.epubChapterRule
+        let customRegex = options.epubCustomChapterRegex
+        let pandocPath = service.pandocPath
+
+        if ext == "txt" {
+            do {
+                let decoded = try TextEncodingDetector.readTextFile(at: fileURL)
+                previewDetectedEncoding = decoded.encodingName
+                let analysis = PlainTextBookStructurer.analyzeChapters(
+                    rawText: decoded.text,
+                    rulePreset: rule,
+                    customRegex: customRegex
+                )
+                previewChapters = analysis.chapters
+                previewHasVolumes = analysis.hasVolumes
+                previewDetectedLanguage = analysis.detectedLanguage
+                previewIsLoading = false
+            } catch {
+                previewChapters = []
+                previewHasVolumes = false
+                previewIsLoading = false
+                previewError = error.localizedDescription
+            }
+            return
+        }
+
+        if ext == "md" || ext == "markdown" {
+            do {
+                let decoded = try TextEncodingDetector.readTextFile(at: fileURL)
+                previewDetectedEncoding = decoded.encodingName
+                let fm = PlainTextBookStructurer.parseYAMLFrontmatter(decoded.text)
+                let res = PlainTextBookStructurer.analyzeMarkdownChapters(
+                    fm.body,
+                    rulePreset: rule,
+                    customRegex: customRegex
+                )
+                previewChapters = res.analysis.chapters
+                previewHasVolumes = res.analysis.hasVolumes
+                previewDetectedLanguage = fm.lang ?? res.analysis.detectedLanguage
+                previewIsLoading = false
+            } catch {
+                previewChapters = []
+                previewHasVolumes = false
+                previewIsLoading = false
+                previewError = error.localizedDescription
+            }
+            return
+        }
+
+        // DOCX / HTML preview runs extraction asynchronously off the main actor.
+        previewIsLoading = true
+        previewChapters = []
+        previewDetectedEncoding = ext.uppercased()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let extracted: Result<(BookStructureAnalysis, String), Error> = Result {
+                if let pandocPath {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: pandocPath)
+                    proc.arguments = [fileURL.path, "-t", "gfm", "--wrap=none"]
+                    let out = Pipe()
+                    proc.standardOutput = out
+                    proc.standardError = FileHandle.nullDevice
+                    try proc.run()
+                    let data = out.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    if proc.terminationStatus == 0 {
+                        let md = String(decoding: data, as: UTF8.self)
+                        let res = PlainTextBookStructurer.analyzeMarkdownChapters(md, rulePreset: rule, customRegex: customRegex)
+                        return (res.analysis, "Pandoc")
+                    }
+                }
+                if ext == "html" || ext == "htm" {
+                    let decoded = try TextEncodingDetector.readTextFile(at: fileURL)
+                    let stripped = decoded.text
+                        .replacingOccurrences(of: #"<(?:/p|/div|/h[1-6]|br)\b[^>]*>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+                        .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                    let analysis = PlainTextBookStructurer.analyzeChapters(rawText: stripped, rulePreset: rule, customRegex: customRegex)
+                    return (analysis, decoded.encodingName)
+                }
+                throw DocumentConverterError.pandocRequired(sourceExt: ext, targetFormat: .epub)
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.previewSourcePath == stdPath else { return }
+                self.previewIsLoading = false
+                switch extracted {
+                case .success(let (analysis, enc)):
+                    self.previewChapters = analysis.chapters
+                    self.previewHasVolumes = analysis.hasVolumes
+                    self.previewDetectedLanguage = analysis.detectedLanguage
+                    self.previewDetectedEncoding = enc
+                    self.previewError = nil
+                case .failure(let err):
+                    self.previewChapters = []
+                    self.previewHasVolumes = false
+                    self.previewError = err.localizedDescription
+                }
+            }
         }
     }
 }
@@ -511,10 +621,7 @@ public struct DocumentConverterWorkbenchView: View {
                         )
                         .toggleStyle(.checkbox)
                         Spacer(minLength: DS.Space.xs)
-                        let hasPreviewable = service.items.contains {
-                            let e = $0.inputURL.pathExtension.lowercased()
-                            return e == "txt" || e == "md" || e == "markdown"
-                        }
+                        let hasPreviewable = !uiState.previewableItems(from: service).isEmpty
                         Button(t("预览章节…", "Preview Chapters…")) {
                             uiState.refreshChapterPreview(from: service, lang: lang)
                             uiState.showChapterPreviewSheet = true
@@ -679,6 +786,9 @@ public struct DocumentConverterWorkbenchView: View {
                         let selected = uiState.options.outputFormat == format
                         Button {
                             uiState.options.outputFormat = format
+                            if format == .epub {
+                                uiState.options.includeTOC = true
+                            }
                             uiState.selectedPresetID = nil
                         } label: {
                             Text(format.shortBadge)
@@ -1320,6 +1430,23 @@ public struct DocumentConverterWorkbenchView: View {
             }
 
             HStack(spacing: DS.Space.m) {
+                let candidates = uiState.previewableItems(from: service)
+                if candidates.count > 1 {
+                    Picker(t("文件", "File"), selection: Binding(
+                        get: { uiState.previewSourcePath },
+                        set: { nextPath in
+                            if let item = candidates.first(where: { $0.inputURL.standardizedFileURL.path == nextPath }) {
+                                uiState.refreshChapterPreview(from: service, lang: lang, targetURL: item.inputURL)
+                            }
+                        }
+                    )) {
+                        ForEach(candidates) { item in
+                            Text(item.inputURL.lastPathComponent).tag(item.inputURL.standardizedFileURL.path)
+                        }
+                    }
+                    .frame(maxWidth: 220)
+                }
+
                 Picker(t("规则", "Rule"), selection: $uiState.options.epubChapterRule) {
                     ForEach(ChapterRulePreset.allCases) { rule in
                         Text(rule.localizedLabel(lang)).tag(rule)
@@ -1354,7 +1481,15 @@ public struct DocumentConverterWorkbenchView: View {
 
             Divider()
 
-            if let err = uiState.previewError {
+            if uiState.previewIsLoading {
+                HStack(spacing: DS.Space.s) {
+                    ProgressView().controlSize(.small)
+                    Text(t("正在提取章节结构…", "Extracting chapters…"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let err = uiState.previewError {
                 StatusLine(err, kind: .warning)
                 Spacer()
             } else if uiState.previewChapters.isEmpty {

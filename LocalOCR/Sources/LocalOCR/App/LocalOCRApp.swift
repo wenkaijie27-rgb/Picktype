@@ -44,6 +44,10 @@ struct LocalOCRApp: App {
                 openLexicon: {
                     lifecycle.uiState.lexiconBrowser.section = .session
                     lifecycle.showSettingsWindow(tab: .lexicon)
+                },
+                openModelsForRole: { role in
+                    lifecycle.uiState.openModelLibrary(role: role)
+                    lifecycle.showSettingsWindow(tab: .modelLibrary)
                 }
             )
             .navigationTitle(t("批量 OCR", "Batch OCR"))
@@ -64,6 +68,14 @@ struct LocalOCRApp: App {
                 openSubtitleSettings: {
                     lifecycle.uiState.lexiconBrowser.section = .tree
                     lifecycle.showSettingsWindow(tab: .lexicon)
+                },
+                openModels: {
+                    lifecycle.uiState.openModelLibrary(role: .speakers)
+                    lifecycle.showSettingsWindow(tab: .modelLibrary)
+                },
+                openModelsForRole: { role in
+                    lifecycle.uiState.openModelLibrary(role: role)
+                    lifecycle.showSettingsWindow(tab: .modelLibrary)
                 }
             )
             .navigationTitle(t("视频生成字幕", "Subtitles"))

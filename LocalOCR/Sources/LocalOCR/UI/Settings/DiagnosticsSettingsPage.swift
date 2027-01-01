@@ -29,8 +29,8 @@ struct DiagnosticsSettingsPage: View {
             mcpStatus: uiState.localMCPStatus,
             domain: uiState.selectedDiagnosticDomain,
             userDescription: uiState.diagnosticUserDescription,
-            rawLogText: DiagnosticSessionStore.shared.readCombinedLogText(maxBytes: 96_000, includeServerLog: true),
-            recentErrors: DiagnosticSessionStore.shared.recentErrorLines(limit: 40),
+            rawLogText: uiState.cachedDiagnosticRawLogText,
+            recentErrors: uiState.cachedDiagnosticRecentErrors,
             language: lang
         )
         return AIDiagnosticPromptBuilder.build(template: uiState.selectedPromptTemplate, context: context)
@@ -56,6 +56,7 @@ struct DiagnosticsSettingsPage: View {
         .onAppear {
             uiState.diagnosticStorageStats = DiagnosticSessionStore.shared.storageStats()
             uiState.localMCPStatus = localMCPServer.status
+            uiState.refreshDiagnosticLogCache()
         }
         .sheet(isPresented: Binding(
             get: { uiState.showingFixImportSheet },
@@ -73,23 +74,6 @@ struct DiagnosticsSettingsPage: View {
                     uiState.showingFixImportSheet = false
                     uiState.fixImportDraftText = ""
                     uiState.fixImportError = nil
-                }
-            )
-            .preferredColorScheme(settings.appAppearanceMode.colorScheme)
-        }
-        .sheet(item: Binding(
-            get: { uiState.pendingFixPatchPreview },
-            set: { uiState.pendingFixPatchPreview = $0 }
-        )) { preview in
-            PicktypeFixPatchPreviewSheet(
-                preview: preview,
-                lang: lang,
-                onApply: {
-                    uiState.pendingFixPatchPreview = nil
-                    onApplyFixPatch(preview)
-                },
-                onCancel: {
-                    uiState.pendingFixPatchPreview = nil
                 }
             )
             .preferredColorScheme(settings.appAppearanceMode.colorScheme)
@@ -193,6 +177,11 @@ struct DiagnosticsSettingsPage: View {
 
                     Spacer()
 
+                    Button(t("刷新日志", "Refresh Logs")) {
+                        uiState.refreshDiagnosticLogCache()
+                    }
+                    .controlSize(.small)
+
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(result.prompt, forType: .string)
@@ -279,7 +268,7 @@ struct DiagnosticsSettingsPage: View {
                             maxAgeDays: settings.diagnosticLogMaxAgeDays,
                             maxSizeMB: settings.diagnosticLogMaxSizeMB
                         )
-                        uiState.diagnosticStorageStats = DiagnosticSessionStore.shared.storageStats()
+                        uiState.refreshDiagnosticLogCache()
                         uiState.diagnosticStatusMessage = t("已完成日志清理", "Pruned expired logs")
                     }
                     .controlSize(.small)
@@ -293,7 +282,7 @@ struct DiagnosticsSettingsPage: View {
                             confirmTitle: t("清空", "Clear")
                         ) {
                             try? DiagnosticSessionStore.shared.clearAllLogs()
-                            uiState.diagnosticStorageStats = DiagnosticSessionStore.shared.storageStats()
+                            uiState.refreshDiagnosticLogCache()
                         }
                     }
                     .controlSize(.small)

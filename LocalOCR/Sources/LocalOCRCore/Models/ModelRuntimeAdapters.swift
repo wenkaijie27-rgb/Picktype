@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreML
 import CoreVideo
+import CryptoKit
 import Foundation
 
 /// The outcome of checking a model: usable, or why not.
@@ -200,6 +201,147 @@ public struct WhisperCppRuntimeAdapter: ModelRuntimeAdapter {
 
 // MARK: - Core ML (.mlpackage / .mlmodelc)
 
+/// Materializes CoreML `.mlpackage` bundles (dereferencing chained Hugging Face relative symlinks)
+/// and caches compiled `.mlmodelc` outputs under a content fingerprint so external drives and
+/// symlinked `models/` directories never fail with `NSCocoaErrorDomain Code=4 weight.bin missing`.
+public enum CoreMLPackageMaterializer {
+    public static func materializeMLPackage(at sourceURL: URL, into parentDir: URL? = nil) throws -> URL {
+        let fm = FileManager.default
+        let resolvedRoot = sourceURL.resolvingSymlinksInPath().standardizedFileURL
+        let baseParent = parentDir ?? fm.temporaryDirectory.appendingPathComponent("localocr_mlpkg_\(UUID().uuidString)", isDirectory: true)
+        let destRoot = baseParent.appendingPathComponent(sourceURL.lastPathComponent, isDirectory: true)
+        if fm.fileExists(atPath: destRoot.path) {
+            try fm.removeItem(at: destRoot)
+        }
+        try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+
+        guard let enumerator = fm.enumerator(
+            at: resolvedRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return destRoot
+        }
+
+        let baseCount = resolvedRoot.pathComponents.count
+        for case let itemURL as URL in enumerator {
+            let relComps = Array(itemURL.standardizedFileURL.pathComponents.dropFirst(baseCount))
+            guard !relComps.isEmpty else { continue }
+            var destURL = destRoot
+            for comp in relComps {
+                destURL.appendPathComponent(comp)
+            }
+            let realTarget = itemURL.resolvingSymlinksInPath()
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: realTarget.path, isDirectory: &isDir) {
+                if isDir.boolValue {
+                    try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+                } else {
+                    try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: destURL.path) {
+                        try fm.removeItem(at: destURL)
+                    }
+                    try fm.copyItem(at: realTarget, to: destURL)
+                }
+            } else {
+                let relPath = relComps.joined(separator: "/")
+                throw NSError(
+                    domain: "LocalOCR.CoreML",
+                    code: NSFileNoSuchFileError,
+                    userInfo: [NSLocalizedDescriptionKey: L10n.now("模型包里的文件链接已失效：\(relPath)", "Broken link inside model package: \(relPath)")]
+                )
+            }
+        }
+        return destRoot
+    }
+
+    public static func contentFingerprint(for packageURL: URL) -> String {
+        let fm = FileManager.default
+        let resolvedRoot = packageURL.resolvingSymlinksInPath().standardizedFileURL
+        var hasher = SHA256()
+
+        let manifestURL = resolvedRoot.appendingPathComponent("Manifest.json").resolvingSymlinksInPath()
+        if let manifestData = try? Data(contentsOf: manifestURL) {
+            hasher.update(data: manifestData)
+        } else {
+            hasher.update(data: Data(resolvedRoot.path.utf8))
+        }
+
+        let dataDir = resolvedRoot.appendingPathComponent("Data", isDirectory: true)
+        if let enumerator = fm.enumerator(
+            at: dataDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let baseCount = resolvedRoot.pathComponents.count
+            var entries: [String] = []
+            for case let item as URL in enumerator {
+                let relComps = Array(item.standardizedFileURL.pathComponents.dropFirst(baseCount))
+                guard !relComps.isEmpty else { continue }
+                let real = item.resolvingSymlinksInPath()
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: real.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+                let attrs = try? fm.attributesOfItem(atPath: real.path)
+                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+                let mtime = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+                entries.append("\(relComps.joined(separator: "/"))|\(size)|\(mtime)")
+            }
+            entries.sort()
+            for e in entries {
+                hasher.update(data: Data((e + "\n").utf8))
+            }
+        }
+
+        let digest = hasher.finalize()
+        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func compileCached(packageURL: URL, cacheDirectory: URL? = nil) throws -> URL {
+        let fm = FileManager.default
+        if packageURL.pathExtension.lowercased() == "mlmodelc" {
+            return packageURL.resolvingSymlinksInPath()
+        }
+        let caches = cacheDirectory ?? (
+            fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        ).appendingPathComponent("LocalOCR/CoreMLCache", isDirectory: true)
+        try fm.createDirectory(at: caches, withIntermediateDirectories: true)
+
+        let stem = packageURL.deletingPathExtension().lastPathComponent
+        let fingerprint = contentFingerprint(for: packageURL)
+        let target = caches.appendingPathComponent("\(stem)_\(fingerprint).mlmodelc", isDirectory: true)
+        if fm.fileExists(atPath: target.appendingPathComponent("coremldata.bin").path) {
+            return target
+        }
+
+        let tempParent = fm.temporaryDirectory.appendingPathComponent("localocr_mlpkg_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempParent) }
+        let materialized = try materializeMLPackage(at: packageURL, into: tempParent)
+        let compiledTemp = try MLModel.compileModel(at: materialized)
+        defer { try? fm.removeItem(at: compiledTemp) }
+
+        let stagedTarget = caches.appendingPathComponent(".\(stem)_\(fingerprint).tmp.\(UUID().uuidString).mlmodelc", isDirectory: true)
+        defer { try? fm.removeItem(at: stagedTarget) }
+        try fm.moveItem(at: compiledTemp, to: stagedTarget)
+
+        if fm.fileExists(atPath: target.appendingPathComponent("coremldata.bin").path) {
+            return target
+        }
+        if fm.fileExists(atPath: target.path) {
+            try? fm.removeItem(at: target)
+        }
+        do {
+            try fm.moveItem(at: stagedTarget, to: target)
+            return target
+        } catch {
+            // Concurrent writer won the race and finished populating target.
+            if fm.fileExists(atPath: target.appendingPathComponent("coremldata.bin").path) {
+                return target
+            }
+            throw error
+        }
+    }
+}
+
 public struct CoreMLRuntimeAdapter: ModelRuntimeAdapter {
     public init() {}
     public var runtime: ModelRuntime { .coreML }
@@ -243,7 +385,35 @@ public struct CoreMLRuntimeAdapter: ModelRuntimeAdapter {
         }
         guard let model = loadablePath(in: installed) else { return .failed(L10n.now("没有 Core ML 模型文件", "No Core ML model file")) }
         if model.pathExtension.lowercased() == "mlpackage" {
-            return fm.fileExists(atPath: model.appendingPathComponent("Manifest.json").path) ? .passed : .failed(L10n.now("模型包不完整", "The model package is incomplete"))
+            let resolvedRoot = model.resolvingSymlinksInPath().standardizedFileURL
+            let manifestURL = resolvedRoot.appendingPathComponent("Manifest.json").resolvingSymlinksInPath()
+            guard fm.fileExists(atPath: manifestURL.path) else {
+                return .failed(L10n.now("模型包不完整（缺少 Manifest.json）", "The model package is incomplete (Manifest.json missing)"))
+            }
+            let dataDir = resolvedRoot.appendingPathComponent("Data", isDirectory: true)
+            var foundModelSpec = false
+            if let enumerator = fm.enumerator(
+                at: dataDir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: []
+            ) {
+                let baseCount = resolvedRoot.pathComponents.count
+                for case let itemURL as URL in enumerator {
+                    let real = itemURL.resolvingSymlinksInPath()
+                    var isDir: ObjCBool = false
+                    if !fm.fileExists(atPath: real.path, isDirectory: &isDir) {
+                        let rel = itemURL.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/")
+                        return .failed(L10n.now("模型文件链接已失效：\(rel)", "Model file link is broken: \(rel)"))
+                    }
+                    let lower = itemURL.lastPathComponent.lowercased()
+                    if !isDir.boolValue && (lower.hasSuffix(".mlmodel") || lower.hasSuffix(".mil")) {
+                        foundModelSpec = true
+                    }
+                }
+            }
+            return foundModelSpec
+                ? .passed
+                : .failed(L10n.now("模型包不完整（缺少权重或结构文件）", "The model package is incomplete (missing model spec)"))
         }
         let parts = (try? fm.contentsOfDirectory(atPath: model.path)) ?? []
         return parts.contains("coremldata.bin") ? .passed : .failed(L10n.now("编译后的模型不完整", "The compiled model is incomplete"))
@@ -260,16 +430,16 @@ public struct CoreMLRuntimeAdapter: ModelRuntimeAdapter {
         return await Task.detached(priority: .utility) { Self.loadAndPredict(model) }.value
     }
 
-    /// Compiles if needed, loads on the CPU, and predicts once with blank inputs of the declared shapes.
+    /// Compiles (with symlink materialization and content-hash cache) if needed, loads on CPU,
+    /// and predicts once with blank inputs of the declared shapes.
     static func loadAndPredict(_ url: URL) -> ModelCheckResult {
         do {
-            var compiledURL = url
-            var tempCompiled: URL?
+            let compiledURL: URL
             if url.pathExtension.lowercased() == "mlpackage" {
-                compiledURL = try MLModel.compileModel(at: url)
-                tempCompiled = compiledURL
+                compiledURL = try CoreMLPackageMaterializer.compileCached(packageURL: url)
+            } else {
+                compiledURL = url.resolvingSymlinksInPath()
             }
-            defer { if let tempCompiled { try? FileManager.default.removeItem(at: tempCompiled) } }
             let config = MLModelConfiguration()
             config.computeUnits = .cpuOnly
             let model = try MLModel(contentsOf: compiledURL, configuration: config)
@@ -391,6 +561,21 @@ private final class TimeoutFlag: @unchecked Sendable {
     var value: Bool { lock.lock(); defer { lock.unlock() }; return fired }
 }
 
+private final class PipeDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+}
+
 enum ProcessRunner {
     static func run(executable: String, arguments: [String], timeout: TimeInterval) async -> ProcessResult {
         await withCheckedContinuation { continuation in
@@ -401,24 +586,54 @@ enum ProcessRunner {
                 let pipe = Pipe()
                 proc.standardOutput = pipe
                 proc.standardError = pipe
+                let buffer = PipeDataBuffer()
+                let readHandle = pipe.fileHandleForReading
+                readHandle.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    if !chunk.isEmpty {
+                        buffer.append(chunk)
+                    } else {
+                        handle.readabilityHandler = nil
+                    }
+                }
                 do {
                     try proc.run()
                 } catch {
+                    readHandle.readabilityHandler = nil
+                    try? readHandle.close()
                     continuation.resume(returning: ProcessResult(exitCode: -1, output: error.localizedDescription, timedOut: false))
                     return
                 }
                 let flag = TimeoutFlag()
+                let pid = proc.processIdentifier
+                var killTimer: DispatchWorkItem?
                 let timer = DispatchWorkItem {
                     if proc.isRunning {
                         flag.set()
                         proc.terminate()
+                        let escalation = DispatchWorkItem {
+                            if proc.isRunning {
+                                kill(pid, SIGKILL)
+                            }
+                        }
+                        killTimer = escalation
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0, execute: escalation)
                     }
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
                 proc.waitUntilExit()
                 timer.cancel()
+                killTimer?.cancel()
+                readHandle.readabilityHandler = nil
                 let timedOut = flag.value
+                // If the process exited normally, drain any trailing buffered bytes;
+                // if timed out, skip readDataToEndOfFile so orphaned grandchildren holding the pipe cannot hang us.
+                if !timedOut {
+                    let tail = (try? readHandle.readToEnd()) ?? Data()
+                    if !tail.isEmpty { buffer.append(tail) }
+                }
+                try? readHandle.close()
+                let data = buffer.snapshot()
                 continuation.resume(returning: ProcessResult(
                     exitCode: proc.terminationStatus,
                     output: String(data: data, encoding: .utf8) ?? "",

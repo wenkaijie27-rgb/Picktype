@@ -199,7 +199,7 @@ struct LiteMainWindowView: View {
             onSelectNode: { node in
                 switch node.id {
                 case .shotFreeze:
-                    uiState.selectedSettingsTab = .general
+                    uiState.selectedSettingsTab = .ocr
                     openSettings()
                 case .shotVision:
                     uiState.selectedSettingsTab = .ocr
@@ -291,7 +291,7 @@ struct LiteMainWindowView: View {
             ) { parallaxOffset, _ in
                 VStack(alignment: .leading, spacing: 12) {
                     Button {
-                        coordinator.startScreenshotOCR()
+                        coordinator.startScreenshotOCR(hideMainWindowIfNeeded: true)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "text.viewfinder")

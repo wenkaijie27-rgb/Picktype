@@ -31,9 +31,9 @@ public final class PicktypeLocalMCPServer: @unchecked Sendable {
     private let appVersion: String
     private let isLite: Bool
     private let diagnosticsStore: DiagnosticSessionStore
-    private let settingsSnapshotProvider: @Sendable () -> AppSettingsSnapshot
-    private let modelsSummaryProvider: @Sendable () -> [[String: String]]
-    private let runtimeDiagnosticsProvider: @Sendable () -> RuntimeDiagnosticsReport?
+    private let settingsSnapshotProvider: @Sendable () async -> AppSettingsSnapshot
+    private let modelsSummaryProvider: @Sendable () async -> [[String: String]]
+    private let runtimeDiagnosticsProvider: @Sendable () async -> RuntimeDiagnosticsReport?
     private var onProposalReceived: @Sendable (PicktypeFixPatchPreview) -> Void
     private var onStatusChanged: @Sendable (LocalMCPStatus) -> Void
 
@@ -41,9 +41,9 @@ public final class PicktypeLocalMCPServer: @unchecked Sendable {
         appVersion: String,
         isLite: Bool,
         diagnosticsStore: DiagnosticSessionStore = .shared,
-        settingsSnapshotProvider: @escaping @Sendable () -> AppSettingsSnapshot,
-        modelsSummaryProvider: @escaping @Sendable () -> [[String: String]] = { [] },
-        runtimeDiagnosticsProvider: @escaping @Sendable () -> RuntimeDiagnosticsReport? = { nil },
+        settingsSnapshotProvider: @escaping @Sendable () async -> AppSettingsSnapshot,
+        modelsSummaryProvider: @escaping @Sendable () async -> [[String: String]] = { [] },
+        runtimeDiagnosticsProvider: @escaping @Sendable () async -> RuntimeDiagnosticsReport? = { nil },
         onProposalReceived: @escaping @Sendable (PicktypeFixPatchPreview) -> Void = { _ in },
         onStatusChanged: @escaping @Sendable (LocalMCPStatus) -> Void = { _ in }
     ) {
@@ -307,13 +307,13 @@ public final class PicktypeLocalMCPServer: @unchecked Sendable {
                 return encodeJSONRPCError(id: rpcID, code: -32602, message: "Missing tool name")
             }
             let args = params["arguments"] as? [String: Any] ?? [:]
-            return handleToolCall(id: rpcID, name: toolName, arguments: args)
+            return await handleToolCall(id: rpcID, name: toolName, arguments: args)
         default:
             return encodeJSONRPCError(id: rpcID, code: -32601, message: "Method not found: \(method)")
         }
     }
 
-    private func handleToolCall(id: Any, name: String, arguments: [String: Any]) -> Data {
+    private func handleToolCall(id: Any, name: String, arguments: [String: Any]) async -> Data {
         switch name {
         case "get_diagnostics":
             let hardware = HardwareProfile.detect()
@@ -329,7 +329,7 @@ public final class PicktypeLocalMCPServer: @unchecked Sendable {
                 "recentErrors": diagnosticsStore.recentErrorLines(limit: 40),
                 "logTail": logText
             ]
-            if let diag = runtimeDiagnosticsProvider(),
+            if let diag = await runtimeDiagnosticsProvider(),
                let d = try? JSONEncoder().encode(diag),
                let obj = try? JSONSerialization.jsonObject(with: d) {
                 payload["runtimeDiagnostics"] = obj
@@ -337,7 +337,7 @@ public final class PicktypeLocalMCPServer: @unchecked Sendable {
             return toolJSONResult(id: id, object: payload)
 
         case "inspect_settings":
-            var snap = settingsSnapshotProvider()
+            var snap = await settingsSnapshotProvider()
             snap.customPersonaPrompt = SensitiveDataRedactor.redact(snap.customPersonaPrompt)
             snap.subtitleCustomHotwords = SensitiveDataRedactor.redact(snap.subtitleCustomHotwords)
             guard let data = try? JSONEncoder().encode(snap),
@@ -347,7 +347,7 @@ public final class PicktypeLocalMCPServer: @unchecked Sendable {
             return toolJSONResult(id: id, object: obj)
 
         case "inspect_models":
-            let models = modelsSummaryProvider()
+            let models = await modelsSummaryProvider()
             return toolJSONResult(id: id, object: [
                 "edition": isLite ? "Picktype Lite" : "Picktype",
                 "count": models.count,
@@ -362,9 +362,10 @@ public final class PicktypeLocalMCPServer: @unchecked Sendable {
                 return toolTextResult(id: id, text: "Missing required string argument 'patch_json'.", isError: true)
             }
             do {
+                let currentSnapshot = await settingsSnapshotProvider()
                 let preview = try PicktypeFixPatchCodec.parseAndPreview(
                     rawInput: patchJSON,
-                    currentSnapshot: settingsSnapshotProvider(),
+                    currentSnapshot: currentSnapshot,
                     isLite: isLite,
                     sourceLabel: "Local MCP Agent"
                 )

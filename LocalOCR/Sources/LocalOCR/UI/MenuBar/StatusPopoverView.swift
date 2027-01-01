@@ -319,7 +319,7 @@ struct StatusPopoverView: View {
                     settings.scrollCaptureAutoOCR.toggle()
                 }
             ) {
-                closePopover()
+                closePopoverImmediately()
                 onStartScrollCapture()
             }
         case .colorPicker:
@@ -339,7 +339,7 @@ struct StatusPopoverView: View {
                     }
                 }
             ) {
-                closePopover()
+                closePopoverImmediately()
                 onStartColorPicker()
             }
         case .meetingRecorder:

@@ -204,6 +204,25 @@ public final class LiteInteractionState {
     var pendingFixPatchPreview: PicktypeFixPatchPreview? = nil
     var localMCPStatus: LocalMCPStatus = LocalMCPStatus()
     var showingMCPTokenPlaintext: Bool = false
+    var cachedDiagnosticRawLogText: String = ""
+    var cachedDiagnosticRecentErrors: [String] = []
+    @ObservationIgnored private var logCacheTask: Task<Void, Never>?
+
+    func refreshDiagnosticLogCache() {
+        logCacheTask?.cancel()
+        logCacheTask = Task.detached(priority: .utility) { [weak self] in
+            let combined = DiagnosticSessionStore.shared.readCombinedLogText(maxBytes: 96_000, includeServerLog: false)
+            let errors = DiagnosticSessionStore.shared.recentErrorLines(limit: 40)
+            let stats = DiagnosticSessionStore.shared.storageStats()
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.cachedDiagnosticRawLogText = combined
+                self.cachedDiagnosticRecentErrors = errors
+                self.diagnosticStorageStats = stats
+            }
+        }
+    }
     var draftLiteWidgets: [PopoverWidgetID] = []
     var popoverSaveNotice: String? = nil
     var translationTestInput: String = "君の名は。Quick Vision OCR & Live Translation test."
@@ -257,6 +276,7 @@ public final class LiteOCRCoordinator {
     /// A translation started or ended: the status bar redraws, the HUD does not start over.
     public var onTranslatingChanged: (() -> Void)?
     public var onTranslationAnnounced: ((_ itemID: UUID, _ announcement: TranslationAnnouncement) -> Void)?
+    public var onRequestHideMainWindow: (() -> Bool)?
     public var telemetry: PipelineTelemetryStore?
     /// The last run started from a screenshot (not a dropped file), so capturing again makes sense.
     public private(set) var lastInputWasCapture = false
@@ -326,7 +346,7 @@ public final class LiteOCRCoordinator {
         retrySource = nil
     }
 
-    public func startScreenshotOCR() {
+    public func startScreenshotOCR(hideMainWindowIfNeeded: Bool = false) {
         activeTask?.cancel()
         idleResetTask?.cancel()
         dropRetrySource()
@@ -334,6 +354,13 @@ public final class LiteOCRCoordinator {
 
         activeTask = Task { [weak self] in
             guard let self else { return }
+            if hideMainWindowIfNeeded, self.onRequestHideMainWindow?() == true {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else {
+                    self.setStatus(.idle)
+                    return
+                }
+            }
             self.setStatus(.capturing)
             DiagnosticSessionStore.shared.record(
                 level: .info,
@@ -342,15 +369,16 @@ public final class LiteOCRCoordinator {
                 message: "Started interactive screenshot capture (freeze=\(self.settings.freezeScreenOnCapture))"
             )
             do {
-                guard let captured = try await self.captureProvider.captureInteractive(excludeOwnApp: false) else {
+                guard let captured = try await self.captureProvider.captureInteractive(excludeOwnApp: hideMainWindowIfNeeded) else {
+                    self.setStatus(.idle)
+                    return
+                }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: captured.fileURL)
                     self.setStatus(.idle)
                     return
                 }
                 SoundFeedbackService.shared.play(.captureShutter, enabled: self.settings.playSound)
-                guard !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: captured.fileURL)
-                    return
-                }
                 await self.recognize(captured.fileURL, owned: true, cgImage: captured.cgImage)
             } catch is CancellationError {
                 self.setStatus(.idle)
@@ -395,16 +423,20 @@ public final class LiteOCRCoordinator {
                 )
             }
             if owned { try? FileManager.default.removeItem(at: url) }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                telemetry?.reset(.screenshotOCR)
+                return
+            }
 
             let cleaned = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else {
+                telemetry?.reset(.screenshotOCR)
                 setStatus(.emptyCapture)
                 scheduleIdleReset(after: .seconds(1.8))
                 return
             }
 
-            clipboard.write(cleaned)
+            let visionChangeCount = clipboard.write(cleaned)
             SoundFeedbackService.shared.play(.ocrComplete, enabled: settings.playSound)
 
             let item = LiteOCRItem(
@@ -428,7 +460,12 @@ public final class LiteOCRCoordinator {
 
             if settings.autoTranslateScreenshot {
                 telemetry?.enterStage(.screenshotOCR, stage: .shotTranslate, blueprint: shotBP, progress: 0.85, detail: nil)
-                translateItem(id: item.id, overwriteClipboardIfConfigured: true, origin: .automatic)
+                translateItem(
+                    id: item.id,
+                    overwriteClipboardIfConfigured: true,
+                    origin: .automatic,
+                    expectedClipboardChangeCount: visionChangeCount
+                )
             } else {
                 telemetry?.finishRun(.screenshotOCR, blueprint: shotBP, outputCount: 1)
             }
@@ -436,15 +473,22 @@ public final class LiteOCRCoordinator {
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else {
                 if owned { try? FileManager.default.removeItem(at: url) }
+                telemetry?.reset(.screenshotOCR)
                 return
             }
             retrySource = (url, owned)
+            telemetry?.failStage(.screenshotOCR, stage: .shotVision, message: error.localizedDescription)
             setStatus(.error(error.localizedDescription))
             scheduleIdleReset(after: .seconds(3.0))
         }
     }
 
-    public func translateItem(id: UUID, overwriteClipboardIfConfigured: Bool = false, origin: TranslationOrigin = .window) {
+    public func translateItem(
+        id: UUID,
+        overwriteClipboardIfConfigured: Bool = false,
+        origin: TranslationOrigin = .window,
+        expectedClipboardChangeCount: Int? = nil
+    ) {
         guard let item = history.first(where: { $0.id == id }) else { return }
         let source = item.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty else { return }
@@ -498,6 +542,9 @@ public final class LiteOCRCoordinator {
                 self.hudTranslationID = nil
                 if Task.isCancelled {
                     self.mutateItem(id: id) { $0.isTranslating = false }
+                    if self.telemetry?.snapshot(for: .screenshotOCR).isRunning == true {
+                        self.telemetry?.reset(.screenshotOCR)
+                    }
                     self.onTranslatingChanged?()
                     return
                 }
@@ -517,10 +564,19 @@ public final class LiteOCRCoordinator {
                     message: "Translated via \(res.engineLabel) in \(res.elapsedMs) ms"
                 )
 
-                let copied = overwriteClipboardIfConfigured && self.settings.copyTranslationToClipboard && !res.translatedText.isEmpty
-                if copied {
-                    self.clipboard.write(res.translatedText)
-                    SoundFeedbackService.shared.play(.copyClick, enabled: self.settings.playSound)
+                let copied: Bool
+                if overwriteClipboardIfConfigured && self.settings.copyTranslationToClipboard && !res.translatedText.isEmpty {
+                    if origin == .automatic, let expected = expectedClipboardChangeCount {
+                        copied = self.clipboard.overwriteIfUnchanged(res.translatedText, expectedChangeCount: expected)
+                    } else {
+                        self.clipboard.write(res.translatedText)
+                        copied = true
+                    }
+                    if copied {
+                        SoundFeedbackService.shared.play(.copyClick, enabled: self.settings.playSound)
+                    }
+                } else {
+                    copied = false
                 }
                 if copied || origin == .hud {
                     self.onTranslationAnnounced?(id, .done(text: res.translatedText, engineLabel: res.engineLabel, copied: copied))
@@ -533,6 +589,13 @@ public final class LiteOCRCoordinator {
                 self.mutateItem(id: id) { entry in
                     entry.isTranslating = false
                     entry.translationError = cancelled ? nil : error.localizedDescription
+                }
+                if self.telemetry?.snapshot(for: .screenshotOCR).isRunning == true {
+                    if cancelled {
+                        self.telemetry?.reset(.screenshotOCR)
+                    } else {
+                        self.telemetry?.failStage(.screenshotOCR, stage: .shotTranslate, message: error.localizedDescription)
+                    }
                 }
                 self.onTranslatingChanged?()
                 if !cancelled {
@@ -570,6 +633,7 @@ public final class LiteOCRCoordinator {
         guard !history.isEmpty else { return nil }
         clearedHistory = history
         history.removeAll()
+        onTranslatingChanged?()
         clearRun += 1
         let run = clearRun
         let message = L10n.t("已清空 \(clearedHistory.count) 条记录", "Cleared \(clearedHistory.count) captures", settings.appLanguage)

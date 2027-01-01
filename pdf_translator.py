@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
@@ -348,9 +349,42 @@ def export_translated_pdf(
             cbz_pages_dir.mkdir(parents=True, exist_ok=True)
             cmd.extend(["--render-pages-dir", str(cbz_pages_dir)])
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        stderr_chunks: list[str] = []
+
+        def _drain_pdf_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for chunk in proc.stderr:
+                stderr_chunks.append(chunk)
+                if len(stderr_chunks) > 200:
+                    stderr_chunks.pop(0)
+
+        err_thread = threading.Thread(target=_drain_pdf_stderr, daemon=True)
+        err_thread.start()
+        try:
+            while proc.poll() is None:
+                if cancel_check and cancel_check():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    raise RuntimeError("任务已停止")
+                time.sleep(0.15)
+            err_thread.join(timeout=2)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            err_thread.join(timeout=1)
         if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or "生成原位翻译 PDF 失败")
+            raise RuntimeError("".join(stderr_chunks).strip() or "生成原位翻译 PDF 失败")
 
         if export_cbz_path is not None:
             pack_pages_to_cbz(cbz_pages_dir, export_cbz_path)

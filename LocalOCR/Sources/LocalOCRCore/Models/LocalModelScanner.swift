@@ -120,116 +120,153 @@ public struct InstalledModels: Sendable, Equatable {
 }
 
 public enum LocalModelScanner {
-    private static let excludedTopFolders: Set<String> = ["hub", "custom", "blobs", ".locks", "previous", ".staging"]
+    private static let excludedTopFolders: Set<String> = ["hub", "custom", "blobs", ".locks", "previous", ".staging", "speech"]
 
     /// Folder of the versions kept after an update, next to the role's own folder.
     public static let previousFolderName = "previous"
     public static let stagingFolderName = ".staging"
 
+    /// Converts an HF cache repo folder suffix (`org--foo--bar`) into `org/foo--bar` by replacing
+    /// only the FIRST `--`, matching `ocr_server.py`.
+    public static func decodeHFRepoID(fromFolderName rawName: String) -> String {
+        guard let range = rawName.range(of: "--") else { return rawName }
+        var copy = rawName
+        copy.replaceSubrange(range, with: "/")
+        return copy
+    }
+
     public static func scan(ocrBasePath: String) -> InstalledModels {
         let baseURL = URL(fileURLWithPath: (ocrBasePath as NSString).expandingTildeInPath, isDirectory: true)
         let modelsDir = baseURL.appendingPathComponent("models", isDirectory: true)
-        let customDir = modelsDir.appendingPathComponent("custom", isDirectory: true)
+        return scan(modelRoots: [modelsDir], primaryModelsDir: modelsDir)
+    }
+
+    public static func scan(modelRoots: [URL], primaryModelsDir: URL? = nil) -> InstalledModels {
+        let primary = primaryModelsDir ?? modelRoots.first ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let customDir = primary.appendingPathComponent("custom", isDirectory: true)
         var found: [DiscoveredModel] = []
+        var seenIDs = Set<String>()
 
-        // 1. HF cache: models/hub/models--*
-        let hubDir = modelsDir.appendingPathComponent("hub", isDirectory: true)
-        for entry in children(of: hubDir) where entry.lastPathComponent.hasPrefix("models--") && isDirectory(entry) {
-            guard let latest = latestSnapshot(in: entry) else { continue }
-            let rawName = String(entry.lastPathComponent.dropFirst("models--".count))
-            let repoID = rawName.replacingOccurrences(of: "--", with: "/")
-            guard let (role, runtime) = classify(at: latest, nameHint: repoID) else { continue }
-            found.append(DiscoveredModel(
-                id: repoID,
-                displayName: repoID.split(separator: "/").last.map(String.init) ?? repoID,
-                role: role,
-                runtime: runtime,
-                location: .hfCache,
-                path: latest.path,
-                sizeMB: directorySizeMB(at: entry)
-            ))
+        func addIfNew(_ model: DiscoveredModel) {
+            let key = model.id.lowercased()
+            guard seenIDs.insert(key).inserted else { return }
+            found.append(model)
         }
 
-        // 2. Versions kept after an update: models/previous/models--org--name@abc1234
-        let previousDir = modelsDir.appendingPathComponent(previousFolderName, isDirectory: true)
-        for entry in children(of: previousDir) where isDirectory(entry) {
-            let folder = latestSnapshot(in: entry) ?? entry
-            guard ModelRuntimeAdapters.hasLoadableFiles(at: folder) else { continue }
-            let raw = entry.lastPathComponent.hasPrefix("models--")
-                ? String(entry.lastPathComponent.dropFirst("models--".count)).replacingOccurrences(of: "--", with: "/")
-                : entry.lastPathComponent
-            guard let (role, runtime) = classify(at: folder, nameHint: raw) else { continue }
-            found.append(DiscoveredModel(
-                id: folder.path,
-                displayName: raw.split(separator: "/").last.map(String.init) ?? raw,
-                role: role,
-                runtime: runtime,
-                location: .previousVersion,
-                path: folder.path,
-                sizeMB: directorySizeMB(at: entry)
-            ))
+        for modelsDir in modelRoots where FileManager.default.fileExists(atPath: modelsDir.path) {
+            // 1. HF cache: models/hub/models--*
+            let hubDir = modelsDir.appendingPathComponent("hub", isDirectory: true)
+            for entry in children(of: hubDir) where entry.lastPathComponent.hasPrefix("models--") && isDirectory(entry) {
+                guard let latest = latestSnapshot(in: entry) else { continue }
+                let rawName = String(entry.lastPathComponent.dropFirst("models--".count))
+                let repoID = decodeHFRepoID(fromFolderName: rawName)
+                guard let (role, runtime) = classify(at: latest, nameHint: repoID) else { continue }
+                addIfNew(DiscoveredModel(
+                    id: repoID,
+                    displayName: repoID.split(separator: "/").last.map(String.init) ?? repoID,
+                    role: role,
+                    runtime: runtime,
+                    location: .hfCache,
+                    path: latest.path,
+                    sizeMB: directorySizeMB(at: entry)
+                ))
+            }
+
+            // 2. Versions kept after an update: models/previous/models--org--name@abc1234
+            let previousDir = modelsDir.appendingPathComponent(previousFolderName, isDirectory: true)
+            for entry in children(of: previousDir) where isDirectory(entry) {
+                let folder = latestSnapshot(in: entry) ?? entry
+                guard ModelRuntimeAdapters.hasLoadableFiles(at: folder) else { continue }
+                let raw = entry.lastPathComponent.hasPrefix("models--")
+                    ? decodeHFRepoID(fromFolderName: String(entry.lastPathComponent.dropFirst("models--".count)))
+                    : entry.lastPathComponent
+                guard let (role, runtime) = classify(at: folder, nameHint: raw) else { continue }
+                addIfNew(DiscoveredModel(
+                    id: folder.path,
+                    displayName: raw.split(separator: "/").last.map(String.init) ?? raw,
+                    role: role,
+                    runtime: runtime,
+                    location: .previousVersion,
+                    path: folder.path,
+                    sizeMB: directorySizeMB(at: entry)
+                ))
+            }
+
+            // 3. Folders the user put in models/ or models/custom/
+            let localCustomDir = modelsDir.appendingPathComponent("custom", isDirectory: true)
+            let localCandidates = children(of: modelsDir).filter { isDirectory($0) && !excludedTopFolders.contains($0.lastPathComponent) }
+                + children(of: localCustomDir).filter { isDirectory($0) }
+            for folder in localCandidates where ModelRuntimeAdapters.hasLoadableFiles(at: folder) {
+                guard let (role, runtime) = classify(at: folder, nameHint: folder.lastPathComponent) else { continue }
+                addIfNew(DiscoveredModel(
+                    id: folder.path,
+                    displayName: folder.lastPathComponent,
+                    role: role,
+                    runtime: runtime,
+                    location: .localFolder,
+                    path: folder.path,
+                    sizeMB: directorySizeMB(at: folder)
+                ))
+            }
         }
 
-        // 3. Folders the user put in models/ or models/custom/
-        let localCandidates = children(of: modelsDir).filter { isDirectory($0) && !excludedTopFolders.contains($0.lastPathComponent) }
-            + children(of: customDir).filter { isDirectory($0) }
-        for folder in localCandidates where ModelRuntimeAdapters.hasLoadableFiles(at: folder) {
-            guard let (role, runtime) = classify(at: folder, nameHint: folder.lastPathComponent) else { continue }
-            found.append(DiscoveredModel(
-                id: folder.path,
-                displayName: folder.lastPathComponent,
-                role: role,
-                runtime: runtime,
-                location: .localFolder,
-                path: folder.path,
-                sizeMB: directorySizeMB(at: folder)
-            ))
-        }
-
-        return InstalledModels(modelsDirectory: modelsDir, customDirectory: customDir, models: sortedByDefault(found))
+        return InstalledModels(modelsDirectory: primary, customDirectory: customDir, models: sortedByDefault(found))
     }
 
     /// whisper.cpp files (transcription and voice activity) in the speech model folder.
     public static func scanSpeechModels(transcribeBasePath: String) -> [DiscoveredModel] {
         let baseURL = URL(fileURLWithPath: (transcribeBasePath as NSString).expandingTildeInPath, isDirectory: true)
         let modelsDir = baseURL.appendingPathComponent("models", isDirectory: true)
-        let previousDir = modelsDir.appendingPathComponent(previousFolderName, isDirectory: true)
-        let fm = FileManager.default
+        return scanSpeechModels(roots: [modelsDir])
+    }
 
+    public static func scanSpeechModels(roots: [URL]) -> [DiscoveredModel] {
+        let fm = FileManager.default
         var result: [DiscoveredModel] = []
-        let current = children(of: modelsDir).map { ($0, false) }
-        let kept = children(of: previousDir).map { ($0, true) }
-        for (fileURL, isPrevious) in current + kept where fileURL.pathExtension.lowercased() == "bin" && !isDirectory(fileURL) {
-            let fileName = fileURL.lastPathComponent
-            let size = ((try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
-            let sizeMB = size > 0 ? max(1, Int((Double(size) / (1024.0 * 1024.0)).rounded())) : 0
-            let role: ModelRole = fileName.lowercased().contains("silero") || fileName.lowercased().contains("-vad") ? .voiceActivity : .transcribe
-            result.append(DiscoveredModel(
-                id: isPrevious ? fileURL.path : fileName,
-                displayName: fileName,
-                role: role,
-                runtime: .whisperCpp,
-                location: isPrevious ? .previousVersion : .speechFolder,
-                path: fileURL.path,
-                sizeMB: sizeMB,
-                hasAccelerator: role == .transcribe && hasMatchingCoreMLEncoder(for: fileURL)
-            ))
+        var seenIDs = Set<String>()
+
+        func addIfNew(_ model: DiscoveredModel) {
+            let key = model.id.lowercased()
+            guard seenIDs.insert(key).inserted else { return }
+            result.append(model)
         }
-        // MLX speech models: folders named after their repository ("mlx-community--Qwen3-ASR-0.6B-8bit").
-        let skip: Set<String> = [previousFolderName, stagingFolderName]
-        for (folder, isPrevious) in current + kept where isDirectory(folder) && !skip.contains(folder.lastPathComponent) {
-            guard MLXRuntimeAdapter().accepts(fileNames: ModelRuntimeAdapters.fileNames(in: folder)) else { continue }
-            let name = folder.lastPathComponent
-            let repoID = SpeechModelKind.repoID(forFolder: name.components(separatedBy: "@").first ?? name)
-            result.append(DiscoveredModel(
-                id: isPrevious ? folder.path : repoID,
-                displayName: repoID.split(separator: "/").last.map(String.init) ?? repoID,
-                role: SpeechModelKind.isAligner(repoID) ? .wordTimes : .transcribe,
-                runtime: .mlx,
-                location: isPrevious ? .previousVersion : .speechFolder,
-                path: folder.path,
-                sizeMB: directorySizeMB(at: folder)
-            ))
+
+        for modelsDir in roots where fm.fileExists(atPath: modelsDir.path) {
+            let previousDir = modelsDir.appendingPathComponent(previousFolderName, isDirectory: true)
+            let current = children(of: modelsDir).map { ($0, false) }
+            let kept = children(of: previousDir).map { ($0, true) }
+            for (fileURL, isPrevious) in current + kept where fileURL.pathExtension.lowercased() == "bin" && !isDirectory(fileURL) {
+                let fileName = fileURL.lastPathComponent
+                let size = ((try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+                let sizeMB = size > 0 ? max(1, Int((Double(size) / (1024.0 * 1024.0)).rounded())) : 0
+                let role: ModelRole = fileName.lowercased().contains("silero") || fileName.lowercased().contains("-vad") ? .voiceActivity : .transcribe
+                addIfNew(DiscoveredModel(
+                    id: isPrevious ? fileURL.path : fileName,
+                    displayName: fileName,
+                    role: role,
+                    runtime: .whisperCpp,
+                    location: isPrevious ? .previousVersion : .speechFolder,
+                    path: fileURL.path,
+                    sizeMB: sizeMB,
+                    hasAccelerator: role == .transcribe && hasMatchingCoreMLEncoder(for: fileURL)
+                ))
+            }
+            // MLX speech models: folders named after their repository ("mlx-community--Qwen3-ASR-0.6B-8bit").
+            let skip: Set<String> = [previousFolderName, stagingFolderName, "hub", "custom", "blobs", ".locks"]
+            for (folder, isPrevious) in current + kept where isDirectory(folder) && !skip.contains(folder.lastPathComponent) {
+                guard MLXRuntimeAdapter().accepts(fileNames: ModelRuntimeAdapters.fileNames(in: folder)) else { continue }
+                let name = folder.lastPathComponent
+                let repoID = SpeechModelKind.repoID(forFolder: name.components(separatedBy: "@").first ?? name)
+                addIfNew(DiscoveredModel(
+                    id: isPrevious ? folder.path : repoID,
+                    displayName: repoID.split(separator: "/").last.map(String.init) ?? repoID,
+                    role: SpeechModelKind.isAligner(repoID) ? .wordTimes : .transcribe,
+                    runtime: .mlx,
+                    location: isPrevious ? .previousVersion : .speechFolder,
+                    path: folder.path,
+                    sizeMB: directorySizeMB(at: folder)
+                ))
+            }
         }
         result.sort {
             let lhsDefault = ([AppSettings.defaultTranscribeModel, AppSettings.defaultWhisperModel, ModelCatalog.defaultModelID(for: .voiceActivity)].contains($0.id)) ? 0 : 1
@@ -243,6 +280,14 @@ public enum LocalModelScanner {
     /// Both folders at once.
     public static func scanAll(ocrBasePath: String, transcribeBasePath: String) -> InstalledModels {
         scan(ocrBasePath: ocrBasePath).replacingSpeechModels(scanSpeechModels(transcribeBasePath: transcribeBasePath))
+    }
+
+    @MainActor
+    public static func scanAll(settings: AppSettings) -> InstalledModels {
+        let modelRoots = settings.allModelSearchRoots
+        let speechRoots = settings.allSpeechModelSearchRoots
+        return scan(modelRoots: modelRoots, primaryModelsDir: settings.modelsDirectoryURL)
+            .replacingSpeechModels(scanSpeechModels(roots: speechRoots))
     }
 
     private static func sortedByDefault(_ models: [DiscoveredModel]) -> [DiscoveredModel] {

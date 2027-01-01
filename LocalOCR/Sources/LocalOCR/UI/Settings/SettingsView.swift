@@ -85,6 +85,23 @@ struct SettingsView: View {
         }
         .environment(\.highlightedCard, uiState.settingsHighlight)
         .destructiveActionHost(uiState.lexiconActions, lang: lang)
+        .sheet(item: Binding(
+            get: { uiState.pendingFixPatchPreview },
+            set: { uiState.pendingFixPatchPreview = $0 }
+        )) { preview in
+            PicktypeFixPatchPreviewSheet(
+                preview: preview,
+                lang: lang,
+                onApply: {
+                    uiState.pendingFixPatchPreview = nil
+                    onApplyFixPatch(preview)
+                },
+                onCancel: {
+                    uiState.pendingFixPatchPreview = nil
+                }
+            )
+            .preferredColorScheme(settings.appAppearanceMode.colorScheme)
+        }
         .sheet(isPresented: Binding(
             get: { uiState.showingResetChoiceSheet },
             set: { uiState.showingResetChoiceSheet = $0 }
@@ -779,27 +796,101 @@ struct SettingsView: View {
                 }
             }
 
-            settingsCard(title: t("文件位置", "Folders"), subtitle: t("模型和运行环境放在哪里", "Where models and the runtime live")) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        Text(t("识别模型", "Recognition")).font(.callout).frame(width: 90, alignment: .leading)
-                        TextField(t("识别模型所在文件夹", "Recognition models folder"), text: $settings.ocrBasePath)
+            settingsCard(
+                title: t("模型存储库（支持外置硬盘）", "Model Storage Vault"),
+                subtitle: t("移动文件夹或插拔外置盘自动识别，不重下模型", "Tracks relocated folders and external drives")
+            ) {
+                let primaryHealth = ModelStorageVault.inspectHealth(of: settings.modelsDirectoryURL)
+                VStack(alignment: .leading, spacing: DS.Space.m) {
+                    HStack(spacing: DS.Space.s) {
+                        Text(t("主模型库", "Primary vault")).font(.callout).frame(width: 84, alignment: .leading)
+                        Text(settings.modelsDirectoryURL.path)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: DS.Space.xs)
+                        TagLabel(
+                            primaryHealth.localizedSummary(lang),
+                            color: primaryHealth.isAvailable ? .green : .orange
+                        )
+                    }
+                    HStack(spacing: DS.Space.s) {
+                        Button(t("更改位置…", "Move / Choose…")) {
+                            chooseDirectory { path in
+                                settings.setPrimaryModelsRoot(URL(fileURLWithPath: path, isDirectory: true))
+                                uiState.refreshAllModels(settings: settings)
+                                Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
+                            }
+                        }
+                        .controlSize(.small)
+                        if !settings.primaryModelsRootPath.isEmpty {
+                            Button(t("恢复默认", "Use Default")) {
+                                settings.setPrimaryModelsRoot(nil)
+                                uiState.refreshAllModels(settings: settings)
+                                Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
+                            }
+                            .controlSize(.small)
+                        }
+                        Button(t("添加额外目录…", "Add Extra Folder…")) {
+                            chooseDirectory { path in
+                                settings.addExtraModelRoot(URL(fileURLWithPath: path, isDirectory: true))
+                                uiState.refreshAllModels(settings: settings)
+                                Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
+                            }
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                    if !settings.extraModelRootPaths.isEmpty {
+                        GroupDivider()
+                        ForEach(settings.extraModelRootPaths, id: \.self) { extraPath in
+                            let health = ModelStorageVault.inspectHealth(of: URL(fileURLWithPath: (extraPath as NSString).expandingTildeInPath, isDirectory: true))
+                            HStack(spacing: DS.Space.s) {
+                                Text(extraPath)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: DS.Space.xs)
+                                TagLabel(health.localizedSummary(lang), color: health.isAvailable ? .green : .orange)
+                                Button {
+                                    settings.removeExtraModelRoot(extraPath)
+                                    uiState.refreshAllModels(settings: settings)
+                                    Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(t("移除此搜索目录（不删文件）", "Remove from search list"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            settingsCard(title: t("运行环境目录", "Runtime Folders"), subtitle: t("Python 环境、脚本与 whisper-cli 所在位置", "Python venv, scripts, and whisper-cli")) {
+                VStack(alignment: .leading, spacing: DS.Space.m) {
+                    HStack(spacing: DS.Space.m) {
+                        Text(t("识别环境", "OCR runtime")).font(.callout).frame(width: 90, alignment: .leading)
+                        TextField(t("识别运行环境目录", "OCR runtime folder"), text: $settings.ocrBasePath)
                             .textFieldStyle(.roundedBorder)
                             .font(.callout.monospaced())
                             .onChange(of: settings.ocrBasePath) { _, newPath in
-                                uiState.refreshModels(ocrBasePath: newPath)
+                                uiState.refreshAllModels(settings: settings)
                                 uiState.refreshEnvironmentStatus(ocrBasePath: newPath, transcribeBasePath: settings.transcribeBasePath)
                             }
                         Button(t("浏览…", "Browse…")) { chooseDirectory { settings.ocrBasePath = $0 } }
                     }
 
-                    HStack(spacing: 12) {
-                        Text(t("字幕模型", "Subtitles")).font(.callout).frame(width: 90, alignment: .leading)
-                        TextField(t("字幕模型所在文件夹", "Subtitle models folder"), text: $settings.transcribeBasePath)
+                    HStack(spacing: DS.Space.m) {
+                        Text(t("字幕环境", "Speech runtime")).font(.callout).frame(width: 90, alignment: .leading)
+                        TextField(t("字幕运行环境目录", "Speech runtime folder"), text: $settings.transcribeBasePath)
                             .textFieldStyle(.roundedBorder)
                             .font(.callout.monospaced())
                             .onChange(of: settings.transcribeBasePath) { _, newPath in
-                                uiState.refreshSpeechModels(transcribeBasePath: newPath)
+                                uiState.refreshAllModels(settings: settings)
                                 uiState.refreshEnvironmentStatus(ocrBasePath: settings.ocrBasePath, transcribeBasePath: newPath)
                             }
                         Button(t("浏览…", "Browse…")) { chooseDirectory { settings.transcribeBasePath = $0 } }

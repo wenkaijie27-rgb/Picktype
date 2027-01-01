@@ -55,24 +55,37 @@ public struct SystemScreenCaptureProvider: ScreenCaptureProviding {
         try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
 
         let outURL = capturesDir.appendingPathComponent("\(UUID().uuidString).png")
+        let procBox = CaptureProcessBox()
 
-        let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-                proc.arguments = ["-i", "-x", outURL.path]
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                    continuation.resume(returning: proc.terminationStatus)
-                } catch {
-                    continuation.resume(throwing: ScreenCaptureError.launchFailed(error.localizedDescription))
+        let exitCode: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                    proc.arguments = ["-i", "-x", outURL.path]
+                    procBox.set(proc)
+                    if procBox.isCancelled {
+                        continuation.resume(returning: -1)
+                        return
+                    }
+                    do {
+                        try proc.run()
+                        proc.waitUntilExit()
+                        procBox.clear()
+                        continuation.resume(returning: proc.terminationStatus)
+                    } catch {
+                        procBox.clear()
+                        continuation.resume(throwing: ScreenCaptureError.launchFailed(error.localizedDescription))
+                    }
                 }
             }
+        } onCancel: {
+            procBox.cancel()
         }
 
         let fm = FileManager.default
         guard exitCode == 0,
+              !Task.isCancelled,
               fm.fileExists(atPath: outURL.path),
               let attrs = try? fm.attributesOfItem(atPath: outURL.path),
               let size = attrs[.size] as? NSNumber,
@@ -93,5 +106,41 @@ public struct SystemScreenCaptureProvider: ScreenCaptureProviding {
         let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
         return (w, h)
+    }
+}
+
+private final class CaptureProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func set(_ proc: Process) {
+        lock.lock()
+        process = proc
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        process = nil
+        lock.unlock()
+    }
+
+    func cancel() {
+        let target: Process? = {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelled = true
+            return process
+        }()
+        if let target, target.isRunning {
+            target.terminate()
+        }
     }
 }

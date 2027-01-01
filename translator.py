@@ -146,6 +146,13 @@ _http_client_proxy: Optional[str] = _detect_system_proxy()
 _http_client = _build_http_client(_http_client_proxy)
 
 
+def _safe_close_client(client: httpx.Client) -> None:
+    try:
+        client.close()
+    except Exception:
+        pass
+
+
 def _get_http_client(force_refresh: bool = False) -> httpx.Client:
     global _http_client, _http_client_proxy
     detected = _detect_system_proxy()
@@ -154,10 +161,10 @@ def _get_http_client(force_refresh: bool = False) -> httpx.Client:
             old = _http_client
             _http_client_proxy = detected
             _http_client = _build_http_client(detected)
-            try:
-                old.close()
-            except Exception:
-                pass
+            # Defer closing old client so concurrent worker threads finish cleanly.
+            timer = threading.Timer(30.0, _safe_close_client, args=(old,))
+            timer.daemon = True
+            timer.start()
         return _http_client
 
 _MAX_CACHE_ENTRIES = 4096
@@ -989,14 +996,12 @@ def _translate_mlx_single(
 
     result = _run_once(glossary)
     if _is_prompt_leakage(text, result):
-        # Retry once with bare official prompt (zero glossary), then Google fallback if still corrupted
+        # Retry once with bare official prompt (zero glossary).
+        # Never fall back silently to Google/online translation for local MLX requests.
         if glossary and glossary.strip():
             result = _run_once(None)
         if _is_prompt_leakage(text, result):
-            try:
-                result = translate_google(text, target_lang=target_lang)
-            except Exception:
-                pass
+            raise RuntimeError("本地 MLX 模型输出异常（提示词泄漏），为保护隐私未回退到在线翻译，请重试或切换模型")
     return result
 
 
@@ -1151,6 +1156,7 @@ def _translate_text_core(
         except Exception:
             translated = translate_google(text, target_lang=target_lang, source_lang=source_lang)
             used_engine = "Google (兜底)"
+            cache_key = _build_cache_key("google", "", target_lang, source_lang, persona, glossary, text)
     else:
         translated = translate_google(text, target_lang=target_lang, source_lang=source_lang)
         used_engine = "Google"

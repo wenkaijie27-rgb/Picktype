@@ -129,6 +129,132 @@ public enum StereoPCMStreamMixer {
     }
 }
 
+/// Pure, unit-testable PTS-aligned timeline buffer for dual-stream 48kHz stereo interleaved Float32 mixing.
+/// Inserts silence whenever one stream pauses (e.g. ScreenCaptureKit throttling silent system audio) so
+/// system audio and microphone never drift apart or drop chunks.
+public struct PTSAudioTimelineAligner: Sendable {
+    public let sampleRate: Double
+    public let channels: Int
+    public let gapThresholdFrames: Int64
+    public let maxSingleGapPadFrames: Int64
+
+    public private(set) var originPTSSeconds: Double?
+    public private(set) var sysCursorFrame: Int64 = 0
+    public private(set) var micCursorFrame: Int64 = 0
+    public private(set) var sysBuffer: [Float] = []
+    public private(set) var micBuffer: [Float] = []
+
+    public init(
+        sampleRate: Double = 48_000,
+        channels: Int = 2,
+        gapThresholdSeconds: Double = 0.025,
+        maxSingleGapPadSeconds: Double = 2.0
+    ) {
+        self.sampleRate = sampleRate
+        self.channels = max(1, channels)
+        self.gapThresholdFrames = Int64((gapThresholdSeconds * sampleRate).rounded())
+        self.maxSingleGapPadFrames = Int64((maxSingleGapPadSeconds * sampleRate).rounded())
+    }
+
+    public mutating func append(streamIsMic: Bool, samples: [Float], ptsSeconds: Double?) {
+        let frames = Int64(samples.count / channels)
+        guard frames > 0 else { return }
+
+        if let pts = ptsSeconds, pts.isFinite {
+            if originPTSSeconds == nil {
+                originPTSSeconds = pts
+            }
+            if let origin = originPTSSeconds {
+                let relativeFrame = max(0, Int64(((pts - origin) * sampleRate).rounded()))
+                let cursor = streamIsMic ? micCursorFrame : sysCursorFrame
+                let gap = relativeFrame - cursor
+                if gap > gapThresholdFrames {
+                    let padFrames = min(gap, maxSingleGapPadFrames)
+                    let padSamples = Int(padFrames) * channels
+                    if streamIsMic {
+                        micBuffer.append(contentsOf: repeatElement(0, count: padSamples))
+                        micCursorFrame += padFrames
+                    } else {
+                        sysBuffer.append(contentsOf: repeatElement(0, count: padSamples))
+                        sysCursorFrame += padFrames
+                    }
+                }
+            }
+        }
+
+        if streamIsMic {
+            micBuffer.append(contentsOf: samples)
+            micCursorFrame += frames
+        } else {
+            sysBuffer.append(contentsOf: samples)
+            sysCursorFrame += frames
+        }
+    }
+
+    public mutating func popMixedChunks(
+        captureSystem: Bool,
+        captureMic: Bool,
+        chunkFrames: Int = 2048,
+        maxLagFrames: Int = 8192
+    ) -> [[Float]] {
+        let chunkSamples = chunkFrames * channels
+        let maxLagSamples = maxLagFrames * channels
+        var chunks: [[Float]] = []
+
+        if captureSystem && captureMic {
+            while sysBuffer.count >= chunkSamples && micBuffer.count >= chunkSamples {
+                let s = Array(sysBuffer.prefix(chunkSamples))
+                let m = Array(micBuffer.prefix(chunkSamples))
+                sysBuffer.removeFirst(chunkSamples)
+                micBuffer.removeFirst(chunkSamples)
+                chunks.append(StereoPCMStreamMixer.mix(system: s, microphone: m))
+            }
+            // If one stream paused beyond maxLag, pad the missing stream with silence instead of shifting relative time
+            while sysBuffer.count > maxLagSamples && micBuffer.count < chunkSamples {
+                let s = Array(sysBuffer.prefix(chunkSamples))
+                sysBuffer.removeFirst(chunkSamples)
+                let availMic = min(chunkSamples, micBuffer.count)
+                let m = availMic > 0 ? Array(micBuffer.prefix(availMic)) : []
+                if availMic > 0 {
+                    micBuffer.removeFirst(availMic)
+                }
+                micCursorFrame += Int64((chunkSamples - availMic) / channels)
+                chunks.append(StereoPCMStreamMixer.mix(system: s, microphone: m))
+            }
+            while micBuffer.count > maxLagSamples && sysBuffer.count < chunkSamples {
+                let m = Array(micBuffer.prefix(chunkSamples))
+                micBuffer.removeFirst(chunkSamples)
+                let availSys = min(chunkSamples, sysBuffer.count)
+                let s = availSys > 0 ? Array(sysBuffer.prefix(availSys)) : []
+                if availSys > 0 {
+                    sysBuffer.removeFirst(availSys)
+                }
+                sysCursorFrame += Int64((chunkSamples - availSys) / channels)
+                chunks.append(StereoPCMStreamMixer.mix(system: s, microphone: m))
+            }
+        } else if captureSystem {
+            while sysBuffer.count >= chunkSamples {
+                chunks.append(Array(sysBuffer.prefix(chunkSamples)))
+                sysBuffer.removeFirst(chunkSamples)
+            }
+        } else if captureMic {
+            while micBuffer.count >= chunkSamples {
+                chunks.append(Array(micBuffer.prefix(chunkSamples)))
+                micBuffer.removeFirst(chunkSamples)
+            }
+        }
+        return chunks
+    }
+
+    public mutating func drainRemainder() -> [Float]? {
+        guard !sysBuffer.isEmpty || !micBuffer.isEmpty else { return nil }
+        let mixed = StereoPCMStreamMixer.mix(system: sysBuffer, microphone: micBuffer)
+        sysBuffer.removeAll()
+        micBuffer.removeAll()
+        return mixed.isEmpty ? nil : mixed
+    }
+}
+
 /// How a recording came to its end.
 enum MeetingRecordingEnding: Equatable, Sendable {
     case stoppedByUser
@@ -259,9 +385,11 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
     private var micConverter: AVAudioConverter?
     private var micConverterSourceFormat: AVAudioFormat?
 
-    private var sysBuffer: [Float] = []
-    private var micBuffer: [Float] = []
+    private var aligner = PTSAudioTimelineAligner(sampleRate: 48_000, channels: 2)
+    private var latestSysLevel: Double = 0
+    private var latestMicLevel: Double = 0
     private var lastMeterDispatch: CFAbsoluteTime = 0
+    private let outputURL: URL?
 
     var onLevelsUpdate: ((_ sys: Double, _ mic: Double) -> Void)?
     /// The system or the writer ended the recording; nil means the user stopped it from the system's own menu.
@@ -270,6 +398,7 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
     private let flagLock = NSLock()
     private var interruptionReported = false
     private var movieFileClosed = false
+    private var streamStoppedWithError = false
 
     init(
         outputURL: URL?,
@@ -277,6 +406,7 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
         captureSystem: Bool,
         captureMic: Bool
     ) throws {
+        self.outputURL = outputURL
         self.writeM4A = writeM4A
         self.captureSystem = captureSystem
         self.captureMic = captureMic
@@ -287,6 +417,8 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
                 try FileManager.default.removeItem(at: outputURL)
             }
             let writer = try AVAssetWriter(outputURL: outputURL, fileType: .m4a)
+            // Flush moov fragments every 10 seconds so crashes or power loss preserve audio up to the last fragment.
+            writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 1)
             let aacSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 48_000,
@@ -314,13 +446,16 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !finished, sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsSec: Double? = pts.isValid && pts.seconds.isFinite ? pts.seconds : nil
+
         switch type {
         case .audio:
             guard captureSystem, let interleaved = decodeInterleavedStereoFloat48k(sampleBuffer, isMic: false) else { return }
             let lvl = StereoPCMStreamMixer.computeNormalizedLevel(interleaved)
             emitLevels(sys: lvl, mic: nil)
             if writeM4A {
-                sysBuffer.append(contentsOf: interleaved)
+                aligner.append(streamIsMic: false, samples: interleaved, ptsSeconds: ptsSec)
                 flushAvailableMixedChunks()
             }
         case .microphone:
@@ -328,7 +463,7 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
             let lvl = StereoPCMStreamMixer.computeNormalizedLevel(interleaved)
             emitLevels(sys: nil, mic: lvl)
             if writeM4A {
-                micBuffer.append(contentsOf: interleaved)
+                aligner.append(streamIsMic: true, samples: interleaved, ptsSeconds: ptsSec)
                 flushAvailableMixedChunks()
             }
         case .screen:
@@ -348,14 +483,38 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        flagLock.withLock { streamStoppedWithError = true }
         let userStopped = (error as? SCStreamError)?.code == .userStopped
         reportInterruption(userStopped ? nil : error.localizedDescription)
     }
 
     /// The .mp4 is closed by ScreenCaptureKit after the capture stops; wait for it before checking the file.
+    /// When the stream already stopped with error, poll file-size stability so we don't hang for 15s.
     func waitUntilMovieFileClosed(timeout: Duration = .seconds(15)) async {
-        let deadline = ContinuousClock.now + timeout
+        let start = ContinuousClock.now
+        let deadline = start + timeout
+        var lastSize: Int64 = -1
+        var stableSince: ContinuousClock.Instant?
+
         while !flagLock.withLock({ movieFileClosed }), ContinuousClock.now < deadline {
+            if flagLock.withLock({ streamStoppedWithError }) {
+                let currentSize = outputURL.flatMap { url -> Int64? in
+                    guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                          let sz = vals.fileSize else { return nil }
+                    return Int64(sz)
+                } ?? 0
+                if currentSize > 0 && currentSize == lastSize {
+                    if let since = stableSince, ContinuousClock.now - since >= .milliseconds(600) {
+                        return
+                    }
+                } else {
+                    lastSize = currentSize
+                    stableSince = ContinuousClock.now
+                }
+                if ContinuousClock.now - start >= .seconds(3) {
+                    return
+                }
+            }
             try? await Task.sleep(for: .milliseconds(50))
         }
     }
@@ -399,57 +558,27 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
     // MARK: - Internal Audio Mixing & SampleBuffer Construction
 
     private func emitLevels(sys: Double?, mic: Double?) {
+        if let sys { latestSysLevel = sys }
+        if let mic { latestMicLevel = mic }
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastMeterDispatch >= 0.08 else { return }
         lastMeterDispatch = now
-        onLevelsUpdate?(sys ?? -1, mic ?? -1)
+        onLevelsUpdate?(
+            captureSystem ? latestSysLevel : -1,
+            captureMic ? latestMicLevel : -1
+        )
     }
 
     private func flushAvailableMixedChunks() {
-        let chunkSamples = 2048 * 2 // 2048 stereo frames
-        let maxLagSamples = 8192 * 2
-
-        if captureSystem && captureMic {
-            while sysBuffer.count >= chunkSamples && micBuffer.count >= chunkSamples {
-                let s = Array(sysBuffer.prefix(chunkSamples))
-                let m = Array(micBuffer.prefix(chunkSamples))
-                sysBuffer.removeFirst(chunkSamples)
-                micBuffer.removeFirst(chunkSamples)
-                appendMixedFloatPCM(StereoPCMStreamMixer.mix(system: s, microphone: m))
-            }
-            if sysBuffer.count > maxLagSamples && micBuffer.count < chunkSamples {
-                let s = Array(sysBuffer.prefix(chunkSamples))
-                sysBuffer.removeFirst(chunkSamples)
-                appendMixedFloatPCM(s)
-            }
-            if micBuffer.count > maxLagSamples && sysBuffer.count < chunkSamples {
-                let m = Array(micBuffer.prefix(chunkSamples))
-                micBuffer.removeFirst(chunkSamples)
-                appendMixedFloatPCM(m)
-            }
-        } else if captureSystem {
-            while sysBuffer.count >= chunkSamples {
-                let s = Array(sysBuffer.prefix(chunkSamples))
-                sysBuffer.removeFirst(chunkSamples)
-                appendMixedFloatPCM(s)
-            }
-        } else if captureMic {
-            while micBuffer.count >= chunkSamples {
-                let m = Array(micBuffer.prefix(chunkSamples))
-                micBuffer.removeFirst(chunkSamples)
-                appendMixedFloatPCM(m)
-            }
+        let chunks = aligner.popMixedChunks(captureSystem: captureSystem, captureMic: captureMic)
+        for chunk in chunks {
+            appendMixedFloatPCM(chunk)
         }
     }
 
     private func drainAllPendingAudio() {
-        if !sysBuffer.isEmpty || !micBuffer.isEmpty {
-            let mixed = StereoPCMStreamMixer.mix(system: sysBuffer, microphone: micBuffer)
-            sysBuffer.removeAll()
-            micBuffer.removeAll()
-            if !mixed.isEmpty {
-                appendMixedFloatPCM(mixed)
-            }
+        if let mixed = aligner.drainRemainder() {
+            appendMixedFloatPCM(mixed)
         }
     }
 
@@ -563,13 +692,22 @@ private final class MeetingAudioEngine: NSObject, SCStreamOutput, SCStreamDelega
         let converter: AVAudioConverter?
         if isMic {
             if micConverter == nil || micConverterSourceFormat?.isEqual(srcFormat) == false {
-                micConverter = AVAudioConverter(from: srcFormat, to: canonicalFormat)
+                let c = AVAudioConverter(from: srcFormat, to: canonicalFormat)
+                // Duplicate mono microphone input into both L and R channels instead of left-channel-only.
+                if srcFormat.channelCount == 1 {
+                    c?.channelMap = [0, 0]
+                }
+                micConverter = c
                 micConverterSourceFormat = srcFormat
             }
             converter = micConverter
         } else {
             if sysConverter == nil || sysConverterSourceFormat?.isEqual(srcFormat) == false {
-                sysConverter = AVAudioConverter(from: srcFormat, to: canonicalFormat)
+                let c = AVAudioConverter(from: srcFormat, to: canonicalFormat)
+                if srcFormat.channelCount == 1 {
+                    c?.channelMap = [0, 0]
+                }
+                sysConverter = c
                 sysConverterSourceFormat = srcFormat
             }
             converter = sysConverter
@@ -637,8 +775,25 @@ public final class MeetingRecorderService {
     @ObservationIgnored private var audioEngine: MeetingAudioEngine?
     @ObservationIgnored private var currentOutputURL: URL?
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var refreshRecordingsTask: Task<Void, Never>?
 
     public init() {}
+
+    /// Scales a display's pixel dimensions proportionally into `[minW...maxW] × [minH...maxH]`
+    /// and rounds both sides to even integers required by H.264 encoders.
+    public nonisolated static func aspectPreservingEvenSize(
+        displayWidth: Int,
+        displayHeight: Int,
+        maxWidth: Int = 1920,
+        maxHeight: Int = 1200
+    ) -> (width: Int, height: Int) {
+        let w = max(2, displayWidth)
+        let h = max(2, displayHeight)
+        let scale = min(1.0, min(Double(maxWidth) / Double(w), Double(maxHeight) / Double(h)))
+        let scaledW = max(320, Int((Double(w) * scale).rounded()))
+        let scaledH = max(240, Int((Double(h) * scale).rounded()))
+        return (scaledW & ~1, scaledH & ~1)
+    }
 
     public func refreshDisplays() async {
         do {
@@ -667,6 +822,7 @@ public final class MeetingRecorderService {
                   includingPropertiesForKeys: [.creationDateKey, .fileSizeKey],
                   options: [.skipsHiddenFiles]
               ) else {
+            refreshRecordingsTask?.cancel()
             recordings = []
             return
         }
@@ -676,13 +832,18 @@ public final class MeetingRecorderService {
             return ext == "m4a" || ext == "mp4"
         }
 
+        let cachedDurations = Dictionary(uniqueKeysWithValues: recordings.map { ($0.id, $0.durationSeconds) })
         var loaded: [MeetingRecordingItem] = []
+        var missingDurations: [URL] = []
+
         for url in supported {
             let vals = try? url.resourceValues(forKeys: [.creationDateKey, .fileSizeKey])
             let created = vals?.creationDate ?? Date.distantPast
             let size = Int64(vals?.fileSize ?? 0)
-            let asset = AVURLAsset(url: url)
-            let duration = CMTimeGetSeconds(asset.duration)
+            let known = cachedDurations[url.path] ?? 0
+            if known <= 0 && size > 0 {
+                missingDurations.append(url)
+            }
             loaded.append(MeetingRecordingItem(
                 id: url.path,
                 url: url,
@@ -690,10 +851,42 @@ public final class MeetingRecorderService {
                 fileExtension: url.pathExtension.lowercased(),
                 createdAt: created,
                 fileSizeBytes: size,
-                durationSeconds: duration.isFinite ? duration : 0
+                durationSeconds: known
             ))
         }
         recordings = loaded.sorted { $0.createdAt > $1.createdAt }
+
+        refreshRecordingsTask?.cancel()
+        guard !missingDurations.isEmpty else { return }
+        refreshRecordingsTask = Task { [weak self] in
+            var resolved: [String: Double] = [:]
+            for url in missingDurations {
+                if Task.isCancelled { return }
+                let asset = AVURLAsset(url: url)
+                if let dur = try? await asset.load(.duration) {
+                    let sec = CMTimeGetSeconds(dur)
+                    if sec.isFinite && sec > 0 {
+                        resolved[url.path] = sec
+                    }
+                }
+            }
+            guard !Task.isCancelled, !resolved.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.recordings = self.recordings.map { item in
+                    guard let sec = resolved[item.id] else { return item }
+                    return MeetingRecordingItem(
+                        id: item.id,
+                        url: item.url,
+                        fileName: item.fileName,
+                        fileExtension: item.fileExtension,
+                        createdAt: item.createdAt,
+                        fileSizeBytes: item.fileSizeBytes,
+                        durationSeconds: sec
+                    )
+                }
+            }
+        }
     }
 
     /// The menu item that starts or stops recording, the same words in every menu.
@@ -794,9 +987,12 @@ public final class MeetingRecorderService {
             config.channelCount = 2
 
             if mode == .audioAndVideo {
-                let scale = 2
-                config.width = min(1920, max(640, targetDisplay.width * scale / 2))
-                config.height = min(1200, max(480, targetDisplay.height * scale / 2))
+                let evenSize = Self.aspectPreservingEvenSize(
+                    displayWidth: targetDisplay.width,
+                    displayHeight: targetDisplay.height
+                )
+                config.width = evenSize.width
+                config.height = evenSize.height
                 config.minimumFrameInterval = CMTime(value: 1, timescale: 15)
                 config.showsCursor = true
             } else {
@@ -808,7 +1004,7 @@ public final class MeetingRecorderService {
             }
 
             let engine = try MeetingAudioEngine(
-                outputURL: mode == .audioOnly ? outputURL : nil,
+                outputURL: outputURL,
                 writeM4A: mode == .audioOnly,
                 captureSystem: wantSys,
                 captureMic: wantMic

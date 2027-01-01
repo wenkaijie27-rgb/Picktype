@@ -6,6 +6,7 @@ public enum MLXServerError: LocalizedError, Sendable {
     case serverScriptNotFound(String)
     case startupTimeout
     case invalidResponse
+    case staleServerTokenMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +14,7 @@ public enum MLXServerError: LocalizedError, Sendable {
         case .serverScriptNotFound(let path): L10n.now("未找到 OCR 服务脚本: \(path)", "OCR service script not found: \(path)")
         case .startupTimeout: L10n.now("MLX OCR 服务启动超时", "The MLX OCR service took too long to start")
         case .invalidResponse: L10n.now("MLX OCR 服务响应无效", "The MLX OCR service gave an invalid response")
+        case .staleServerTokenMismatch: L10n.now("端口 8765 已被其他或旧版服务占用（认证令牌不匹配），请先退出残留进程或重启 App", "Port 8765 is occupied by another or stale server instance (auth token mismatch). Stop it or restart the app.")
         }
     }
 }
@@ -27,6 +29,7 @@ public final class MLXServerManager {
     private let host = "127.0.0.1"
     private let port = 8765
     private var managedProcess: Process?
+    private var launchedModelsRootPath: String?
     private var idleTask: Task<Void, Never>?
     private var startupTask: Task<URL, Error>?
 
@@ -43,10 +46,16 @@ public final class MLXServerManager {
             return try await startupTask.value
         }
 
-        if await checkHealth(timeout: 1.2) {
+        switch await probeHealth(timeout: 1.2) {
+        case .authorized:
             updateStatus(.warm)
             scheduleIdleUnload()
             return baseURL
+        case .authMismatch:
+            updateStatus(.error(L10n.now("端口 8765 认证不匹配", "Port 8765 auth mismatch")))
+            throw MLXServerError.staleServerTokenMismatch
+        case .unreachable:
+            break
         }
 
         let task = Task<URL, Error> { @MainActor in
@@ -80,10 +89,16 @@ public final class MLXServerManager {
                     self.updateStatus(.error(L10n.now("进程已退出", "the process exited")))
                     throw MLXServerError.startupTimeout
                 }
-                if await self.checkHealth(timeout: 0.8) {
+                switch await self.probeHealth(timeout: 0.8) {
+                case .authorized:
                     self.updateStatus(.warm)
                     self.scheduleIdleUnload()
                     return self.baseURL
+                case .authMismatch:
+                    self.updateStatus(.error(L10n.now("端口 8765 认证不匹配", "Port 8765 auth mismatch")))
+                    throw MLXServerError.staleServerTokenMismatch
+                case .unreachable:
+                    break
                 }
                 let delayMs = attempt < 12 ? 100 : 250
                 try await Task.sleep(for: .milliseconds(delayMs))
@@ -190,6 +205,15 @@ public final class MLXServerManager {
         updateStatus(.stopped)
     }
 
+    /// If the user moved/switched the primary model root or an external drive remounted,
+    /// restart the managed Python server so `HF_HOME` and `LOCALOCR_EXTRA_MODEL_DIRS` stay current.
+    public func syncModelsRootIfChanged() async {
+        let desired = settings.modelsDirectoryURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard managedProcess != nil || status == .warm else { return }
+        guard launchedModelsRootPath != desired else { return }
+        await unloadAndSleep()
+    }
+
     private func makeServerProcess(basePath: String) -> Process {
         let pythonURL = URL(fileURLWithPath: basePath).appendingPathComponent(".venv/bin/python")
         let proc = Process()
@@ -201,7 +225,18 @@ public final class MLXServerManager {
             "--port", String(port),
         ]
         var env = ProcessInfo.processInfo.environment
-        env["HF_HOME"] = URL(fileURLWithPath: basePath).appendingPathComponent("models").path
+        let resolvedModelsRoot = settings.modelsDirectoryURL.resolvingSymlinksInPath().standardizedFileURL.path
+        launchedModelsRootPath = resolvedModelsRoot
+        env["HF_HOME"] = resolvedModelsRoot
+        let extraRoots = settings.allModelSearchRoots
+            .dropFirst()
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+            .map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+        if !extraRoots.isEmpty {
+            env["LOCALOCR_EXTRA_MODEL_DIRS"] = extraRoots.joined(separator: ":")
+        } else {
+            env.removeValue(forKey: "LOCALOCR_EXTRA_MODEL_DIRS")
+        }
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         for (k, v) in HardwareProfile.detect().environmentVariables {
             env[k] = v
@@ -270,18 +305,30 @@ public final class MLXServerManager {
         }
     }
 
-    private func checkHealth(timeout: TimeInterval) async -> Bool {
-        var req = URLRequest(url: baseURL.appendingPathComponent("health"))
+    private enum HealthProbeResult {
+        case authorized
+        case authMismatch
+        case unreachable
+    }
+
+    private func probeHealth(timeout: TimeInterval) async -> HealthProbeResult {
+        var req = URLRequest(url: baseURL.appendingPathComponent("api/runtime/diagnostics"))
         BackendAuth.authorize(&req)
         req.httpMethod = "GET"
         req.timeoutInterval = timeout
         do {
             let (_, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return false }
-            return (200...299).contains(http.statusCode)
+            guard let http = response as? HTTPURLResponse else { return .unreachable }
+            if (200...299).contains(http.statusCode) { return .authorized }
+            if http.statusCode == 401 || http.statusCode == 403 { return .authMismatch }
+            return .unreachable
         } catch {
-            return false
+            return .unreachable
         }
+    }
+
+    private func checkHealth(timeout: TimeInterval) async -> Bool {
+        await probeHealth(timeout: timeout) == .authorized
     }
 
     private func updateStatus(_ newStatus: MLXServerStatus) {

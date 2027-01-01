@@ -111,22 +111,24 @@ class ResidentModelBudget:
     # -- lifecycle ----------------------------------------------------------------------
     def register(self, name: str, size_bytes: int, unload: Callable[[], None]) -> None:
         """Track a freshly loaded model; evict LRU others first if the budget would overflow."""
+        victims: list[Tuple[str, Callable[[], None]]] = []
         with self._lock:
             self._models.pop(name, None)
             budget = self.budget_bytes()
-            evicted = False
             if budget > 0:
-                while self._models and self.resident_bytes + size_bytes > budget:
+                while self._models and sum(b for b, _ in self._models.values()) + size_bytes > budget:
                     victim, (_, victim_unload) = self._models.popitem(last=False)
                     print(f"[MLX-Memory] 超出常驻预算，卸载最久未用模型: {victim}", file=sys.stderr)
-                    try:
-                        victim_unload()
-                    except Exception:
-                        pass
+                    victims.append((victim, victim_unload))
                     self.evictions += 1
-                    evicted = True
             self._models[name] = (max(0, int(size_bytes)), unload)
-        if evicted:
+        # Invoke victim unload callbacks outside self._lock to avoid ABBA lock-order deadlocks.
+        for _, victim_unload in victims:
+            try:
+                victim_unload()
+            except Exception:
+                pass
+        if victims:
             gc.collect()
             try:
                 _mx().clear_cache()

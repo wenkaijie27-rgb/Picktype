@@ -158,7 +158,7 @@ public struct MediaConverterWorkbenchView: View {
                         outputFormatCard
                             .id("mediaMux")
                             .searchHighlight(uiState.highlightedSectionID == "mediaMux")
-                        let warnings = MediaConverterService.preflightWarnings(items: service.items, options: uiState.options, lang: lang)
+                        let warnings = MediaConverterService.preflightWarnings(items: service.items, options: uiState.options, lang: lang, availableEncoders: service.availableEncoders)
                         if !warnings.isEmpty {
                             VStack(alignment: .leading, spacing: DS.Space.xs) {
                                 ForEach(warnings, id: \.self) { msg in
@@ -880,7 +880,9 @@ public struct MediaConverterWorkbenchView: View {
                             Picker("", selection: $uiState.options.audioSampleRate) {
                                 Text(t("保持原采样率", "Original")).tag(0)
                                 Text("48 kHz").tag(48000)
-                                Text("44.1 kHz").tag(44100)
+                                if uiState.options.audioCodec != .opus {
+                                    Text("44.1 kHz").tag(44100)
+                                }
                                 Text("16 kHz").tag(16000)
                             }
                             .labelsHidden()
@@ -1171,7 +1173,10 @@ public struct MediaConverterWorkbenchView: View {
             onPickInput: { chooseFiles() },
             onRun: {
                 if service.items.isEmpty { chooseFiles() }
-                else { service.startConversion(options: uiState.options, playSound: settings.playSound) }
+                else {
+                    uiState.syncTrimFromText()
+                    service.startConversion(options: uiState.options, playSound: settings.playSound)
+                }
             },
             onStop: { service.cancelAll() }
         )

@@ -95,6 +95,7 @@ private final class ScrollCapturePipeline: @unchecked Sendable {
 @MainActor
 public final class ScrollCaptureController {
     public let state = ScrollCaptureSessionState()
+    public var isActive: Bool { state.phase != .idle }
     private let settings: AppSettings
     private let streamingOCRHandler: ScrollSliceOCRHandler?
 
@@ -102,9 +103,11 @@ public final class ScrollCaptureController {
 
     private var selectionWindows: [ScrollSelectionOverlayWindow] = []
     private var selectionKeyMonitor: Any?
+    private var selectionGlobalKeyMonitor: Any?
     private var frameBorderWindow: NSWindow?
     private var printerPreviewWindow: NSWindow?
     private var reviewWindow: NSWindow?
+    private var reviewWindowDelegate: ReviewWindowDelegate?
 
     private var activeStream: SCStream?
     private var streamOutput: ScrollStreamOutput?
@@ -115,6 +118,7 @@ public final class ScrollCaptureController {
     private var lastOCRCommittedY: Int = 0
     private var ocrChunks: [ScrollOCRChunk] = []
     private var ocrPendingTasks = 0
+    private var ocrSessionGeneration = 0
     private var isFinishingCapture = false
 
     public init(settings: AppSettings, streamingOCRHandler: ScrollSliceOCRHandler? = nil) {
@@ -130,6 +134,7 @@ public final class ScrollCaptureController {
     }
 
     public func resetCurrentRecording() {
+        ocrSessionGeneration += 1
         let pipe = self.pipeline
         pipe.stitchQueue.async {
             pipe.stitchEngine.reset()
@@ -139,6 +144,7 @@ public final class ScrollCaptureController {
             guard let self else { return }
             self.lastOCRCommittedY = 0
             self.ocrChunks.removeAll()
+            self.ocrPendingTasks = 0
             self.state.pixelWidth = 0
             self.state.pixelHeight = 0
             self.state.frameCount = 0
@@ -146,11 +152,13 @@ public final class ScrollCaptureController {
             self.state.stickyTopDetected = 0
             self.state.stickyBottomDetected = 0
             self.state.ocrCompletedChunks = 0
+            self.state.mergedMarkdown = ""
             self.state.stitchedPreviewImage = nil
         }
     }
 
     public func cancelSession() {
+        ocrSessionGeneration += 1
         Task { await stopSCStreamIfNeeded() }
         closeSelectionOverlays()
         closeWindowSafely(frameBorderWindow)
@@ -189,7 +197,10 @@ public final class ScrollCaptureController {
             let pipe = self.pipeline
             let finalCG: CGImage? = await withCheckedContinuation { cont in
                 pipe.stitchQueue.async {
-                    cont.resume(returning: pipe.stitchEngine.buildStitchedImage())
+                    let img = pipe.stitchEngine.buildStitchedImage()
+                    pipe.stitchEngine.reset()
+                    pipe.lastPreviewTime = 0
+                    cont.resume(returning: img)
                 }
             }
 
@@ -204,7 +215,11 @@ public final class ScrollCaptureController {
             self.state.rawStitchedCGImage = finalCG
             self.state.pixelWidth = finalCG.width
             self.state.pixelHeight = finalCG.height
-            self.state.stitchedPreviewImage = NSImage(cgImage: finalCG, size: NSSize(width: finalCG.width, height: finalCG.height))
+            let previewCG = Self.downsampleIfTooTall(finalCG, maxDimension: 8192)
+            self.state.stitchedPreviewImage = NSImage(
+                cgImage: previewCG,
+                size: NSSize(width: previewCG.width, height: previewCG.height)
+            )
             self.refreshCroppedPreview()
             self.state.phase = .reviewing
             SoundFeedbackService.shared.play(.captureShutter, enabled: self.settings.playSound)
@@ -215,6 +230,29 @@ public final class ScrollCaptureController {
                 await self.finalizeRemainingOCR(fullImage: finalCG)
             }
         }
+    }
+
+    private static func downsampleIfTooTall(_ image: CGImage, maxDimension: Int) -> CGImage {
+        let maxSide = max(image.width, image.height)
+        guard maxSide > maxDimension else { return image }
+        let ratio = Double(maxDimension) / Double(maxSide)
+        let targetW = max(1, Int((Double(image.width) * ratio).rounded()))
+        let targetH = max(1, Int((Double(image.height) * ratio).rounded()))
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: targetW,
+                  height: targetH,
+                  bitsPerComponent: 8,
+                  bytesPerRow: targetW * 4,
+                  space: cs,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage() ?? image
     }
 
     public func refreshCroppedPreview() {
@@ -229,7 +267,8 @@ public final class ScrollCaptureController {
               let finalCG = ScrollCaptureRenderer.renderFinalImage(
                   from: raw,
                   cropInsets: state.cropInsets,
-                  includeShadow: state.includeShadow
+                  includeShadow: state.includeShadow,
+                  backingScale: activeScreen?.backingScaleFactor ?? 2.0
               ) else {
             return
         }
@@ -267,7 +306,8 @@ public final class ScrollCaptureController {
                 cropInsets: state.cropInsets,
                 formats: formatsToExport,
                 outputDirectory: outDir,
-                markdownText: mdText.isEmpty ? nil : mdText
+                markdownText: mdText.isEmpty ? nil : mdText,
+                backingScale: activeScreen?.backingScaleFactor ?? 2.0
             )
             state.savedURLs = urls
             SoundFeedbackService.shared.play(.ocrComplete, enabled: settings.playSound)
@@ -316,6 +356,13 @@ public final class ScrollCaptureController {
             }
             return event
         }
+        selectionGlobalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, !self.selectionWindows.isEmpty else { return }
+                self.cancelSession()
+            }
+        }
     }
 
     private func closeWindowSafely(_ window: NSWindow?) {
@@ -330,6 +377,10 @@ public final class ScrollCaptureController {
             NSEvent.removeMonitor(selectionKeyMonitor)
             self.selectionKeyMonitor = nil
         }
+        if let selectionGlobalKeyMonitor {
+            NSEvent.removeMonitor(selectionGlobalKeyMonitor)
+            self.selectionGlobalKeyMonitor = nil
+        }
         let windowsToClose = selectionWindows
         selectionWindows.removeAll()
         for win in windowsToClose {
@@ -342,6 +393,7 @@ public final class ScrollCaptureController {
     private func beginRecording(globalRect: NSRect, on screen: NSScreen) {
         activeScreen = screen
         activeGlobalRect = globalRect
+        ocrSessionGeneration += 1
         let pipe = self.pipeline
         pipe.stitchQueue.async {
             pipe.stitchEngine.reset()
@@ -360,8 +412,14 @@ public final class ScrollCaptureController {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-                guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
-                    throw NSError(domain: "LocalOCR.ScrollCapture", code: 10, userInfo: [NSLocalizedDescriptionKey: "No capture display available"])
+                let matchedDisplay: SCDisplay?
+                if let displayID {
+                    matchedDisplay = content.displays.first(where: { $0.displayID == displayID })
+                } else {
+                    matchedDisplay = content.displays.count == 1 ? content.displays.first : nil
+                }
+                guard let scDisplay = matchedDisplay else {
+                    throw NSError(domain: "LocalOCR.ScrollCapture", code: 10, userInfo: [NSLocalizedDescriptionKey: L10n.t("未找到所选显示器对应的采集源", "Selected display is not available for capture", self.settings.appLanguage)])
                 }
 
                 let bundleID = Bundle.main.bundleIdentifier
@@ -381,8 +439,8 @@ public final class ScrollCaptureController {
 
                 let cfg = SCStreamConfiguration()
                 cfg.sourceRect = srcRect
-                cfg.width = max(120, Int((srcRect.width * scale).rounded()) & ~1)
-                cfg.height = max(120, Int((srcRect.height * scale).rounded()) & ~1)
+                cfg.width = max(16, Int((srcRect.width * scale).rounded()))
+                cfg.height = max(16, Int((srcRect.height * scale).rounded()))
                 cfg.minimumFrameInterval = CMTime(value: 1, timescale: 15)
                 cfg.queueDepth = 4
                 cfg.showsCursor = false
@@ -433,7 +491,8 @@ public final class ScrollCaptureController {
         switch update {
         case .initialized(let w, let h):
             pipeline.lastPreviewTime = now
-            let preview = NSImage(cgImage: cgImage, size: NSSize(width: w, height: h))
+            let previewCG = pipeline.stitchEngine.buildPreviewImage(maxWidth: 320) ?? cgImage
+            let preview = NSImage(cgImage: previewCG, size: NSSize(width: previewCG.width, height: previewCG.height))
             Task { @MainActor [weak self] in
                 guard let self, self.state.phase == .recording else { return }
                 self.state.pixelWidth = w
@@ -443,7 +502,13 @@ public final class ScrollCaptureController {
                 self.state.stitchedPreviewImage = preview
             }
         case .unchanged:
-            break
+            let lostNow = pipeline.stitchEngine.isTrackingLost
+            if !lostNow {
+                Task { @MainActor [weak self] in
+                    guard let self, self.state.phase == .recording, self.state.isTrackingLost else { return }
+                    self.state.isTrackingLost = false
+                }
+            }
         case .lostTracking:
             Task { @MainActor [weak self] in
                 guard let self, self.state.phase == .recording else { return }
@@ -478,9 +543,10 @@ public final class ScrollCaptureController {
     ) {
         let width = pipeline.stitchEngine.currentWidth
         var previewImage: NSImage? = nil
-        if (now - pipeline.lastPreviewTime) >= 0.16, let full = pipeline.stitchEngine.buildStitchedImage() {
+        if (now - pipeline.lastPreviewTime) >= 0.14,
+           let small = pipeline.stitchEngine.buildPreviewImage(maxWidth: 320) {
             pipeline.lastPreviewTime = now
-            previewImage = NSImage(cgImage: full, size: NSSize(width: full.width, height: full.height))
+            previewImage = NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height))
         }
 
         Task { @MainActor [weak self] in
@@ -512,18 +578,20 @@ public final class ScrollCaptureController {
 
     private func dispatchOCRSlice(startY: Int, endY: Int) {
         guard let handler = streamingOCRHandler, endY > startY + 20 else { return }
+        let gen = ocrSessionGeneration
         ocrPendingTasks += 1
         let pipe = self.pipeline
         pipe.stitchQueue.async { [weak self] in
             guard let sliceCG = pipe.stitchEngine.extractSlice(fromY: startY, toY: endY) else {
                 Task { @MainActor [weak self] in
-                    self?.ocrPendingTasks = max(0, (self?.ocrPendingTasks ?? 1) - 1)
+                    guard let self, self.ocrSessionGeneration == gen else { return }
+                    self.ocrPendingTasks = max(0, self.ocrPendingTasks - 1)
                 }
                 return
             }
             Task { @MainActor [weak self] in
                 let text = await handler(sliceCG)
-                guard let self else { return }
+                guard let self, self.ocrSessionGeneration == gen else { return }
                 self.ocrPendingTasks = max(0, self.ocrPendingTasks - 1)
                 if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.ocrChunks.append(ScrollOCRChunk(startY: startY, endY: endY, text: text))
@@ -639,6 +707,7 @@ public final class ScrollCaptureController {
     }
 
     private func presentReviewWindow() {
+        reviewWindow?.delegate = nil
         reviewWindow?.close()
         let winW: CGFloat = 940
         let winH: CGFloat = 680
@@ -654,6 +723,12 @@ public final class ScrollCaptureController {
         win.title = L10n.t("长截屏预览、裁切与导出", "Scroll Capture Preview, Crop & Export", settings.appLanguage)
         win.minSize = NSSize(width: 780, height: 540)
         win.isReleasedWhenClosed = false
+        let delegate = ReviewWindowDelegate { [weak self] in
+            guard let self else { return }
+            self.releaseReviewMemory()
+        }
+        win.delegate = delegate
+        self.reviewWindowDelegate = delegate
         win.contentView = NSHostingView(rootView: ScrollCaptureReviewView(
             state: state,
             settings: settings,
@@ -663,12 +738,36 @@ public final class ScrollCaptureController {
             onSave: { [weak self] in self?.saveSelectedExports() },
             onClose: { [weak self] in
                 self?.reviewWindow?.close()
-                self?.state.phase = .idle
+                self?.releaseReviewMemory()
             }
         ))
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.reviewWindow = win
+    }
+
+    private func releaseReviewMemory() {
+        state.rawStitchedCGImage = nil
+        state.stitchedPreviewImage = nil
+        state.croppedPreviewImage = nil
+        state.phase = .idle
+        reviewWindow?.contentView = nil
+        reviewWindow?.delegate = nil
+        reviewWindowDelegate = nil
+    }
+}
+
+private final class ReviewWindowDelegate: NSObject, NSWindowDelegate {
+    private let onClose: @MainActor () -> Void
+
+    init(onClose: @escaping @MainActor () -> Void) {
+        self.onClose = onClose
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        Task { @MainActor [onClose] in
+            onClose()
+        }
     }
 }
 
@@ -897,7 +996,7 @@ private struct ScrollPrinterPreviewView: View {
                         .frame(width: 8, height: 8)
                     Text(
                         state.isTrackingLost
-                            ? t("滚动过快，请微幅回滚", "Too fast — scroll back slightly")
+                            ? t("滚太快，请稍微回滚一点", "Too fast — scroll back slightly")
                             : t("正在拼接长图…", "Stitching…")
                     )
                     .font(.caption.weight(.semibold))
@@ -907,6 +1006,12 @@ private struct ScrollPrinterPreviewView: View {
                         .font(.caption2.monospaced().weight(.medium))
                         .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, state.isTrackingLost ? 8 : 0)
+                .padding(.vertical, state.isTrackingLost ? 4 : 0)
+                .background(
+                    state.isTrackingLost ? Color.orange.opacity(0.16) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous)
+                )
 
                 if state.stickyTopDetected > 0 || state.stickyBottomDetected > 0 || (state.supportsMarkdownOCR && state.ocrCompletedChunks > 0) {
                     HStack(spacing: 8) {
@@ -1091,7 +1196,7 @@ private struct ScrollCaptureReviewView: View {
                                     .gesture(
                                         DragGesture()
                                             .onChanged { val in
-                                                let next = min(0.45, max(0.0, val.location.y / max(1, h)))
+                                                let next = min(0.85, max(0.0, val.location.y / max(1, h)))
                                                 if next + state.cropInsets.bottom < 0.90 {
                                                     state.cropInsets.top = next
                                                 }
@@ -1105,7 +1210,7 @@ private struct ScrollCaptureReviewView: View {
                                     .gesture(
                                         DragGesture()
                                             .onChanged { val in
-                                                let next = min(0.45, max(0.0, 1.0 - val.location.y / max(1, h)))
+                                                let next = min(0.85, max(0.0, 1.0 - val.location.y / max(1, h)))
                                                 if state.cropInsets.top + next < 0.90 {
                                                     state.cropInsets.bottom = next
                                                 }
@@ -1119,7 +1224,7 @@ private struct ScrollCaptureReviewView: View {
                                     .gesture(
                                         DragGesture()
                                             .onChanged { val in
-                                                let next = min(0.45, max(0.0, val.location.x / max(1, w)))
+                                                let next = min(0.85, max(0.0, val.location.x / max(1, w)))
                                                 if next + state.cropInsets.right < 0.90 {
                                                     state.cropInsets.left = next
                                                 }
@@ -1133,7 +1238,7 @@ private struct ScrollCaptureReviewView: View {
                                     .gesture(
                                         DragGesture()
                                             .onChanged { val in
-                                                let next = min(0.45, max(0.0, 1.0 - val.location.x / max(1, w)))
+                                                let next = min(0.85, max(0.0, 1.0 - val.location.x / max(1, w)))
                                                 if state.cropInsets.left + next < 0.90 {
                                                     state.cropInsets.right = next
                                                 }

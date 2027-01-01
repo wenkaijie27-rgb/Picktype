@@ -182,6 +182,10 @@ struct MainWindowView: View {
                 openModels: {
                     uiState.openModelLibrary(role: .speakers)
                     openSettings()
+                },
+                openModelsForRole: { role in
+                    uiState.openModelLibrary(role: role)
+                    openSettings()
                 }
             )
         case .convert:

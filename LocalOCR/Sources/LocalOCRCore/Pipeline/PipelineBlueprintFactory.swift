@@ -49,7 +49,8 @@ public enum PipelineBlueprintFactory {
                     PipelineSettingSummary(labelZh: "状态", labelEn: "Status", value: ffmpegReady ? L10n.t("已就绪", "Ready", activeLang) : L10n.t("未安装 FFmpeg", "FFmpeg missing", activeLang), isWarning: !ffmpegReady),
                 ],
                 unavailableReasonZh: ffmpegReady ? nil : L10n.t("未检测到 FFmpeg，无法提取音轨。", "FFmpeg is not installed; audio extraction unavailable.", .zhHans),
-                unavailableReasonEn: ffmpegReady ? nil : "FFmpeg is not installed; audio extraction unavailable."
+                unavailableReasonEn: ffmpegReady ? nil : "FFmpeg is not installed; audio extraction unavailable.",
+                actionHint: ffmpegReady ? .readOnly : .openSettings
             ),
             PipelineNodeSpec(
                 id: .subVAD,
@@ -69,7 +70,8 @@ public enum PipelineBlueprintFactory {
                     PipelineSettingSummary(labelZh: "检测模型", labelEn: "VAD model", value: modelName(for: .voiceActivity, modelID: settings.selectedVADModel, lang: activeLang), isWarning: !vadOn),
                 ],
                 unavailableReasonZh: vadOn ? nil : L10n.t("未选择人声检测模型，可点击前往设置选择。", "No voice activity model selected.", .zhHans),
-                unavailableReasonEn: vadOn ? nil : "No voice activity model selected."
+                unavailableReasonEn: vadOn ? nil : "No voice activity model selected.",
+                actionHint: .openSettings
             ),
             PipelineNodeSpec(
                 id: .subTranscribe,
@@ -146,7 +148,8 @@ public enum PipelineBlueprintFactory {
                 isEnabled: settings.subtitlePhoneticCorrectionEnabled,
                 currentSettings: [
                     PipelineSettingSummary(labelZh: "同音快纠", labelEn: "Phonetic fix", value: settings.subtitlePhoneticCorrectionEnabled ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
-                ]
+                ],
+                actionHint: .openSettings
             ),
             PipelineNodeSpec(
                 id: .subLLMProofread,
@@ -266,7 +269,8 @@ public enum PipelineBlueprintFactory {
                     PipelineSettingSummary(labelZh: "版面模型", labelEn: "Model", value: modelName(for: .layout, modelID: settings.selectedLayoutModel, lang: activeLang), isWarning: !layoutOn),
                 ],
                 unavailableReasonZh: layoutOn ? nil : L10n.t("未选择版面分析模型，可在模型选择中启用。", "No layout analysis model selected.", .zhHans),
-                unavailableReasonEn: layoutOn ? nil : "No layout analysis model selected."
+                unavailableReasonEn: layoutOn ? nil : "No layout analysis model selected.",
+                actionHint: .openSettings
             ),
             PipelineNodeSpec(
                 id: .batchRecognize,
@@ -307,7 +311,8 @@ public enum PipelineBlueprintFactory {
                     PipelineSettingSummary(labelZh: "补读模型", labelEn: "Model", value: modelName(for: .cropText, modelID: settings.selectedCropTextModel, lang: activeLang), isWarning: !cropOn),
                 ],
                 unavailableReasonZh: cropOn ? nil : L10n.t("未选择小字补读模型。", "No small-text crop OCR model selected.", .zhHans),
-                unavailableReasonEn: cropOn ? nil : "No small-text crop OCR model selected."
+                unavailableReasonEn: cropOn ? nil : "No small-text crop OCR model selected.",
+                actionHint: .openSettings
             ),
             PipelineNodeSpec(
                 id: .batchLexiconTM,
@@ -325,7 +330,8 @@ public enum PipelineBlueprintFactory {
                 currentSettings: [
                     PipelineSettingSummary(labelZh: "领域词库", labelEn: "Lexicon", value: L10n.t("\(lexiconCount) 词", "\(lexiconCount) terms", activeLang)),
                     PipelineSettingSummary(labelZh: "翻译记忆", labelEn: "Memory", value: settings.translationMemoryEnabled ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
-                ]
+                ],
+                actionHint: .openSettings
             ),
             PipelineNodeSpec(
                 id: .batchInpaint,
@@ -345,7 +351,8 @@ public enum PipelineBlueprintFactory {
                     PipelineSettingSummary(labelZh: "修补模型", labelEn: "Model", value: modelName(for: .inpaint, modelID: settings.selectedInpaintModel, lang: activeLang), isWarning: !inpaintOn),
                 ],
                 unavailableReasonZh: inpaintOn ? nil : L10n.t("未选择擦字补画模型，将改用纯色块覆盖。", "No inpainting model selected.", .zhHans),
-                unavailableReasonEn: inpaintOn ? nil : "No inpainting model selected."
+                unavailableReasonEn: inpaintOn ? nil : "No inpainting model selected.",
+                actionHint: .openSettings
             ),
             PipelineNodeSpec(
                 id: .batchTranslate,
@@ -612,7 +619,8 @@ public enum PipelineBlueprintFactory {
                     PipelineSettingSummary(labelZh: "探针状态", labelEn: "Probe", value: ffmpegReady ? L10n.t("已就绪", "Ready", lang) : L10n.t("未安装 FFmpeg", "FFmpeg missing", lang), isWarning: !ffmpegReady),
                 ],
                 unavailableReasonZh: ffmpegReady ? nil : L10n.t("未检测到 FFmpeg/ffprobe，可点击下方「下载安装」免 Homebrew 获取。", "FFmpeg/ffprobe not installed; use direct install below.", .zhHans),
-                unavailableReasonEn: ffmpegReady ? nil : "FFmpeg/ffprobe not installed; use one-click install below."
+                unavailableReasonEn: ffmpegReady ? nil : "FFmpeg/ffprobe not installed; use direct install below.",
+                actionHint: ffmpegReady ? .readOnly : .jumpBelow
             ),
             PipelineNodeSpec(
                 id: .mediaTrim,
@@ -761,7 +769,8 @@ public enum PipelineBlueprintFactory {
                 isEnabled: settings.freezeScreenOnCapture,
                 currentSettings: [
                     PipelineSettingSummary(labelZh: "定格屏幕", labelEn: "Freeze", value: settings.freezeScreenOnCapture ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
-                ]
+                ],
+                actionHint: .openSettings
             ),
             PipelineNodeSpec(
                 id: .shotVision,
@@ -779,7 +788,8 @@ public enum PipelineBlueprintFactory {
                 currentSettings: [
                     PipelineSettingSummary(labelZh: "识别级别", labelEn: "Level", value: settings.visionRecognitionLevel.localizedTitle(activeLang)),
                     PipelineSettingSummary(labelZh: "语言纠错", labelEn: "Correction", value: settings.visionUsesLanguageCorrection ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
-                ]
+                ],
+                actionHint: .openSettings
             ),
         ]
 
@@ -804,7 +814,8 @@ public enum PipelineBlueprintFactory {
                         PipelineSettingSummary(labelZh: "精细模型", labelEn: "Model", value: modelName(for: .fineOCR, modelID: settings.selectedVLMModel, lang: activeLang), isWarning: !mlxReady),
                     ],
                     unavailableReasonZh: mlxReady ? nil : L10n.t("本地 MLX 运行环境未就绪。", "Local MLX runtime is not ready.", .zhHans),
-                    unavailableReasonEn: mlxReady ? nil : "Local MLX runtime is not ready."
+                    unavailableReasonEn: mlxReady ? nil : "Local MLX runtime is not ready.",
+                    actionHint: .openSettings
                 )
             )
         }
@@ -828,7 +839,8 @@ public enum PipelineBlueprintFactory {
                     PipelineSettingSummary(labelZh: "自动翻译", labelEn: "Auto", value: settings.autoTranslateScreenshot ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
                     PipelineSettingSummary(labelZh: "引擎 / 目标", labelEn: "Engine", value: "\(settings.translationEngine.localizedShortLabel(activeLang)) · \(settings.translationTargetLang.displayName)"),
                     PipelineSettingSummary(labelZh: "剪贴板写译文", labelEn: "Copy tr", value: settings.copyTranslationToClipboard ? L10n.t("是", "Yes", activeLang) : L10n.t("否", "No", activeLang)),
-                ]
+                ],
+                actionHint: .openSettings
             )
         )
 
@@ -876,7 +888,9 @@ public enum PipelineBlueprintFactory {
                 isOptional: true,
                 engineLabel: L10n.t("\(sessionTermCount) 词", "\(sessionTermCount) terms", lang),
                 isReady: true,
-                isEnabled: sessionTermCount > 0
+                isEnabled: sessionTermCount > 0,
+                actionHint: .jumpBelow,
+                canDirectToggle: false
             ),
             PipelineNodeSpec(
                 id: .lexLearned,
@@ -890,7 +904,9 @@ public enum PipelineBlueprintFactory {
                 isOptional: true,
                 engineLabel: L10n.t("\(learnedCount) 条", "\(learnedCount) items", lang),
                 isReady: true,
-                isEnabled: learnedCount > 0
+                isEnabled: learnedCount > 0,
+                actionHint: .jumpBelow,
+                canDirectToggle: false
             ),
             PipelineNodeSpec(
                 id: .lexPinned,
@@ -904,7 +920,9 @@ public enum PipelineBlueprintFactory {
                 isOptional: true,
                 engineLabel: L10n.t("\(pinnedCount) 词", "\(pinnedCount) terms", lang),
                 isReady: true,
-                isEnabled: pinnedCount > 0
+                isEnabled: pinnedCount > 0,
+                actionHint: .jumpBelow,
+                canDirectToggle: false
             ),
             PipelineNodeSpec(
                 id: .lexDomainPacks,
@@ -918,7 +936,9 @@ public enum PipelineBlueprintFactory {
                 isOptional: true,
                 engineLabel: L10n.t("\(domainCount) 词", "\(domainCount) terms", lang),
                 isReady: true,
-                isEnabled: domainCount > 0
+                isEnabled: domainCount > 0,
+                actionHint: .jumpBelow,
+                canDirectToggle: false
             ),
             PipelineNodeSpec(
                 id: .lexBudgetGate,
@@ -935,7 +955,9 @@ public enum PipelineBlueprintFactory {
                 isEnabled: true,
                 currentSettings: [
                     PipelineSettingSummary(labelZh: "提示配额", labelEn: "Budget", value: "\(budgetUsed) / \(budgetLimit)"),
-                ]
+                ],
+                actionHint: .readOnly,
+                canDirectToggle: false
             ),
             PipelineNodeSpec(
                 id: .lexPostCorrect,
@@ -952,7 +974,9 @@ public enum PipelineBlueprintFactory {
                 isEnabled: postCorrectEnabled,
                 currentSettings: [
                     PipelineSettingSummary(labelZh: "自动纠错", labelEn: "Status", value: postCorrectEnabled ? L10n.t("开启", "On", lang) : L10n.t("关闭", "Off", lang)),
-                ]
+                ],
+                actionHint: .jumpBelow,
+                canDirectToggle: true
             ),
         ]
 

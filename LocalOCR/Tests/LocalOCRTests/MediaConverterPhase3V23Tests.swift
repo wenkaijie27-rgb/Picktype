@@ -87,7 +87,8 @@ struct MediaConverterPhase3V23Tests {
         let output = URL(fileURLWithPath: "/tmp/out.mp4")
         let encs: Set<String> = ["h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox", "libx265", "aac_at", "libvorbis"]
 
-        // 1. Portrait 1080x1920 -> 720p scales short edge (scale=720:-2)
+        // 1. Portrait 1080x1920 rotated 90° CW becomes 1920x1080 landscape -> 720p scales height (scale=-2:720).
+        //    Unrotated portrait 1080x1920 -> 720p scales short edge width (scale=720:-2).
         let portraitProbe = MediaProbeInfo(durationSeconds: 30, fileSizeBytes: 10_000_000, containerName: "mp4", videoCodec: "h264", width: 1080, height: 1920, fps: 30)
         var pOpt = MediaConversionOptions()
         pOpt.resolution = .p720
@@ -96,7 +97,12 @@ struct MediaConverterPhase3V23Tests {
         pOpt.flipHorizontal = true
         let pArgs = MediaConverterService.buildFFmpegArguments(inputURL: input, outputURL: output, options: pOpt, probe: portraitProbe, availableEncoders: encs)
         let pJoined = pArgs.joined(separator: " ")
-        #expect(pJoined.contains("transpose=1,hflip,scale=720:-2"))
+        #expect(pJoined.contains("transpose=1,hflip,scale=-2:720"))
+
+        var pNoRotOpt = pOpt
+        pNoRotOpt.videoRotation = .none
+        let pNoRotArgs = MediaConverterService.buildFFmpegArguments(inputURL: input, outputURL: output, options: pNoRotOpt, probe: portraitProbe, availableEncoders: encs)
+        #expect(pNoRotArgs.joined(separator: " ").contains("scale=720:-2"))
 
         // 2. Low-res 854x480 -> 1080p with avoidUpscaling skips scale filter
         let lowProbe = MediaProbeInfo(durationSeconds: 30, fileSizeBytes: 5_000_000, containerName: "mp4", videoCodec: "h264", width: 854, height: 480, fps: 30)

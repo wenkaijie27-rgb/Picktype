@@ -392,7 +392,14 @@ def run(args: argparse.Namespace) -> dict:
     word_source = "none"
     total = sum(e - s for s, e in regions) or 1.0
     done = 0.0
-    for start, end in regions:
+    def _clear_mlx_cache() -> None:
+        try:
+            import mlx.core as mx
+            mx.clear_cache()
+        except Exception:
+            pass
+
+    for seg_idx, (start, end) in enumerate(regions, 1):
         clip = audio[int(start * SAMPLE_RATE): int(end * SAMPLE_RATE)]
         text, words = engine.transcribe(clip)
         if words:
@@ -410,6 +417,10 @@ def run(args: argparse.Namespace) -> dict:
             segments.append(json_segment(text, start, end, words))
         done += end - start
         log_progress(3 + int(96 * done / total))
+        if seg_idx % 8 == 0:
+            _clear_mlx_cache()
+
+    _clear_mlx_cache()
 
     if not segments and total >= 3.0:
         # Speech was heard but nothing came out: report a failure so the app moves on to the next model.

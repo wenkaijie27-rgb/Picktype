@@ -215,7 +215,10 @@ final class OnnxServerInpainter: ImageInpainter {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
+    private let errPipe = Pipe()
     private let lock = NSLock()
+    private let stderrLock = NSLock()
+    private var stderrTail = ""
     private let workDir: URL
     private var buffer = Data()
     private var counter = 0
@@ -227,15 +230,41 @@ final class OnnxServerInpainter: ImageInpainter {
         process.arguments = ["-I", script, "--serve", "--model", model.path, "--compute-device", computeDevice]
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
+        process.standardError = errPipe
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let self else { return }
+            let chunk = String(decoding: data, as: UTF8.self)
+            self.stderrLock.lock()
+            self.stderrTail += chunk
+            if self.stderrTail.count > 4096 {
+                self.stderrTail = String(self.stderrTail.suffix(4096))
+            }
+            self.stderrLock.unlock()
+        }
+        do { try process.run() } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return nil
+        }
         guard let ready = readLine(), (ready["ok"] as? Bool) == true else {
+            let tail = currentStderrTail()
+            if !tail.isEmpty {
+                fputs("[onnx-inpaint] startup failed: \(tail)\n", stderr)
+            }
+            errPipe.fileHandleForReading.readabilityHandler = nil
             process.terminate()
             return nil
         }
     }
 
+    private func currentStderrTail() -> String {
+        stderrLock.lock()
+        defer { stderrLock.unlock() }
+        return stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     deinit {
+        errPipe.fileHandleForReading.readabilityHandler = nil
         try? input.fileHandleForWriting.close()
         if process.isRunning { process.terminate() }
         try? FileManager.default.removeItem(at: workDir)
@@ -283,10 +312,26 @@ final class OnnxServerInpainter: ImageInpainter {
         let req: [String: String] = ["image": img.path, "mask": msk.path, "out": out.path]
         guard var line = try? JSONSerialization.data(withJSONObject: req) else { return nil }
         line.append(0x0A)
-        input.fileHandleForWriting.write(line)
+        do {
+            try input.fileHandleForWriting.write(contentsOf: line)
+        } catch {
+            let tail = currentStderrTail()
+            if !tail.isEmpty {
+                fputs("[onnx-inpaint] write failed: \(tail)\n", stderr)
+            }
+            return nil
+        }
         guard let reply = readLine(), (reply["ok"] as? Bool) == true,
               let src = CGImageSourceCreateWithURL(out as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            if !process.isRunning {
+                let tail = currentStderrTail()
+                if !tail.isEmpty {
+                    fputs("[onnx-inpaint] child exited: \(tail)\n", stderr)
+                }
+            }
+            return nil
+        }
         var buf = [UInt8](repeating: 255, count: cw * ch * 4)
         let ok: Bool = buf.withUnsafeMutableBytes { ptr in
             guard let ctx = CGContext(data: ptr.baseAddress, width: cw, height: ch, bitsPerComponent: 8, bytesPerRow: cw * 4,
@@ -329,20 +374,28 @@ final class LaMaCoreMLInpainter: ImageInpainter {
                     ?? FileManager.default.temporaryDirectory
                 let cacheDir = caches.appendingPathComponent("LocalOCR/CoreMLCache", isDirectory: true)
                 try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                let pathHash = Insecure.SHA1.hash(data: Data(packageURL.path.utf8))
-                    .prefix(6)
-                    .map { String(format: "%02x", $0) }
-                    .joined()
-                let cachedCompiled = cacheDir.appendingPathComponent("LaMa_\(pathHash).mlmodelc", isDirectory: true)
-                if FileManager.default.fileExists(atPath: cachedCompiled.path) {
+                let fm = FileManager.default
+                let fingerprint = Self.contentFingerprint(for: packageURL)
+                let cachedCompiled = cacheDir.appendingPathComponent("LaMa_\(fingerprint).mlmodelc", isDirectory: true)
+                if fm.fileExists(atPath: cachedCompiled.appendingPathComponent("coremldata.bin").path) {
                     compiledURL = cachedCompiled
                 } else {
                     let tempMaterialized = try Self.materializeMLPackage(at: packageURL)
-                    defer { try? FileManager.default.removeItem(at: tempMaterialized) }
+                    defer { try? fm.removeItem(at: tempMaterialized.deletingLastPathComponent()) }
                     let tempCompiled = try MLModel.compileModel(at: tempMaterialized)
-                    try? FileManager.default.removeItem(at: cachedCompiled)
-                    try FileManager.default.moveItem(at: tempCompiled, to: cachedCompiled)
-                    compiledURL = cachedCompiled
+                    defer { try? fm.removeItem(at: tempCompiled) }
+                    let staged = cacheDir.appendingPathComponent(".LaMa_\(fingerprint).tmp.\(UUID().uuidString).mlmodelc", isDirectory: true)
+                    defer { try? fm.removeItem(at: staged) }
+                    try fm.moveItem(at: tempCompiled, to: staged)
+                    if !fm.fileExists(atPath: cachedCompiled.appendingPathComponent("coremldata.bin").path) {
+                        if fm.fileExists(atPath: cachedCompiled.path) {
+                            try? fm.removeItem(at: cachedCompiled)
+                        }
+                        try? fm.moveItem(at: staged, to: cachedCompiled)
+                    }
+                    compiledURL = fm.fileExists(atPath: cachedCompiled.appendingPathComponent("coremldata.bin").path)
+                        ? cachedCompiled
+                        : staged
                 }
             }
 
@@ -407,21 +460,58 @@ final class LaMaCoreMLInpainter: ImageInpainter {
         }
     }
 
+    private static func contentFingerprint(for packageURL: URL) -> String {
+        let fm = FileManager.default
+        let resolvedRoot = packageURL.resolvingSymlinksInPath().standardizedFileURL
+        var hasher = SHA256()
+        let manifestURL = resolvedRoot.appendingPathComponent("Manifest.json").resolvingSymlinksInPath()
+        if let manifestData = try? Data(contentsOf: manifestURL) {
+            hasher.update(data: manifestData)
+        } else {
+            hasher.update(data: Data(resolvedRoot.path.utf8))
+        }
+        let dataDir = resolvedRoot.appendingPathComponent("Data", isDirectory: true)
+        if let enumerator = fm.enumerator(
+            at: dataDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let baseComps = resolvedRoot.pathComponents.count
+            var entries: [String] = []
+            for case let item as URL in enumerator {
+                let relComps = Array(item.standardizedFileURL.pathComponents.dropFirst(baseComps))
+                guard !relComps.isEmpty else { continue }
+                let real = item.resolvingSymlinksInPath()
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: real.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+                let attrs = try? fm.attributesOfItem(atPath: real.path)
+                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+                entries.append("\(relComps.joined(separator: "/"))|\(size)")
+            }
+            entries.sort()
+            for e in entries {
+                hasher.update(data: Data((e + "\n").utf8))
+            }
+        }
+        return hasher.finalize().prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func materializeMLPackage(at sourceURL: URL) throws -> URL {
         let fm = FileManager.default
+        let resolvedRoot = sourceURL.resolvingSymlinksInPath().standardizedFileURL
         let tmpRoot = fm.temporaryDirectory
             .appendingPathComponent("localocr_mlpkg_\(UUID().uuidString)", isDirectory: true)
             .appendingPathComponent(sourceURL.lastPathComponent, isDirectory: true)
         try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
 
         guard let enumerator = fm.enumerator(
-            at: sourceURL,
+            at: resolvedRoot,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else {
             return tmpRoot
         }
-        let baseComps = sourceURL.standardizedFileURL.pathComponents.count
+        let baseComps = resolvedRoot.pathComponents.count
         for case let itemURL as URL in enumerator {
             let relComps = Array(itemURL.standardizedFileURL.pathComponents.dropFirst(baseComps))
             guard !relComps.isEmpty else { continue }
@@ -2073,6 +2163,8 @@ func buildTranslatedPDF(options: CLIOptions) throws {
     }
     try fm.moveItem(at: tmpOut, to: outputURL)
 }
+
+signal(SIGPIPE, SIG_IGN)
 
 guard let opts = parseCLIOptions() else {
     fputs("Usage: translated-pdf <source_pdf_or_image> <translation_layout_json> <output_pdf_path> [--lama-model <path> [--inpaint-python <python> --inpaint-script <onnx_inpaint.py>]] [--compress-jpeg <q>] [--render-pages-dir <dir>] [--compute-device <auto|cpu>] [--workers <1|2>]\n", stderr)

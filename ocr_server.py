@@ -601,7 +601,7 @@ def scan_local_models(models_dir: Path) -> dict:
             else:
                 vlm_models.append(record)
 
-    excluded = {"hub", "custom", "blobs", ".locks"}
+    excluded = {"hub", "custom", "blobs", ".locks", "previous", ".staging"}
     local_candidates: list[Path] = []
     if models_dir.is_dir():
         for child in sorted(models_dir.iterdir()):
@@ -648,7 +648,29 @@ def scan_local_models(models_dir: Path) -> dict:
 @app.get("/models")
 def list_models() -> dict:
     models_dir = Path(os.environ.get("HF_HOME", str(BASE_DIR / "models"))).expanduser()
-    return scan_local_models(models_dir)
+    result = scan_local_models(models_dir)
+    extra_raw = os.environ.get("LOCALOCR_EXTRA_MODEL_DIRS", "").strip()
+    if extra_raw:
+        seen_ids = {
+            m["id"].lower()
+            for key in ("vlm_models", "layout_models", "translation_models", "comic_vision_models")
+            for m in result.get(key, [])
+        }
+        for raw_part in extra_raw.split(":"):
+            part = raw_part.strip()
+            if not part:
+                continue
+            extra_dir = Path(part).expanduser()
+            if not extra_dir.is_dir():
+                continue
+            extra_res = scan_local_models(extra_dir)
+            for key in ("vlm_models", "layout_models", "translation_models", "comic_vision_models"):
+                for item in extra_res.get(key, []):
+                    item_id = item["id"].lower()
+                    if item_id not in seen_ids:
+                        seen_ids.add(item_id)
+                        result[key].append(item)
+    return result
 
 
 def _normalize_mlx_args(mode: str, layout_model: Optional[str]) -> tuple[str, Optional[str]]:
@@ -819,6 +841,40 @@ _batch_jobs: dict[str, dict] = {}
 _batch_lock = threading.Lock()
 _subtitle_jobs: dict[str, dict] = {}
 _subtitle_lock = threading.Lock()
+
+
+def _prune_finished_jobs(
+    jobs: dict[str, dict],
+    max_entries: int = 64,
+    ttl_sec: float = 3600.0,
+    now: Optional[float] = None,
+) -> int:
+    """Drop expired or excess terminal jobs while always retaining queued/running entries."""
+    ts = time.time() if now is None else now
+    terminal_states = {"completed", "cancelled", "error"}
+    removed = 0
+    for jid, info in list(jobs.items()):
+        if info.get("status") not in terminal_states:
+            continue
+        finished_at = float(info.get("finished_at") or info.get("created_at") or ts)
+        if ts - finished_at >= ttl_sec:
+            jobs.pop(jid, None)
+            removed += 1
+    if len(jobs) > max_entries:
+        terminal_sorted = sorted(
+            (
+                (float(info.get("finished_at") or info.get("created_at") or 0.0), jid)
+                for jid, info in jobs.items()
+                if info.get("status") in terminal_states
+            ),
+            key=lambda pair: pair[0],
+        )
+        for _, jid in terminal_sorted:
+            if len(jobs) <= max_entries:
+                break
+            jobs.pop(jid, None)
+            removed += 1
+    return removed
 
 
 class ServerConfigUpdate(BaseModel):
@@ -1064,6 +1120,18 @@ def _process_file_streaming(
     if _runtime_compute_device == "cpu":
         cmd.append("--cpu-only")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    stderr_lines: List[str] = []
+
+    def _drain_vision_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for raw_err in proc.stderr:
+            stderr_lines.append(raw_err)
+            if len(stderr_lines) > 200:
+                stderr_lines.pop(0)
+
+    stderr_thread = threading.Thread(target=_drain_vision_stderr, daemon=True)
+    stderr_thread.start()
     pages_out = []
     used_mlx = False
 
@@ -1075,6 +1143,11 @@ def _process_file_streaming(
                 with _batch_lock:
                     if _batch_jobs[job_id].get("cancel_requested"):
                         proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=3)
                         return None
 
                 line = raw_line.strip()
@@ -1129,12 +1202,19 @@ def _process_file_streaming(
                     update_page_progress(page_num, total_pages, "vision", stage="识别中", is_vision=True)
 
         ret = proc.wait(timeout=10)
+        stderr_thread.join(timeout=2)
         if ret != 0:
-            err_msg = (proc.stderr.read() if proc.stderr else "").strip()
+            err_msg = "".join(stderr_lines).strip()
             raise RuntimeError(err_msg or f"vision-ocr exited with code {ret}")
     finally:
         if proc.poll() is None:
             proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        stderr_thread.join(timeout=1)
 
     return DocumentResult(
         file=str(file_path),
@@ -1191,6 +1271,7 @@ def _run_batch_worker(
                 if _batch_jobs[job_id].get("cancel_requested"):
                     _batch_jobs[job_id]["status"] = "cancelled"
                     _batch_jobs[job_id]["stage"] = "已停止"
+                    _batch_jobs[job_id]["finished_at"] = time.time()
                     return
                 _batch_jobs[job_id]["current_file"] = file_path.name
                 _batch_jobs[job_id]["current_page"] = 0
@@ -1230,6 +1311,7 @@ def _run_batch_worker(
                         with _batch_lock:
                             _batch_jobs[job_id]["status"] = "cancelled"
                             _batch_jobs[job_id]["stage"] = "已停止"
+                            _batch_jobs[job_id]["finished_at"] = time.time()
                         return
 
                     with _batch_lock:
@@ -1364,6 +1446,7 @@ def _run_batch_worker(
 
         with _batch_lock:
             j = _batch_jobs[job_id]
+            j["finished_at"] = time.time()
             if j.get("cancel_requested"):
                 j["status"] = "cancelled"
                 _bump_batch_job(j, stage="已停止")
@@ -1381,6 +1464,7 @@ def _run_batch_worker(
         with _batch_lock:
             j = _batch_jobs[job_id]
             j["status"] = "error"
+            j["finished_at"] = time.time()
             j["error"] = str(exc)
             _bump_batch_job(j, stage="失败")
 
@@ -1417,8 +1501,10 @@ def start_batch_local(req: BatchLocalRequest) -> dict:
         for f in files
     ]
     with _batch_lock:
+        _prune_finished_jobs(_batch_jobs)
         _batch_jobs[job_id] = {
             "job_id": job_id,
+            "created_at": time.time(),
             "status": "queued",
             "stage": "排队中",
             "stage_id": "batchIngest",
@@ -1515,10 +1601,17 @@ async def start_batch_upload(
         dest = uploads_dir / raw_name
         if dest.exists():
             dest = uploads_dir / f"{dest.stem}_{len(saved_paths)+1}{dest.suffix}"
-        content = await up.read()
-        if not content:
+        total_bytes = 0
+        with dest.open("wb") as out_fh:
+            while True:
+                chunk = await up.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+                total_bytes += len(chunk)
+        if total_bytes == 0:
+            dest.unlink(missing_ok=True)
             continue
-        dest.write_bytes(content)
         saved_paths.append(dest)
 
     if not saved_paths:
@@ -1540,8 +1633,10 @@ async def start_batch_upload(
         for f in saved_paths
     ]
     with _batch_lock:
+        _prune_finished_jobs(_batch_jobs)
         _batch_jobs[job_id] = {
             "job_id": job_id,
+            "created_at": time.time(),
             "status": "queued",
             "stage": "排队中",
             "stage_id": "batchIngest",
@@ -1871,6 +1966,7 @@ def _run_subtitle_worker(
                 if _subtitle_jobs[job_id].get("cancel_requested"):
                     _subtitle_jobs[job_id]["status"] = "cancelled"
                     _subtitle_jobs[job_id]["stage"] = "已停止"
+                    _subtitle_jobs[job_id]["finished_at"] = time.time()
                     return
                 _subtitle_jobs[job_id]["current_file"] = media_path.name
                 _subtitle_jobs[job_id]["items"][idx]["status"] = "running"
@@ -1942,6 +2038,7 @@ def _run_subtitle_worker(
                         with _subtitle_lock:
                             _subtitle_jobs[job_id]["status"] = "cancelled"
                             _subtitle_jobs[job_id]["stage"] = "已停止"
+                            _subtitle_jobs[job_id]["finished_at"] = time.time()
                         return
 
                     written = list(res["outputs"])
@@ -2010,6 +2107,7 @@ def _run_subtitle_worker(
                         zf.write(out_p, arcname=out_p.name)
 
         with _subtitle_lock:
+            _subtitle_jobs[job_id]["finished_at"] = time.time()
             if _subtitle_jobs[job_id].get("cancel_requested"):
                 _subtitle_jobs[job_id]["status"] = "cancelled"
                 _subtitle_jobs[job_id]["stage"] = "已停止"
@@ -2026,6 +2124,7 @@ def _run_subtitle_worker(
     except Exception as exc:
         with _subtitle_lock:
             _subtitle_jobs[job_id]["status"] = "error"
+            _subtitle_jobs[job_id]["finished_at"] = time.time()
             _subtitle_jobs[job_id]["stage"] = "失败"
             _subtitle_jobs[job_id]["error"] = str(exc)
 
@@ -2109,8 +2208,10 @@ async def start_subtitle_upload(
         for f in saved_paths
     ]
     with _subtitle_lock:
+        _prune_finished_jobs(_subtitle_jobs)
         _subtitle_jobs[job_id] = {
             "job_id": job_id,
+            "created_at": time.time(),
             "status": "queued",
             "stage": "排队中",
             "stage_id": "batchIngest",
