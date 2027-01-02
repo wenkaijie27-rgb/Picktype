@@ -934,6 +934,8 @@ class ServerConfigUpdate(BaseModel):
     inpaint_model: Optional[str] = None
     crop_reader_model: Optional[str] = None
     second_text_regions_model: Optional[str] = None
+    pdf_ocr_policy: str = "smart_incremental"
+    per_file_pages: Optional[dict] = None
 
 
 @app.post("/config")
@@ -1017,6 +1019,8 @@ class BatchLocalRequest(BaseModel):
     inpaint_model: Optional[str] = None
     crop_reader_model: Optional[str] = None
     second_text_regions_model: Optional[str] = None
+    pdf_ocr_policy: str = "smart_incremental"
+    per_file_pages: Optional[dict] = None
 
 
 def _sanitize_formats(formats: List[str]) -> List[str]:
@@ -1099,6 +1103,8 @@ def _process_file_streaming(
     job_t0: float,
     formats: Optional[List[str]] = None,
     has_translation_phase: bool = False,
+    target_pages: Optional[List[int]] = None,
+    existing_page_texts: Optional[dict] = None,
 ) -> Optional[DocumentResult]:
     eff_mode, eff_layout = _normalize_mlx_args(mode, layout_model_id)
     ext = file_path.suffix.lower()
@@ -1106,6 +1112,33 @@ def _process_file_streaming(
     file_t0 = time.perf_counter()
     ocr_pct_cap = 70.0 if has_translation_phase else 95.0
     translated_only_mode = bool(formats) and set(formats).issubset({"translated_pdf", "translated_cbz"})
+    existing_map = existing_page_texts or {}
+
+    def _merge_skipped_pages(ocr_pages: List[PageResult], total_doc_pages: int) -> List[PageResult]:
+        if not existing_map or not is_pdf or target_pages is None:
+            return ocr_pages
+        by_num = {int(p.page): p for p in ocr_pages}
+        merged: List[PageResult] = []
+        for p_num in range(1, total_doc_pages + 1):
+            if p_num in by_num:
+                merged.append(by_num[p_num])
+            elif p_num in existing_map:
+                txt = str(existing_map.get(p_num) or "").strip()
+                regs = [RegionResult(label="text", reading_order=1, bbox=[0.0, 0.0, 1000.0, 1000.0], score=1.0, prompt="existing", text=txt)] if txt else []
+                merged.append(PageResult(page=p_num, width=0, height=0, markdown=txt, regions=regs, engine="existing"))
+        return merged
+
+    if is_pdf and target_pages is not None and len(target_pages) == 0:
+        doc_total = get_pdf_page_count(file_path)
+        skipped_pages = _merge_skipped_pages([], doc_total)
+        return DocumentResult(
+            file=str(file_path),
+            model="existing-layer",
+            layout_model=None,
+            mode="skip",
+            elapsed_sec=round(time.perf_counter() - file_t0, 3),
+            pages=skipped_pages,
+        )
 
     def update_page_progress(page_num: int, total_pages: int, current_engine: str, stage: str = "识别中", is_vision: bool = False, is_mlx: bool = False) -> None:
         elapsed = time.perf_counter() - job_t0
@@ -1134,31 +1167,35 @@ def _process_file_streaming(
 
     if engine_mode == "mlx" or not VISION_BIN.is_file():
         total_pages = get_pdf_page_count(file_path) if is_pdf else 1
+        page_nums = list(target_pages) if (is_pdf and target_pages is not None) else list(range(1, total_pages + 1))
         pages_out: List[PageResult] = []
         with tempfile.TemporaryDirectory(prefix="mlx_batch_pg_") as tmp_str:
             tmp_dir = Path(tmp_str)
-            for p_num in range(1, total_pages + 1):
+            for pos, p_num in enumerate(page_nums):
                 with _batch_lock:
                     if _batch_jobs[job_id].get("cancel_requested"):
                         return None
-                update_page_progress(p_num - 1, total_pages, "mlx", stage="MLX 识别中")
+                update_page_progress(pos, len(page_nums), "mlx", stage="MLX 识别中")
                 page_img = render_pdf_single_page(file_path, p_num, tmp_dir, dpi=dpi) if is_pdf else file_path
                 page_res = _run_mlx_single_image(page_img, p_num, model_id, eff_layout, eff_mode)
                 pages_out.append(page_res)
-                update_page_progress(p_num, total_pages, "mlx", stage="MLX 识别中", is_mlx=True)
+                update_page_progress(pos + 1, len(page_nums), "mlx", stage="MLX 识别中", is_mlx=True)
+        final_pages = _merge_skipped_pages(pages_out, total_pages)
         return DocumentResult(
             file=str(file_path),
             model=model_id,
             layout_model=eff_layout,
             mode=eff_mode,
             elapsed_sec=round(time.perf_counter() - file_t0, 3),
-            pages=pages_out,
+            pages=final_pages,
         )
 
     # Hybrid / Vision streaming mode via native Apple Vision CLI
     cmd = [str(VISION_BIN), str(file_path), "--lang", "auto", "--dpi", str(dpi), "--stream-pages"]
     if _runtime_compute_device == "cpu":
         cmd.append("--cpu-only")
+    if is_pdf and target_pages is not None:
+        cmd.extend(["--pages", ",".join(str(p) for p in target_pages)])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     stderr_lines: List[str] = []
 
@@ -1256,13 +1293,15 @@ def _process_file_streaming(
                 proc.wait(timeout=3)
         stderr_thread.join(timeout=1)
 
+    doc_total_pages = get_pdf_page_count(file_path) if is_pdf else 1
+    final_pages = _merge_skipped_pages(pages_out, doc_total_pages)
     return DocumentResult(
         file=str(file_path),
         model=model_id if used_mlx else "apple-vision",
         layout_model=eff_layout if used_mlx else None,
         mode=eff_mode if used_mlx else "vision",
         elapsed_sec=round(time.perf_counter() - file_t0, 3),
-        pages=pages_out,
+        pages=final_pages,
     )
 
 
@@ -1295,6 +1334,8 @@ def _run_batch_worker(
     inpaint_model: Optional[str] = None,
     crop_reader_model: Optional[str] = None,
     second_text_regions_model: Optional[str] = None,
+    pdf_ocr_policy: str = "smart_incremental",
+    per_file_pages: Optional[dict] = None,
 ) -> None:
     job_t0 = time.perf_counter()
     try:
@@ -1333,6 +1374,31 @@ def _run_batch_worker(
                         ocr_source_path = temp_pdf
 
                     has_tr_phase = ("translated_pdf" in formats or "translated_cbz" in formats or translate_enabled)
+                    is_comic_only = set(formats).issubset({"translated_pdf", "translated_cbz"})
+                    pdf_plan: Optional[dict] = None
+                    target_pages_list: Optional[List[int]] = None
+                    replace_existing_ocr_flag = True
+                    existing_texts_map: Optional[dict] = None
+                    if ocr_source_path.suffix.lower() == ".pdf" and not is_comic_only:
+                        try:
+                            from searchable_pdf_builder import plan_pdf_ocr_pages
+
+                            explicit_for_file = None
+                            if isinstance(per_file_pages, dict):
+                                explicit_for_file = per_file_pages.get(str(file_path)) or per_file_pages.get(file_path.name)
+                            with _batch_lock:
+                                _bump_batch_job(_batch_jobs[job_id], stage=f"正在体检 PDF 文字层 {file_path.name}…", stage_id="batchIngest")
+                            pdf_plan = plan_pdf_ocr_pages(
+                                ocr_source_path,
+                                policy=pdf_ocr_policy,
+                                explicit_pages=explicit_for_file,
+                            )
+                            target_pages_list = list(pdf_plan.get("target_pages") or [])
+                            replace_existing_ocr_flag = bool(pdf_plan.get("replace_existing_ocr", True))
+                            existing_texts_map = pdf_plan.get("existing_page_texts") or {}
+                        except Exception:
+                            pdf_plan = None
+
                     doc_res = _process_file_streaming(
                         job_id=job_id,
                         file_idx=idx,
@@ -1346,6 +1412,8 @@ def _run_batch_worker(
                         job_t0=job_t0,
                         formats=formats,
                         has_translation_phase=has_tr_phase,
+                        target_pages=target_pages_list,
+                        existing_page_texts=existing_texts_map,
                     )
                     if doc_res is None:
                         with _batch_lock:
@@ -1358,7 +1426,19 @@ def _run_batch_worker(
                         _bump_batch_job(_batch_jobs[job_id], stage="正在生成导出文件…", stage_id="batchExport")
 
                     target_out = out_dir if out_dir is not None else file_path.parent
-                    written = export_document(doc_res, formats=formats, out_dir=target_out)
+                    pdf_stats_out: dict = {}
+                    written = export_document(
+                        doc_res,
+                        formats=formats,
+                        out_dir=target_out,
+                        replace_existing_ocr=replace_existing_ocr_flag,
+                        target_pages=set(target_pages_list) if target_pages_list is not None else None,
+                        skip_visible_native=True,
+                        stats_out=pdf_stats_out,
+                    )
+                    if pdf_plan is not None and pdf_stats_out:
+                        pdf_stats_out["pages_skipped_clean"] = len(pdf_plan.get("skipped_clean_pages") or [])
+                        pdf_stats_out["policy_used"] = str(pdf_plan.get("policy") or pdf_ocr_policy)
                     md_text = combine_pages_markdown(doc_res)
                     glossary_prompt = _effective_glossary(glossary)
                     eff_persona = translate_persona or _runtime_translation_persona
@@ -1463,6 +1543,8 @@ def _run_batch_worker(
                     item["status"] = "done"
                     item["elapsed_sec"] = doc_res.elapsed_sec
                     item["outputs"] = outputs_meta
+                    if pdf_stats_out:
+                        item["pdf_stats"] = pdf_stats_out
                     _batch_jobs[job_id]["completed"] = idx + 1
                     _batch_jobs[job_id]["elapsed_sec"] = round(time.perf_counter() - job_t0, 2)
                     _batch_jobs[job_id]["preview_markdown"] = "\n\n---\n\n".join(preview_chunks)
@@ -1598,6 +1680,8 @@ def start_batch_local(req: BatchLocalRequest) -> dict:
             req.inpaint_model,
             req.crop_reader_model,
             req.second_text_regions_model,
+            req.pdf_ocr_policy,
+            req.per_file_pages,
         ),
         daemon=True,
     )

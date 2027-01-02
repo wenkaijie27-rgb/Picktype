@@ -52,6 +52,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
     public var batchFormats: [BatchExportFormat]
     public var comicBatchFormats: [BatchExportFormat]?
     public var batchEngineMode: BatchEngineMode
+    public var batchPDFOCRPolicy: BatchPDFOCRPolicy?
     public var docConvertAutoOCRMissingPages: Bool?
     public var batchUseCustomOutputDir: Bool
     public var batchCustomOutputDir: String
@@ -330,6 +331,7 @@ extension AppSettings {
             batchFormats: Array(batchFormats).sorted { $0.rawValue < $1.rawValue },
             comicBatchFormats: Array(comicBatchFormats).sorted { $0.rawValue < $1.rawValue },
             batchEngineMode: batchEngineMode,
+            batchPDFOCRPolicy: batchPDFOCRPolicy,
             docConvertAutoOCRMissingPages: docConvertAutoOCRMissingPages,
             batchUseCustomOutputDir: batchUseCustomOutputDir,
             batchCustomOutputDir: batchCustomOutputDir,
@@ -464,6 +466,7 @@ extension AppSettings {
             batchFormats: [.markdown, .searchablePDF],
             comicBatchFormats: [.translatedPDF],
             batchEngineMode: .auto,
+            batchPDFOCRPolicy: .smartIncremental,
             docConvertAutoOCRMissingPages: false,
             batchUseCustomOutputDir: false,
             batchCustomOutputDir: ("~/Downloads/LocalOCR-Output" as NSString).expandingTildeInPath,
@@ -592,6 +595,7 @@ extension AppSettings {
             next.batchFormats = def.batchFormats
             next.comicBatchFormats = def.comicBatchFormats
             next.batchEngineMode = def.batchEngineMode
+            next.batchPDFOCRPolicy = def.batchPDFOCRPolicy
             next.docConvertAutoOCRMissingPages = def.docConvertAutoOCRMissingPages
             next.batchUseCustomOutputDir = def.batchUseCustomOutputDir
             next.batchCustomOutputDir = def.batchCustomOutputDir
@@ -771,6 +775,7 @@ extension AppSettings {
                 if !filtered.isEmpty { comicBatchFormats = filtered }
             }
             batchEngineMode = s.batchEngineMode
+            if let policy = s.batchPDFOCRPolicy { batchPDFOCRPolicy = policy }
             if let autoOCR = s.docConvertAutoOCRMissingPages { docConvertAutoOCRMissingPages = autoOCR }
             batchUseCustomOutputDir = s.batchUseCustomOutputDir
 

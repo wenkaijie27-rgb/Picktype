@@ -115,6 +115,7 @@ struct BatchOCRWindowView: View {
             }
             Button(t("恢复默认", "Reset")) {
                 let prevEngine = settings.batchEngineMode
+                let prevPolicy = settings.batchPDFOCRPolicy
                 let prevDocFormats = settings.batchFormats
                 let prevComicFormats = settings.comicBatchFormats
                 let prevTranslate = settings.batchTranslateEnabled
@@ -136,6 +137,7 @@ struct BatchOCRWindowView: View {
                     targetSettings.comicPDFCompressionEnabled = true
                     targetSettings.secondTextRegionsModel = ""
                 } else {
+                    targetSettings.batchPDFOCRPolicy = .smartIncremental
                     targetSettings.batchFormats = [.searchablePDF, .markdown]
                     targetSettings.batchTranslateEnabled = false
                 }
@@ -143,6 +145,7 @@ struct BatchOCRWindowView: View {
                     message: resetComic ? t("已恢复漫画翻译默认设置", "Reset manga translation defaults") : t("已恢复批量识别默认设置", "Reset batch OCR defaults")
                 ) {
                     targetSettings.batchEngineMode = prevEngine
+                    targetSettings.batchPDFOCRPolicy = prevPolicy
                     targetSettings.batchFormats = prevDocFormats
                     targetSettings.comicBatchFormats = prevComicFormats
                     targetSettings.batchTranslateEnabled = prevTranslate
@@ -251,6 +254,26 @@ struct BatchOCRWindowView: View {
             Text(settings.batchEngineMode.localizedHint(lang))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+
+            if !isComicMode {
+                HStack {
+                    Text(t("PDF 已有文字层", "Existing PDF Text Layer"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    OptionButtons(
+                        t("PDF 已有文字层", "Existing PDF Text Layer"),
+                        options: BatchPDFOCRPolicy.allCases.map { .init($0, $0.localizedShortTitle(lang)) },
+                        selection: $settings.batchPDFOCRPolicy
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(batchManager.jobState.isRunning)
+                }
+                .padding(.top, DS.Space.xs)
+                Text(settings.batchPDFOCRPolicy.localizedHint(lang))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -492,27 +515,45 @@ struct BatchOCRWindowView: View {
     }
 
     private func queueRow(_ item: BatchQueueItem) -> some View {
-        HStack(spacing: 12) {
-            Text(item.isCBZ ? "CBZ" : (item.isPDF ? "PDF" : "IMG"))
-                .font(.caption2.monospaced().weight(.bold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: 12) {
+                Text(item.isCBZ ? "CBZ" : (item.isPDF ? "PDF" : "IMG"))
+                    .font(.caption2.monospaced().weight(.bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.fileName)
-                    .font(.callout)
-                    .lineLimit(1)
-                Text(item.sourceURL.deletingLastPathComponent().path)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.fileName)
+                        .font(.callout)
+                        .lineLimit(1)
+                    if case .done = item.status, let stats = item.pdfStats {
+                        Text(stats.localizedSummary(lang))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(item.sourceURL.deletingLastPathComponent().path)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+
+                Spacer()
+
+                statusView(for: item)
             }
 
-            Spacer()
-
-            statusView(for: item)
+            if !isComicMode,
+               item.isPDF,
+               case .queued = item.status,
+               let report = item.pdfInspection,
+               report.needsUserAttention {
+                batchPDFInspectionStrip(report)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -528,6 +569,38 @@ struct BatchOCRWindowView: View {
             lang: lang,
             onRemove: batchManager.jobState.isRunning ? nil : { batchManager.removeItem(id: item.id) }
         )
+    }
+
+    private func batchPDFInspectionStrip(_ report: PDFInspectionReport) -> some View {
+        let tint: Color = report.verdict == .scannedUnOCRd ? .red : .orange
+        return HStack(spacing: DS.Space.s) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(tint)
+            Text(report.verdict.localizedTitle(lang))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(tint)
+            TagLabel(t("健康度 \(report.healthScore)/100", "Health \(report.healthScore)/100"), color: tint)
+            let metrics = report.localizedMetricsSummary(lang)
+            if !metrics.isEmpty {
+                Text(metrics)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if report.verdict == .dirtyOCR && settings.batchPDFOCRPolicy != .replaceAllOCR {
+                Button(t("改用全本替换", "Replace All")) {
+                    settings.batchPDFOCRPolicy = .replaceAllOCR
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .disabled(batchManager.jobState.isRunning)
+            }
+        }
+        .padding(.horizontal, DS.Space.s)
+        .padding(.vertical, DS.Space.xs)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous))
     }
 
     @ViewBuilder

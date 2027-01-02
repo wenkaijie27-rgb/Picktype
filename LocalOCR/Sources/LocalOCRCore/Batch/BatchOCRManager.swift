@@ -29,6 +29,8 @@ private struct BatchStartPayload: Encodable {
     let inpaint_model: String?
     let crop_reader_model: String?
     let second_text_regions_model: String?
+    let pdf_ocr_policy: String
+    let per_file_pages: [String: [Int]]?
 }
 
 private struct BatchStartResponse: Decodable {
@@ -42,6 +44,15 @@ private struct BatchPollResponse: Decodable {
         let name: String
         let path: String
     }
+    struct PDFStatsMeta: Decodable {
+        let source_bytes: Int64?
+        let output_bytes: Int64?
+        let pages_updated: Int?
+        let pages_stripped_old_ocr: Int?
+        let pages_skipped_native: Int?
+        let pages_skipped_clean: Int?
+        let policy_used: String?
+    }
     struct ItemMeta: Decodable {
         let name: String
         let source_path: String
@@ -51,6 +62,7 @@ private struct BatchPollResponse: Decodable {
         let total_pages: Int?
         let outputs: [OutputMeta]?
         let error: String?
+        let pdf_stats: PDFStatsMeta?
     }
 
     let job_id: String
@@ -165,13 +177,63 @@ public final class BatchOCRManager {
         if !jobState.isRunning {
             var existing = Set(items.map(\.id))
             var addedCBZ = false
+            var addedPDFs: [URL] = []
             for file in files where existing.insert(file.path).inserted {
                 let item = BatchQueueItem(sourceURL: file, status: .queued)
                 if item.isCBZ { addedCBZ = true }
+                if item.isPDF { addedPDFs.append(file) }
                 items.append(item)
             }
             if addedCBZ && settings.batchWorkbenchMode == .documentOCR {
                 settings.batchWorkbenchMode = .comicTranslate
+            }
+            if !addedPDFs.isEmpty {
+                inspectPDFsAsync(addedPDFs)
+            }
+        }
+    }
+
+    public func enqueueInspectedPDF(
+        _ url: URL,
+        inspection: PDFInspectionReport?,
+        recommendedPolicy: BatchPDFOCRPolicy? = nil
+    ) {
+        let stdURL = url.standardizedFileURL
+        settings.batchWorkbenchMode = .documentOCR
+        if let recommendedPolicy {
+            settings.batchPDFOCRPolicy = recommendedPolicy
+        }
+        guard !jobState.isRunning else { return }
+        if let idx = items.firstIndex(where: { $0.sourceURL.standardizedFileURL.path == stdURL.path }) {
+            if let inspection {
+                items[idx].pdfInspection = inspection
+            }
+        } else {
+            items.append(BatchQueueItem(sourceURL: stdURL, status: .queued, pdfInspection: inspection))
+            if inspection == nil {
+                inspectPDFsAsync([stdURL])
+            }
+        }
+    }
+
+    private func inspectPDFsAsync(_ urls: [URL]) {
+        let baseExpanded = (settings.ocrBasePath as NSString).expandingTildeInPath
+        let baseURL = URL(fileURLWithPath: baseExpanded, isDirectory: true)
+        let pyURL = baseURL.appendingPathComponent(".venv/bin/python")
+        let scriptURL = baseURL.appendingPathComponent("pdf_converter.py")
+        let hasPy = FileManager.default.isExecutableFile(atPath: pyURL.path)
+            && FileManager.default.fileExists(atPath: scriptURL.path)
+        let pyPath = hasPy ? pyURL.path : nil
+        let scPath = hasPy ? scriptURL.path : nil
+
+        for url in urls {
+            let itemID = url.path
+            Task.detached(priority: .utility) {
+                let report = PDFDocumentInspector.inspectPDF(at: url, pythonPath: pyPath, scriptPath: scPath)
+                await MainActor.run { [weak self] in
+                    guard let self, let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+                    self.items[idx].pdfInspection = report
+                }
             }
         }
     }
@@ -293,6 +355,17 @@ public final class BatchOCRManager {
                 )
             case "done":
                 let outs = (meta.outputs ?? []).map { BatchOutputFile(name: $0.name, path: $0.path) }
+                if let ps = meta.pdf_stats {
+                    items[idx].pdfStats = BatchSearchablePDFStats(
+                        sourceBytes: ps.source_bytes ?? 0,
+                        outputBytes: ps.output_bytes ?? 0,
+                        pagesUpdated: ps.pages_updated ?? 0,
+                        pagesStrippedOldOCR: ps.pages_stripped_old_ocr ?? 0,
+                        pagesSkippedNative: ps.pages_skipped_native ?? 0,
+                        pagesSkippedClean: ps.pages_skipped_clean ?? 0,
+                        policyUsed: ps.policy_used ?? settings.batchPDFOCRPolicy.rawValue
+                    )
+                }
                 items[idx].status = .done(elapsedSec: meta.elapsed_sec ?? 0, outputs: outs)
             case "error":
                 items[idx].status = .error(meta.error ?? L10n.now("失败", "Failed"))
@@ -384,6 +457,13 @@ public final class BatchOCRManager {
 
             let activeGlossary = lexiconStore?.translationGlossaryPayload() ?? ""
 
+            var perFilePages: [String: [Int]] = [:]
+            for item in items {
+                if let explicit = item.explicitTargetPages, !explicit.isEmpty {
+                    perFilePages[item.sourceURL.path] = explicit
+                }
+            }
+
             let payload = BatchStartPayload(
                 inputs: items.map { $0.sourceURL.path },
                 formats: formats.isEmpty ? fallbackFormats : formats,
@@ -410,7 +490,9 @@ public final class BatchOCRManager {
                 text_regions_model: isComicMode ? (ModelResolver.loadablePath(.textRegions, settings: settings)?.path ?? "") : "",
                 inpaint_model: isComicMode ? (ModelResolver.loadablePath(.inpaint, settings: settings)?.path ?? "") : "",
                 crop_reader_model: isComicMode ? (ModelResolver.loadablePath(.cropText, settings: settings)?.path ?? "") : "",
-                second_text_regions_model: isComicMode ? (ModelResolver.secondTextRegionsPath(settings: settings)?.path ?? "") : ""
+                second_text_regions_model: isComicMode ? (ModelResolver.secondTextRegionsPath(settings: settings)?.path ?? "") : "",
+                pdf_ocr_policy: settings.batchPDFOCRPolicy.rawValue,
+                per_file_pages: perFilePages.isEmpty ? nil : perFilePages
             )
 
             var req = URLRequest(url: baseURL.appendingPathComponent("api/batch_local"))

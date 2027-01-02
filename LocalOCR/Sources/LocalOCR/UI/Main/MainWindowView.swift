@@ -217,6 +217,10 @@ struct MainWindowView: View {
                     settings.batchWorkbenchMode = .documentOCR
                     batchManager.addInputsAsync(urls)
                     uiState.selectedMainTab = .batch
+                },
+                onSendInspectedPDFToBatchOCR: { url, report in
+                    batchManager.enqueueInspectedPDF(url, inspection: report, recommendedPolicy: .smartIncremental)
+                    uiState.selectedMainTab = .batch
                 }
             )
         case .meeting:

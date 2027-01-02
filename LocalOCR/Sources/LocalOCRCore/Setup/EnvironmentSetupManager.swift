@@ -126,6 +126,7 @@ public final class EnvironmentSetupManager {
                 "ocr_mlx.py",
                 "doc_parser.py",
                 "pdf_converter.py",
+                "searchable_pdf_builder.py",
                 "translator.py",
                 "lexicon.py",
                 "mlx_memory.py",

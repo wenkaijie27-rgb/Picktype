@@ -1161,9 +1161,29 @@ def _ensure_searchable_pdf_bin() -> Path:
     return SEARCHABLE_PDF_BIN
 
 
-def export_searchable_pdf(doc_res: DocumentResult, out_path: Path) -> None:
-    bin_path = _ensure_searchable_pdf_bin()
+def export_searchable_pdf(
+    doc_res: DocumentResult,
+    out_path: Path,
+    replace_existing_ocr: bool = True,
+    target_pages: Optional[set[int]] = None,
+    skip_visible_native: bool = True,
+) -> Optional[dict]:
     src_path = Path(doc_res.file)
+    try:
+        from searchable_pdf_builder import build_lossless_searchable_pdf
+
+        return build_lossless_searchable_pdf(
+            source_path=src_path,
+            doc_payload=asdict(doc_res),
+            output_path=out_path,
+            replace_existing_ocr=replace_existing_ocr,
+            target_pages=target_pages,
+            skip_visible_native=skip_visible_native,
+        )
+    except ImportError:
+        pass
+
+    bin_path = _ensure_searchable_pdf_bin()
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8", delete=True) as tmp_json:
         json.dump(asdict(doc_res), tmp_json, ensure_ascii=False)
         tmp_json.flush()
@@ -1175,12 +1195,17 @@ def export_searchable_pdf(doc_res: DocumentResult, out_path: Path) -> None:
         )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or "生成双层可搜索 PDF 失败")
+    return None
 
 
 def export_document(
     doc_res: DocumentResult,
     formats: Sequence[str],
     out_dir: Optional[Path] = None,
+    replace_existing_ocr: bool = True,
+    target_pages: Optional[set[int]] = None,
+    skip_visible_native: bool = True,
+    stats_out: Optional[dict] = None,
 ) -> List[Path]:
     src_path = Path(doc_res.file)
     target_dir = out_dir if out_dir is not None else src_path.parent
@@ -1192,7 +1217,15 @@ def export_document(
     for fmt in formats:
         if fmt == "searchable_pdf":
             out_path = safe_output_path(target_dir, stem, "_ocr.pdf")
-            export_searchable_pdf(doc_res, out_path)
+            spdf_stats = export_searchable_pdf(
+                doc_res,
+                out_path,
+                replace_existing_ocr=replace_existing_ocr,
+                target_pages=target_pages,
+                skip_visible_native=skip_visible_native,
+            )
+            if stats_out is not None and isinstance(spdf_stats, dict):
+                stats_out.update(spdf_stats)
         elif fmt in ("translated_pdf", "translated_cbz"):
             continue
         else:

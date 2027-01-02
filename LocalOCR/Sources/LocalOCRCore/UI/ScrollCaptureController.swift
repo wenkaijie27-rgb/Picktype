@@ -6,6 +6,86 @@ import Observation
 @preconcurrency import ScreenCaptureKit
 import SwiftUI
 
+public enum ScrollTrackingBannerState: Equatable, Sendable {
+    case stitching
+    case tooFastPaused
+    case recovered
+}
+
+/// Deterministic latch ensuring the "too fast" warning dwells long enough to be read,
+/// pins while tracking remains lost, and briefly confirms recovery before clearing.
+public struct ScrollWarningLatch: Equatable, Sendable {
+    public private(set) var banner: ScrollTrackingBannerState = .stitching
+    public private(set) var isEngineTrackingLost: Bool = false
+    public let minWarningDwellSeconds: TimeInterval
+    public let recoveryDisplaySeconds: TimeInterval
+    private var lastLostAt: TimeInterval?
+    private var recoveredAt: TimeInterval?
+
+    public init(
+        minWarningDwellSeconds: TimeInterval = 1.8,
+        recoveryDisplaySeconds: TimeInterval = 1.5
+    ) {
+        self.minWarningDwellSeconds = minWarningDwellSeconds
+        self.recoveryDisplaySeconds = recoveryDisplaySeconds
+    }
+
+    public mutating func noteTrackingLost(at now: TimeInterval) {
+        isEngineTrackingLost = true
+        banner = .tooFastPaused
+        lastLostAt = now
+        recoveredAt = nil
+    }
+
+    public mutating func noteTrackingRecovered(at now: TimeInterval) {
+        isEngineTrackingLost = false
+        guard banner == .tooFastPaused else { return }
+        if now - (lastLostAt ?? now) >= minWarningDwellSeconds {
+            banner = .recovered
+            recoveredAt = now
+        }
+    }
+
+    public mutating func tick(at now: TimeInterval) {
+        switch banner {
+        case .stitching:
+            break
+        case .tooFastPaused:
+            guard !isEngineTrackingLost else { return }
+            if now - (lastLostAt ?? now) >= minWarningDwellSeconds {
+                banner = .recovered
+                recoveredAt = now
+            }
+        case .recovered:
+            if now - (recoveredAt ?? now) >= recoveryDisplaySeconds {
+                banner = .stitching
+                recoveredAt = nil
+                lastLostAt = nil
+            }
+        }
+    }
+
+    public func nextScheduledTransitionDelay(at now: TimeInterval) -> TimeInterval? {
+        switch banner {
+        case .stitching:
+            return nil
+        case .tooFastPaused:
+            guard !isEngineTrackingLost, let lostAt = lastLostAt else { return nil }
+            return max(0.02, minWarningDwellSeconds - (now - lostAt))
+        case .recovered:
+            guard let recAt = recoveredAt else { return nil }
+            return max(0.02, recoveryDisplaySeconds - (now - recAt))
+        }
+    }
+
+    public mutating func reset() {
+        banner = .stitching
+        isEngineTrackingLost = false
+        lastLostAt = nil
+        recoveredAt = nil
+    }
+}
+
 @MainActor
 @Observable
 public final class ScrollCaptureSessionState {
@@ -21,6 +101,8 @@ public final class ScrollCaptureSessionState {
     public var pixelHeight: Int = 0
     public var frameCount: Int = 0
     public var isTrackingLost: Bool = false
+    public var trackingBanner: ScrollTrackingBannerState = .stitching
+    public var warningLatch = ScrollWarningLatch()
     public var stickyTopDetected: Int = 0
     public var stickyBottomDetected: Int = 0
 
@@ -53,6 +135,8 @@ public final class ScrollCaptureSessionState {
         pixelHeight = 0
         frameCount = 0
         isTrackingLost = false
+        trackingBanner = .stitching
+        warningLatch.reset()
         stickyTopDetected = 0
         stickyBottomDetected = 0
         stitchedPreviewImage = nil
@@ -120,6 +204,7 @@ public final class ScrollCaptureController {
     private var ocrPendingTasks = 0
     private var ocrSessionGeneration = 0
     private var isFinishingCapture = false
+    private var warningTimerTask: Task<Void, Never>?
 
     public init(settings: AppSettings, streamingOCRHandler: ScrollSliceOCRHandler? = nil) {
         self.settings = settings
@@ -149,6 +234,10 @@ public final class ScrollCaptureController {
             self.state.pixelHeight = 0
             self.state.frameCount = 0
             self.state.isTrackingLost = false
+            self.state.trackingBanner = .stitching
+            self.state.warningLatch.reset()
+            self.warningTimerTask?.cancel()
+            self.warningTimerTask = nil
             self.state.stickyTopDetected = 0
             self.state.stickyBottomDetected = 0
             self.state.ocrCompletedChunks = 0
@@ -159,6 +248,11 @@ public final class ScrollCaptureController {
 
     public func cancelSession() {
         ocrSessionGeneration += 1
+        warningTimerTask?.cancel()
+        warningTimerTask = nil
+        state.warningLatch.reset()
+        state.trackingBanner = .stitching
+        state.isTrackingLost = false
         Task { await stopSCStreamIfNeeded() }
         closeSelectionOverlays()
         closeWindowSafely(frameBorderWindow)
@@ -498,21 +592,27 @@ public final class ScrollCaptureController {
                 self.state.pixelWidth = w
                 self.state.pixelHeight = h
                 self.state.frameCount = 1
-                self.state.isTrackingLost = false
+                self.state.warningLatch.reset()
+                self.syncWarningBannerState()
                 self.state.stitchedPreviewImage = preview
             }
         case .unchanged:
             let lostNow = pipeline.stitchEngine.isTrackingLost
             if !lostNow {
                 Task { @MainActor [weak self] in
-                    guard let self, self.state.phase == .recording, self.state.isTrackingLost else { return }
-                    self.state.isTrackingLost = false
+                    guard let self, self.state.phase == .recording else { return }
+                    guard self.state.warningLatch.isEngineTrackingLost || self.state.trackingBanner != .stitching else { return }
+                    self.state.warningLatch.noteTrackingRecovered(at: CFAbsoluteTimeGetCurrent())
+                    self.syncWarningBannerState()
+                    self.scheduleWarningTick()
                 }
             }
         case .lostTracking:
             Task { @MainActor [weak self] in
                 guard let self, self.state.phase == .recording else { return }
-                self.state.isTrackingLost = true
+                self.state.warningLatch.noteTrackingLost(at: CFAbsoluteTimeGetCurrent())
+                self.syncWarningBannerState()
+                self.scheduleWarningTick()
             }
         case .appended(_, let totalHeight, let stickyTop, let stickyBottom):
             emitCanvasProgress(
@@ -554,7 +654,9 @@ public final class ScrollCaptureController {
             self.state.pixelWidth = width
             self.state.pixelHeight = totalHeight
             self.state.frameCount += 1
-            self.state.isTrackingLost = false
+            self.state.warningLatch.noteTrackingRecovered(at: CFAbsoluteTimeGetCurrent())
+            self.syncWarningBannerState()
+            self.scheduleWarningTick()
             self.state.stickyTopDetected = stickyTop
             self.state.stickyBottomDetected = stickyBottom
             if let previewImage {
@@ -647,6 +749,25 @@ public final class ScrollCaptureController {
 
     // MARK: - Windows: Hollow Frame, Printer Preview, Review Window
 
+    private func syncWarningBannerState() {
+        state.trackingBanner = state.warningLatch.banner
+        state.isTrackingLost = state.warningLatch.isEngineTrackingLost || state.trackingBanner == .tooFastPaused
+    }
+
+    private func scheduleWarningTick() {
+        warningTimerTask?.cancel()
+        warningTimerTask = nil
+        let now = CFAbsoluteTimeGetCurrent()
+        guard let delay = state.warningLatch.nextScheduledTransitionDelay(at: now) else { return }
+        warningTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, self.state.phase == .recording else { return }
+            self.state.warningLatch.tick(at: CFAbsoluteTimeGetCurrent())
+            self.syncWarningBannerState()
+            self.scheduleWarningTick()
+        }
+    }
+
     private func presentHollowFrameWindow(for globalRect: NSRect) {
         let padded = globalRect.insetBy(dx: -4, dy: -4)
         let win = NSWindow(
@@ -662,7 +783,7 @@ public final class ScrollCaptureController {
         win.ignoresMouseEvents = true
         win.hasShadow = false
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        win.contentView = NSHostingView(rootView: ScrollCaptureBorderView(state: state))
+        win.contentView = NSHostingView(rootView: ScrollCaptureBorderView(state: state, lang: settings.appLanguage))
         win.orderFrontRegardless()
         self.frameBorderWindow = win
     }
@@ -967,14 +1088,44 @@ private final class ScrollSelectionCanvasNSView: NSView {
 
 private struct ScrollCaptureBorderView: View {
     @Bindable var state: ScrollCaptureSessionState
+    let lang: AppLanguage
+
+    private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(
-                state.isTrackingLost ? Color.orange : Color.green.opacity(0.9),
-                style: StrokeStyle(lineWidth: 2.5, dash: state.isTrackingLost ? [6, 4] : [])
-            )
-            .padding(0)
+        let isTooFast = state.trackingBanner == .tooFastPaused
+        let isRecovered = state.trackingBanner == .recovered
+        ZStack(alignment: .top) {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(
+                    isTooFast ? Color.orange : Color.green.opacity(0.9),
+                    style: StrokeStyle(lineWidth: isTooFast ? 3.0 : 2.5, dash: isTooFast ? [6, 4] : [])
+                )
+
+            if isTooFast || isRecovered {
+                HStack(spacing: DS.Space.xs) {
+                    Image(systemName: isTooFast ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.caption.weight(.bold))
+                    Text(
+                        isTooFast
+                            ? t("滚太快，请稍微回滚一点", "Too fast — scroll back slightly")
+                            : t("已重新衔接，请慢速继续", "Re-synced — keep scrolling")
+                    )
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, DS.Space.m)
+                .padding(.vertical, DS.Space.xs)
+                .background(
+                    (isTooFast ? Color.orange : Color.green).opacity(0.92),
+                    in: Capsule()
+                )
+                .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
+                .padding(.top, DS.Space.m)
+            }
+        }
+        .padding(0)
     }
 }
 
@@ -988,28 +1139,34 @@ private struct ScrollPrinterPreviewView: View {
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
 
     var body: some View {
+        let isTooFast = state.trackingBanner == .tooFastPaused
+        let isRecovered = state.trackingBanner == .recovered
         GlassEffectContainer(spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(state.isTrackingLost ? Color.orange : Color.green)
+                        .fill(isTooFast ? Color.orange : Color.green)
                         .frame(width: 8, height: 8)
                     Text(
-                        state.isTrackingLost
+                        isTooFast
                             ? t("滚太快，请稍微回滚一点", "Too fast — scroll back slightly")
-                            : t("正在拼接长图…", "Stitching…")
+                            : (isRecovered
+                                ? t("已重新衔接，请慢速继续", "Re-synced — keep scrolling")
+                                : t("正在拼接长图…", "Stitching…"))
                     )
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(state.isTrackingLost ? Color.orange : Color.primary)
+                    .foregroundStyle(isTooFast ? Color.orange : (isRecovered ? Color.green : Color.primary))
                     Spacer()
                     Text("\(state.pixelWidth)×\(state.pixelHeight)")
                         .font(.caption2.monospaced().weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, state.isTrackingLost ? 8 : 0)
-                .padding(.vertical, state.isTrackingLost ? 4 : 0)
+                .padding(.horizontal, (isTooFast || isRecovered) ? 8 : 0)
+                .padding(.vertical, (isTooFast || isRecovered) ? 4 : 0)
                 .background(
-                    state.isTrackingLost ? Color.orange.opacity(0.16) : Color.clear,
+                    isTooFast
+                        ? Color.orange.opacity(0.18)
+                        : (isRecovered ? Color.green.opacity(0.16) : Color.clear),
                     in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous)
                 )
 

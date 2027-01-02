@@ -171,6 +171,7 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
     public var parseFramework: DocumentParseFramework = .auto
     public var skipHeadersFooters: Bool = true
     public var pdfEmbedFullPagePhotoPlates: Bool = false
+    public var pdfSaveRepairedSearchablePDF: Bool = false
     public var aiPolishLayout: Bool = false
     public var translateMode: DocumentTranslateMode = .off
     public var useCustomTargetLanguage: Bool = false
@@ -203,7 +204,7 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
         case includeTOC, tocDepth, extractMedia, useGFM, epubTitle, epubAuthor, epubCoverPath, outputDirectory
         case epubAutoDetectChapters, epubChapterRule, epubCustomChapterRegex, epubParagraphMode
         case epubFirstLineIndent, epubOptimizeCover, epubVerticalWriting, epubLanguageOverride, epubExcludedChapterLines, epubExcludedChapterLinesByPath
-        case parseFramework, skipHeadersFooters, pdfEmbedFullPagePhotoPlates, aiPolishLayout, translateMode, useCustomTargetLanguage, targetLanguage
+        case parseFramework, skipHeadersFooters, pdfEmbedFullPagePhotoPlates, pdfSaveRepairedSearchablePDF, aiPolishLayout, translateMode, useCustomTargetLanguage, targetLanguage
     }
 
     public init(from decoder: Decoder) throws {
@@ -240,6 +241,7 @@ public struct DocumentConversionOptions: Codable, Equatable, Sendable {
         parseFramework = try c.decodeIfPresent(DocumentParseFramework.self, forKey: .parseFramework) ?? .auto
         skipHeadersFooters = try c.decodeIfPresent(Bool.self, forKey: .skipHeadersFooters) ?? true
         pdfEmbedFullPagePhotoPlates = try c.decodeIfPresent(Bool.self, forKey: .pdfEmbedFullPagePhotoPlates) ?? false
+        pdfSaveRepairedSearchablePDF = try c.decodeIfPresent(Bool.self, forKey: .pdfSaveRepairedSearchablePDF) ?? false
         aiPolishLayout = try c.decodeIfPresent(Bool.self, forKey: .aiPolishLayout) ?? false
         translateMode = try c.decodeIfPresent(DocumentTranslateMode.self, forKey: .translateMode) ?? .off
         useCustomTargetLanguage = try c.decodeIfPresent(Bool.self, forKey: .useCustomTargetLanguage) ?? false
@@ -535,6 +537,7 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
     public var reOCRdPagesCount: Int
     public var l2PolishedBlocks: Int
     public var l2SkippedCleanBlocks: Int
+    public var repairedSearchablePDFPath: String?
     public var warnings: [String]
 
     public init(
@@ -551,6 +554,7 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
         reOCRdPagesCount: Int = 0,
         l2PolishedBlocks: Int = 0,
         l2SkippedCleanBlocks: Int = 0,
+        repairedSearchablePDFPath: String? = nil,
         warnings: [String] = []
     ) {
         self.detectedEncoding = detectedEncoding
@@ -566,11 +570,13 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
         self.reOCRdPagesCount = reOCRdPagesCount
         self.l2PolishedBlocks = l2PolishedBlocks
         self.l2SkippedCleanBlocks = l2SkippedCleanBlocks
+        self.repairedSearchablePDFPath = repairedSearchablePDFPath
         self.warnings = warnings
     }
 
     public var hasNotableDetails: Bool {
         if detectedEncoding != nil { return true }
+        if repairedSearchablePDFPath != nil { return true }
         if !warnings.isEmpty { return true }
         return headersRemoved > 0
             || ocrWordsRepaired > 0
@@ -2543,7 +2549,7 @@ public final class DocumentConverterService {
             if !pagesToOCR.isEmpty {
                 let cpuOnly = context?.settings.computeDeviceMode == .cpuOnly
                 markItemStatus(itemID, .converting(stage: L10n.t("补跑异常页 OCR (0/\(pagesToOCR.count))…", "Re-OCR abnormal pages (0/\(pagesToOCR.count))…", lang)))
-                pageOverrides = await PDFDocumentInspector.ocrAbnormalPages(
+                let detailedOverrides = await PDFDocumentInspector.ocrAbnormalPagesDetailed(
                     at: inputURL,
                     pages: pagesToOCR,
                     cpuOnly: cpuOnly
@@ -2552,7 +2558,59 @@ public final class DocumentConverterService {
                         self?.markItemStatus(itemID, .converting(stage: L10n.t("补跑异常页 OCR (\(done)/\(total))…", "Re-OCR abnormal pages (\(done)/\(total))…", lang)))
                     }
                 }
+                pageOverrides = detailedOverrides.mapValues(\.text)
                 report.reOCRdPagesCount = pageOverrides.count
+
+                // Optional side-save lossless repaired dual-layer PDF (Full only; never overwrites source)
+                if !isLite && options.pdfSaveRepairedSearchablePDF && !detailedOverrides.isEmpty,
+                   let pyPaths {
+                    let builderPath = URL(fileURLWithPath: pyPaths.scriptPath)
+                        .deletingLastPathComponent()
+                        .appendingPathComponent("searchable_pdf_builder.py").path
+                    if FileManager.default.fileExists(atPath: builderPath) {
+                        let outDir = outputURL.deletingLastPathComponent()
+                        let stem = inputURL.deletingPathExtension().lastPathComponent
+                        var repairedURL = outDir.appendingPathComponent("\(stem)_ocr.pdf")
+                        if repairedURL.standardizedFileURL == inputURL.standardizedFileURL {
+                            repairedURL = outDir.appendingPathComponent("\(stem)_repaired_ocr.pdf")
+                        }
+                        let jsonURL = tempDir.appendingPathComponent("repaired_ocr.json")
+                        let pagesArray: [[String: Any]] = detailedOverrides.values
+                            .sorted { $0.page < $1.page }
+                            .map { pg in
+                                let lineItems: [[String: Any]] = pg.lines.map { ln in
+                                    [
+                                        "text": ln.text,
+                                        "bbox": [ln.minY * 1000.0, ln.minX * 1000.0, ln.maxY * 1000.0, ln.maxX * 1000.0],
+                                    ]
+                                }
+                                return [
+                                    "page": pg.page,
+                                    "width": pg.width,
+                                    "height": pg.height,
+                                    "lines": lineItems,
+                                ]
+                            }
+                        if let jsonData = try? JSONSerialization.data(withJSONObject: ["pages": pagesArray]) {
+                            try? jsonData.write(to: jsonURL)
+                            let csvPages = detailedOverrides.keys.sorted().map(String.init).joined(separator: ",")
+                            do {
+                                _ = try await runProcessCapturingStdout(
+                                    executable: pyPaths.pythonPath,
+                                    arguments: [builderPath, "--source", inputURL.path, "--json", jsonURL.path, "--out", repairedURL.path, "--pages", csvPages],
+                                    toolName: "searchable_pdf_builder"
+                                )
+                                report.repairedSearchablePDFPath = repairedURL.lastPathComponent
+                            } catch {
+                                report.warnings.append(L10n.t(
+                                    "修复版双层 PDF 保存失败：\(error.localizedDescription)",
+                                    "Could not save repaired searchable PDF: \(error.localizedDescription)",
+                                    lang
+                                ))
+                            }
+                        }
+                    }
+                }
             }
 
             if Task.isCancelled || cancelledItemIDs.contains(itemID) {

@@ -18,7 +18,7 @@
 
 ---
 
-## 下载与版本对比（`v2.6.0`）
+## 下载与版本对比（`v2.7.0`）
 
 前往 [**Releases 页面**](https://github.com/wenkaijie27-rgb/Picktype/releases/latest) 获取最新安装包及 `.sha256` 校验文件：
 
@@ -26,7 +26,7 @@
 | :--- | :---: | :---: |
 | **处理器架构** | Apple Silicon (`arm64`) | Intel (`x86_64`) |
 | **最低系统版本** | macOS 26+ | macOS 26+ |
-| **安装包** | `Picktype-AppleSilicon-v2.6.0-arm64.dmg/.zip` | `Picktype-Lite-v2.6.0-Intel-macOS26.dmg/.zip` |
+| **安装包** | `Picktype-AppleSilicon-v2.7.0-arm64.dmg/.zip` | `Picktype-Lite-v2.7.0-Intel-macOS26.dmg/.zip` |
 | **T=0 冻屏截屏识别 & 即时翻译** | ✅ Apple Vision + MLX 精识别 + Google / Microsoft / Apple 离线 / BYOK | ✅ Apple Vision + Google / Microsoft / Apple 离线 / BYOK |
 | **滚动长截屏 & 屏幕取色** | ✅ 多尺度防重影拼接、回滚续接、裁切导出、像素放大镜 | ✅ 100% 对等 |
 | **会议录制（`⌥⇧R`）** | ✅ ScreenCaptureKit 系统音 + 麦克风（无插件注入）+ 纪要导出 | ✅ 纯录制工作台 100% 对等 |
@@ -103,21 +103,18 @@ flowchart LR
 
 ---
 
-## `v2.6.0` 核心升级：工作台与流水线分流 + 无损文档转换引擎
+## `v2.7.0` 核心升级：无损双层可搜索 PDF 引擎、增量补跑与长截屏提示优化
 
-- **工作台、流水线与设置全面解耦**
-  - **批量 OCR 与漫画原位翻译彻底拆分**：顶部双模式切换（`文档 / 书籍 OCR` 5 节点流水线 ｜ `漫画 / 图文原位翻译` 8 节点流水线，拖入 `.cbz` 自动切换），文档模式不再混入气泡检测、小字补读与擦字补画。
-  - **字幕工作台与格式转码自适应分流**：纯字幕文件队列自动收敛为 3 节点流水线并隐藏 Whisper/说话人控件；音视频转码按音频 / 动图 / 无损换壳 / 视频转码自动切换 4 套蓝图；设置页重命名为「翻译引擎」，外置硬盘模型库迁至「模型选择」顶部并去除重复卡片。
-- **PDF 健康体检与坐标级解析引擎（Full `PyMuPDF` + Lite 纯 Swift 双端）**
-  - 拖入 PDF 自动体检（文字覆盖率、噪点率、整页照片图版），输出 **0–100 健康度评分** 与 4 类诊断结论；异常页提供 **3 选 1 高亮引导条**（`补跑异常页 OCR` / `保留文字层深度清洗` / `转入批量 OCR`），并在设置中提供「发现缺字页自动按需补跑 OCR」开关。
-  - 双端支持基于坐标的多栏阅读顺序重排、模糊聚类去页眉页脚与页码、跨页断句/连字符合并及书签层级还原；`OCRTextRepairService` 新增离线词典 L1 纠错（断词重组、数字混淆修复、隔行空行清洗）。
-- **插图提取、图注绑定与 EPUB 3 图文并茂**
-  - Full 版 `PP-DocLayoutV3` 支持真实区域裁图并与 `figure_title` 语义绑定；Full（`PyMuPDF`）与 Lite（纯 Swift `CGPDFScanner`）原生提取 PDF 内嵌插图并过滤小图标、跨页水印与扫描底图。
-  - 提供「将 PDF 整页照片图版作为高清插图嵌入 EPUB」可选开关；EPUB 自动压缩图片（≤1600px）并内置 `<figure><figcaption>` 样式，Markdown 外置至 `<stem>_media/`，TXT 自动转为 `[插图：…]` 占位符。
-- **自适应三分流文档转换与非 PDF 无损升级**
-  - 文档转换流水线按源文件自动切换 **PDF（7 节点）/ TXT（5 节点）/ 结构化（4 节点）**。
-  - 支持完整 YAML Frontmatter（含封面字段）、Obsidian `![[...]]` 双链图片解析、HTML `data-src` 懒加载与安全远端图片本地化、保留 `[^1]` 脚注的 DOCX 加粗标题规范化、单语/双语图注翻译，以及仅针对残留噪点段落调用大模型的 **L2 定向精修**。
-  - 转换完成后在队列行展示 **质检胶囊与详情弹窗**（编码、章节、去页眉、离线修词、插图/图注、补跑 OCR 页数、精修与直通段数）。
+- **对象级无损双层可搜索 PDF 引擎（`searchable_pdf_builder.py`）**
+  - 基于 PyMuPDF `get_texttrace()` 精准区分原生矢量文字与旧 `3 Tr` 隐藏 OCR 层；剥离旧 OCR 层后再写入新层，彻底杜绝复制双倍行与旧层错字叠加。
+  - 字节级保留原图流、书签/TOC 与超链接，采用零字节内置字体（`helv` / `china-s` / `japan` / `korea`）与 `garbage=4 / deflate / use_objstms` 压缩（477 页扫描书 `Odyssey` 实测 `102.17 MB → 101.71 MB`，`0.9956×`，杜绝旧版 Quartz 重绘导致的体积暴涨）。
+- **批量 OCR 已有文字层三态策略与增量补跑**
+  - 新增 `bin/vision-ocr --pages` 按页识别；默认「增量补跑」（跳过原生矢量页与干净 OCR 页，仅识别缺字页并替换脏旧 OCR 层），支持切为「全本替换旧 OCR」或「仅补跑缺字页」。
+  - 拖入 PDF 自动体检并在完成后展示体积变化与处理页数统计；支持从「文档转换」带着体检结果转入批量 OCR。
+- **文档转换异常页修复侧边保存无损 `_ocr.pdf`**
+  - Full 版在「补跑异常页 OCR」时可选勾选「同时保存修复后的无损双层 PDF」，在输出目录旁生成 `<原名>_ocr.pdf`（永不覆盖源文件）并在质检报告中展示路径。
+- **滚动长截屏「滚太快」状态锁存与顶置悬浮提示**
+  - 新增 `ScrollWarningLatch` 状态机（最短滞留 1.8s + 丢轨期间常驻 + 回滚续接成功后 1.5s 绿色确认），在录屏选框顶部绘制不进入捕获画面的高对比度橙/绿状态浮条，收紧丢轨恢复阈值，不再一闪而过。
 
 ---
 
@@ -131,7 +128,7 @@ cd Picktype
 python3 LocalOCR/scripts/ui_lint.py --check
 python3 LocalOCR/scripts/surface_check.py --check
 
-# 2. 运行 Python 与 Swift 全量测试（149 Python + 382 Swift）
+# 2. 运行 Python 与 Swift 全量测试（155 Python + 389 Swift）
 .venv/bin/python -m unittest discover -s tests
 swift test --package-path LocalOCR \
   -Xswiftc -plugin-path \
@@ -141,6 +138,6 @@ swift test --package-path LocalOCR \
 bash LocalOCR/build.sh --run
 
 # 4. 生成双架构公开 Release 制品（DMG / ZIP / SHA256）
-bash LocalOCR/build.sh --release-dir /tmp/picktype-release --version v2.6.0
-bash LocalOCR/build.sh --lite-intel --release-dir /tmp/picktype-release --version v2.6.0
+bash LocalOCR/build.sh --release-dir /tmp/picktype-release --version v2.7.0
+bash LocalOCR/build.sh --lite-intel --release-dir /tmp/picktype-release --version v2.7.0
 ```

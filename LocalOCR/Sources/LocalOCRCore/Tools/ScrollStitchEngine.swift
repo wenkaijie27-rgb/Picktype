@@ -373,7 +373,7 @@ public final class ScrollStitchEngine: @unchecked Sendable {
                 dynEndPx: dynEndPx,
                 dynStartSample: dynStartSample,
                 dynEndSample: dynEndSample,
-                maxError: config.maxMatchErrorThreshold,
+                maxError: config.maxMatchErrorThreshold * 0.88,
                 expectedShiftHint: nil,
                 searchHintRadius: nil,
                 minShiftPixels: config.minShiftPixels

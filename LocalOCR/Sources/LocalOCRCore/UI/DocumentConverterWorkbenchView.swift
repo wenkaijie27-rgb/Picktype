@@ -232,6 +232,7 @@ public struct DocumentConverterWorkbenchView: View {
     public let onOpenPolishSettings: (() -> Void)?
     public let onRoutedMediaURLs: (([URL]) -> Void)?
     public let onSendToBatchOCR: (([URL]) -> Void)?
+    public let onSendInspectedPDFToBatchOCR: ((URL, PDFInspectionReport?) -> Void)?
     public let pipelineTelemetry: PipelineTelemetryStore?
     public let pipelineUI: PipelineStripUIState?
     private let toolInstaller = ToolBinaryInstaller.shared
@@ -250,7 +251,8 @@ public struct DocumentConverterWorkbenchView: View {
         onOpenTranslationSettings: (() -> Void)? = nil,
         onOpenPolishSettings: (() -> Void)? = nil,
         onRoutedMediaURLs: (([URL]) -> Void)? = nil,
-        onSendToBatchOCR: (([URL]) -> Void)? = nil
+        onSendToBatchOCR: (([URL]) -> Void)? = nil,
+        onSendInspectedPDFToBatchOCR: ((URL, PDFInspectionReport?) -> Void)? = nil
     ) {
         self.service = service
         self.uiState = uiState
@@ -266,6 +268,7 @@ public struct DocumentConverterWorkbenchView: View {
         self.onOpenPolishSettings = onOpenPolishSettings
         self.onRoutedMediaURLs = onRoutedMediaURLs
         self.onSendToBatchOCR = onSendToBatchOCR
+        self.onSendInspectedPDFToBatchOCR = onSendInspectedPDFToBatchOCR
     }
 
     private var lang: AppLanguage { settings.appLanguage }
@@ -625,6 +628,14 @@ public struct DocumentConverterWorkbenchView: View {
                     isOn: $uiState.options.pdfEmbedFullPagePhotoPlates
                 )
                 .toggleStyle(.checkbox)
+
+                if !isLite {
+                    Toggle(
+                        t("补跑异常页后同时保存修复版双层 PDF", "Also save repaired dual-layer PDF"),
+                        isOn: $uiState.options.pdfSaveRepairedSearchablePDF
+                    )
+                    .toggleStyle(.checkbox)
+                }
 
                 Toggle(
                     t("网页输入仅提取正文（过滤导航与脚本）", "Extract main article from HTML inputs"),
@@ -1261,9 +1272,13 @@ public struct DocumentConverterWorkbenchView: View {
                 .buttonStyle(.bordered)
                 .tint(item.pdfActionChoice == .deepCleanTextLayer ? .accentColor : .secondary)
 
-                if let onSendToBatchOCR {
+                if onSendInspectedPDFToBatchOCR != nil || onSendToBatchOCR != nil {
                     Button {
-                        onSendToBatchOCR([item.inputURL])
+                        if let handoff = onSendInspectedPDFToBatchOCR {
+                            handoff(item.inputURL, item.pdfInspection)
+                        } else {
+                            onSendToBatchOCR?([item.inputURL])
+                        }
                         service.removeItem(id: item.id)
                     } label: {
                         Label(PDFInspectionActionChoice.sendToBatchOCR.localizedTitle(lang), systemImage: "arrow.up.forward.square")
@@ -1279,6 +1294,15 @@ public struct DocumentConverterWorkbenchView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            if !isLite && item.pdfActionChoice == .reOCRAbnormalPages {
+                Toggle(
+                    t("同时保存修复后的无损双层 PDF", "Save repaired lossless PDF alongside"),
+                    isOn: $uiState.options.pdfSaveRepairedSearchablePDF
+                )
+                .toggleStyle(.checkbox)
+                .font(.caption2)
             }
 
             if !report.photoPlatePages.isEmpty && !uiState.options.pdfEmbedFullPagePhotoPlates {
@@ -1771,6 +1795,9 @@ public struct DocumentConverterWorkbenchView: View {
                     }
                     if report.l2SkippedCleanBlocks > 0 {
                         reportRow(t("直通干净段落", "Clean kept verbatim"), "\(report.l2SkippedCleanBlocks)")
+                    }
+                    if let repairedPDF = report.repairedSearchablePDFPath {
+                        reportRow(t("修复版双层 PDF", "Repaired PDF"), repairedPDF)
                     }
 
                     if !report.warnings.isEmpty {

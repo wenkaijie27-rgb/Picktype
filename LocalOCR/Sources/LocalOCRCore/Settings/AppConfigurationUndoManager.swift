@@ -284,7 +284,7 @@ public final class AppConfigurationUndoManager {
         case "computeDeviceMode": (.ocr, zh: "切换计算设备", en: "Change compute device")
         case "mlxIdleTimeoutMinutes": (.ocr, zh: "调整模型闲置释放时间", en: "Change idle unload timeout")
         case "prewarmMLXOnLaunch": (.ocr, zh: "切换启动预加载", en: "Toggle launch prewarm")
-        case "batchWorkbenchMode", "batchFormats", "comicBatchFormats", "batchEngineMode", "batchUseCustomOutputDir", "batchCustomOutputDir", "docConvertAutoOCRMissingPages":
+        case "batchWorkbenchMode", "batchFormats", "comicBatchFormats", "batchEngineMode", "batchPDFOCRPolicy", "batchUseCustomOutputDir", "batchCustomOutputDir", "docConvertAutoOCRMissingPages":
             (.ocr, zh: "调整批量识别设置", en: "Change batch OCR settings")
 
         case "translationEngine", "translationTargetLang", "autoTranslateScreenshot",

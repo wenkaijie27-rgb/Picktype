@@ -73,6 +73,7 @@ struct Config {
     var outPath: String? = nil
     var recursive: Bool = false
     var cpuOnly: Bool = false
+    var targetPages: Set<Int>? = nil
 }
 
 func printUsage() {
@@ -94,6 +95,7 @@ func printUsage() {
       --page <num>        --render-pdf 仅渲染指定页 (1-based)
       --prefix <name>     --render-pdf 输出文件名前缀 (默认: page)
       --cpu-only          强制仅使用 CPU 运算（禁用 ANE/GPU）
+      --pages <list>      仅识别指定页码（1-based，例如 1,5,12-15）
       -h, --help          显示帮助
     """
     FileHandle.standardError.write(Data((msg + "\n").utf8))
@@ -176,6 +178,25 @@ func parseArgs() -> Config? {
             cfg.renderPrefix = args[i]
         case "--cpu-only":
             cfg.cpuOnly = true
+        case "--pages":
+            i += 1
+            guard i < args.count else { fputs("缺少 --pages 参数\n", stderr); return nil }
+            var parsed = Set<Int>()
+            for part in args[i].split(separator: ",") {
+                let token = part.trimmingCharacters(in: .whitespaces)
+                if token.isEmpty { continue }
+                if let dash = token.firstIndex(of: "-") {
+                    if let a = Int(token[..<dash]), let b = Int(token[token.index(after: dash)...]) {
+                        let lo = min(a, b), hi = max(a, b)
+                        for p in lo...hi where p >= 1 { parsed.insert(p) }
+                    }
+                } else if let p = Int(token), p >= 1 {
+                    parsed.insert(p)
+                }
+            }
+            if !parsed.isEmpty {
+                cfg.targetPages = parsed
+            }
         default:
             if arg.hasPrefix("-") {
                 fputs("未知参数: \(arg)\n", stderr)
@@ -824,12 +845,19 @@ func runPDFVisionPipeline(
     guard total > 0 else { return [] }
 
     let encoder = JSONEncoder()
-    let workerCount = total <= 1 ? 1 : min(3, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+    let selectedIndices: [Int] = {
+        if let targets = config.targetPages, !targets.isEmpty {
+            return (0..<total).filter { targets.contains($0 + 1) }
+        }
+        return Array(0..<total)
+    }()
+    guard !selectedIndices.isEmpty else { return [] }
+    let workerCount = selectedIndices.count <= 1 ? 1 : min(3, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
 
     if workerCount == 1 {
         var collected: [(StreamPageEvent, [InternalLine])] = []
-        collected.reserveCapacity(total)
-        for idx in 0..<total {
+        collected.reserveCapacity(selectedIndices.count)
+        for idx in selectedIndices {
             try autoreleasepool {
                 let t0 = Date()
                 guard let page = doc.page(at: idx), let cgImg = renderPDFPage(page, dpi: config.dpi) else {
@@ -879,7 +907,7 @@ func runPDFVisionPipeline(
     let stateLock = NSLock()
     var readyMap: [Int: (StreamPageEvent, [InternalLine])] = [:]
     var allResults: [Int: (StreamPageEvent, [InternalLine])] = [:]
-    var nextEmitIdx = 0
+    var nextEmitPos = 0
     var capturedError: Error? = nil
 
     // Single-thread producer guarantees PDFKit PDFPage thread-safety while capping memory at 4 rendered pages
@@ -890,7 +918,7 @@ func runPDFVisionPipeline(
             pageQueue.finish()
             producerGroup.leave()
         }
-        for idx in 0..<total {
+        for idx in selectedIndices {
             let stop: Bool = stateLock.withLock { capturedError != nil }
             if stop { break }
             let cgImg: CGImage? = autoreleasepool {
@@ -950,9 +978,11 @@ func runPDFVisionPipeline(
                         stateLock.lock()
                         if onOrderedEvent != nil {
                             readyMap[idx] = (evt, rawLines)
-                            while let ready = readyMap.removeValue(forKey: nextEmitIdx) {
-                                orderedToEmit.append((nextEmitIdx, ready.0, ready.1))
-                                nextEmitIdx += 1
+                            while nextEmitPos < selectedIndices.count,
+                                  let ready = readyMap.removeValue(forKey: selectedIndices[nextEmitPos]) {
+                                let emitIdx = selectedIndices[nextEmitPos]
+                                orderedToEmit.append((emitIdx, ready.0, ready.1))
+                                nextEmitPos += 1
                             }
                         } else {
                             allResults[idx] = (evt, rawLines)
@@ -986,7 +1016,7 @@ func runPDFVisionPipeline(
     if onOrderedEvent != nil {
         return []
     }
-    return (0..<total).compactMap { allResults[$0] }
+    return selectedIndices.compactMap { allResults[$0] }
 }
 
 func streamFile(_ url: URL, config: Config) throws {

@@ -792,18 +792,34 @@ public enum PDFDocumentInspector {
 
     // MARK: - Targeted Page-Range Vision OCR Re-run (Full & Lite)
 
-    public static func ocrAbnormalPages(
+    public struct VisionOCRPagePayload: Sendable {
+        public let page: Int
+        public let width: Int
+        public let height: Int
+        public let text: String
+        public let lines: [VisionLine]
+
+        public init(page: Int, width: Int, height: Int, text: String, lines: [VisionLine]) {
+            self.page = page
+            self.width = width
+            self.height = height
+            self.text = text
+            self.lines = lines
+        }
+    }
+
+    public static func ocrAbnormalPagesDetailed(
         at url: URL,
         pages: [Int],
         cpuOnly: Bool = false,
         dpi: CGFloat = 200,
         progress: (@Sendable (Int, Int) -> Void)? = nil
-    ) async -> [Int: String] {
+    ) async -> [Int: VisionOCRPagePayload] {
         guard let doc = PDFDocument(url: url), !pages.isEmpty else { return [:] }
         let sorted = Array(Set(pages)).filter { $0 >= 1 && $0 <= doc.pageCount }.sorted()
         guard !sorted.isEmpty else { return [:] }
         let engine = VisionOCREngine()
-        var results: [Int: String] = [:]
+        var results: [Int: VisionOCRPagePayload] = [:]
         for (i, pageNum) in sorted.enumerated() {
             if Task.isCancelled { break }
             guard let page = doc.page(at: pageNum - 1),
@@ -814,12 +830,35 @@ public enum PDFDocumentInspector {
             if let res = try? await engine.recognize(cgImage: cgImage, cpuOnly: cpuOnly) {
                 let text = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty {
-                    results[pageNum] = text
+                    results[pageNum] = VisionOCRPagePayload(
+                        page: pageNum,
+                        width: cgImage.width,
+                        height: cgImage.height,
+                        text: text,
+                        lines: res.lines
+                    )
                 }
             }
             progress?(i + 1, sorted.count)
         }
         return results
+    }
+
+    public static func ocrAbnormalPages(
+        at url: URL,
+        pages: [Int],
+        cpuOnly: Bool = false,
+        dpi: CGFloat = 200,
+        progress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> [Int: String] {
+        let detailed = await ocrAbnormalPagesDetailed(
+            at: url,
+            pages: pages,
+            cpuOnly: cpuOnly,
+            dpi: dpi,
+            progress: progress
+        )
+        return detailed.mapValues(\.text)
     }
 
     private static func renderPageCGImage(_ page: PDFPage, dpi: CGFloat) -> CGImage? {

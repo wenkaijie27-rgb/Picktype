@@ -31,6 +31,7 @@ public final class AppSettings {
         static let batchFormats = "localocr.batchFormats"
         static let comicBatchFormats = "localocr.comicBatchFormats"
         static let batchEngineMode = "localocr.batchEngineMode"
+        static let batchPDFOCRPolicy = "localocr.batchPDFOCRPolicy"
         static let docConvertAutoOCRMissingPages = "localocr.docConvertAutoOCRMissingPages"
         static let batchUseCustomOutputDir = "localocr.batchUseCustomOutputDir"
         static let batchCustomOutputDir = "localocr.batchCustomOutputDir"
@@ -371,6 +372,10 @@ public final class AppSettings {
 
     public var batchEngineMode: BatchEngineMode {
         didSet { defaults.set(batchEngineMode.rawValue, forKey: Keys.batchEngineMode); notifySettingChanged("batchEngineMode") }
+    }
+
+    public var batchPDFOCRPolicy: BatchPDFOCRPolicy {
+        didSet { defaults.set(batchPDFOCRPolicy.rawValue, forKey: Keys.batchPDFOCRPolicy); notifySettingChanged("batchPDFOCRPolicy") }
     }
 
     public var docConvertAutoOCRMissingPages: Bool {
@@ -1303,6 +1308,12 @@ public final class AppSettings {
             self.batchEngineMode = mode
         } else {
             self.batchEngineMode = .auto
+        }
+        if let rawPolicy = defaults.string(forKey: Keys.batchPDFOCRPolicy),
+           let policy = BatchPDFOCRPolicy(rawValue: rawPolicy) {
+            self.batchPDFOCRPolicy = policy
+        } else {
+            self.batchPDFOCRPolicy = .smartIncremental
         }
         self.batchUseCustomOutputDir = defaults.bool(forKey: Keys.batchUseCustomOutputDir)
         self.docConvertAutoOCRMissingPages = defaults.bool(forKey: Keys.docConvertAutoOCRMissingPages)

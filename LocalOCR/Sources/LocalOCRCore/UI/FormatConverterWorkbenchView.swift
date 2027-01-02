@@ -38,6 +38,7 @@ public struct FormatConverterWorkbenchView: View {
     public let onOpenPolishSettings: (() -> Void)?
     public let onSendToSubtitles: ((URL) -> Void)?
     public let onSendToBatchOCR: (([URL]) -> Void)?
+    public let onSendInspectedPDFToBatchOCR: ((URL, PDFInspectionReport?) -> Void)?
     public let undoCenter: DestructiveActionCenter?
     public let pipelineTelemetry: PipelineTelemetryStore?
     public let mediaPipelineUI: PipelineStripUIState?
@@ -58,7 +59,8 @@ public struct FormatConverterWorkbenchView: View {
         onOpenTranslationSettings: (() -> Void)? = nil,
         onOpenPolishSettings: (() -> Void)? = nil,
         onSendToSubtitles: ((URL) -> Void)? = nil,
-        onSendToBatchOCR: (([URL]) -> Void)? = nil
+        onSendToBatchOCR: (([URL]) -> Void)? = nil,
+        onSendInspectedPDFToBatchOCR: ((URL, PDFInspectionReport?) -> Void)? = nil
     ) {
         self.mediaService = mediaService
         self.documentService = documentService
@@ -75,6 +77,7 @@ public struct FormatConverterWorkbenchView: View {
         self.onOpenPolishSettings = onOpenPolishSettings
         self.onSendToSubtitles = onSendToSubtitles
         self.onSendToBatchOCR = onSendToBatchOCR
+        self.onSendInspectedPDFToBatchOCR = onSendInspectedPDFToBatchOCR
     }
 
     private var lang: AppLanguage { settings.appLanguage }
@@ -123,7 +126,8 @@ public struct FormatConverterWorkbenchView: View {
                         mediaService.addInputsAsync(urls)
                         uiState.activeMode = .media
                     },
-                    onSendToBatchOCR: onSendToBatchOCR
+                    onSendToBatchOCR: onSendToBatchOCR,
+                    onSendInspectedPDFToBatchOCR: onSendInspectedPDFToBatchOCR
                 )
             }
         }

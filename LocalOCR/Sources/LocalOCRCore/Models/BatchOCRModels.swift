@@ -165,18 +165,114 @@ public struct BatchOutputFile: Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
+public enum BatchPDFOCRPolicy: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case smartIncremental = "smart_incremental"
+    case replaceAllOCR = "replace_all_ocr"
+    case missingOnly = "missing_only"
+
+    public var id: String { rawValue }
+
+    public func localizedTitle(_ lang: AppLanguage) -> String {
+        switch self {
+        case .smartIncremental: L10n.t("增量补跑（推荐）", "Incremental (Rec.)", lang)
+        case .replaceAllOCR: L10n.t("全本替换旧 OCR", "Replace All Old OCR", lang)
+        case .missingOnly: L10n.t("仅补跑缺字页", "Missing Pages Only", lang)
+        }
+    }
+
+    public func localizedShortTitle(_ lang: AppLanguage) -> String {
+        switch self {
+        case .smartIncremental: L10n.t("增量补跑", "Incremental", lang)
+        case .replaceAllOCR: L10n.t("全本替换", "Replace All", lang)
+        case .missingOnly: L10n.t("仅补缺页", "Missing Only", lang)
+        }
+    }
+
+    public func localizedHint(_ lang: AppLanguage) -> String {
+        switch self {
+        case .smartIncremental:
+            L10n.t("跳过原生矢量与干净页；补跑缺字页并剥离替换脏 OCR 页", "Skips native & clean pages; OCRs missing & replaces dirty OCR pages", lang)
+        case .replaceAllOCR:
+            L10n.t("保留原生矢量页；剥离全部旧隐形 OCR 层并无损重做", "Keeps native vector pages; strips all old OCR layers losslessly", lang)
+        case .missingOnly:
+            L10n.t("仅补跑空白缺字页，原样保留已有全部 OCR 文字层", "OCRs blank missing pages only; keeps all existing OCR layers", lang)
+        }
+    }
+}
+
+public struct BatchSearchablePDFStats: Equatable, Hashable, Codable, Sendable {
+    public let sourceBytes: Int64
+    public let outputBytes: Int64
+    public let pagesUpdated: Int
+    public let pagesStrippedOldOCR: Int
+    public let pagesSkippedNative: Int
+    public let pagesSkippedClean: Int
+    public let policyUsed: String
+
+    public init(
+        sourceBytes: Int64,
+        outputBytes: Int64,
+        pagesUpdated: Int,
+        pagesStrippedOldOCR: Int,
+        pagesSkippedNative: Int,
+        pagesSkippedClean: Int = 0,
+        policyUsed: String = "smart_incremental"
+    ) {
+        self.sourceBytes = sourceBytes
+        self.outputBytes = outputBytes
+        self.pagesUpdated = pagesUpdated
+        self.pagesStrippedOldOCR = pagesStrippedOldOCR
+        self.pagesSkippedNative = pagesSkippedNative
+        self.pagesSkippedClean = pagesSkippedClean
+        self.policyUsed = policyUsed
+    }
+
+    public func localizedSummary(_ lang: AppLanguage) -> String {
+        var parts: [String] = []
+        if sourceBytes > 0 && outputBytes > 0 {
+            let srcStr = MediaProbeInfo.formatBytes(sourceBytes)
+            let outStr = MediaProbeInfo.formatBytes(outputBytes)
+            let pct = (Double(outputBytes - sourceBytes) / Double(sourceBytes)) * 100.0
+            let sign = pct > 0.05 ? "+" : ""
+            parts.append(String(format: "%@ → %@ (%@%.1f%%)", srcStr, outStr, sign, pct))
+        }
+        if pagesStrippedOldOCR > 0 {
+            parts.append(L10n.t("替换旧层 \(pagesStrippedOldOCR) 页", "Replaced \(pagesStrippedOldOCR)p", lang))
+        } else if pagesUpdated > 0 {
+            parts.append(L10n.t("更新 \(pagesUpdated) 页", "Updated \(pagesUpdated)p", lang))
+        }
+        let skipped = pagesSkippedNative + pagesSkippedClean
+        if skipped > 0 {
+            parts.append(L10n.t("跳过 \(skipped) 页", "Skipped \(skipped)p", lang))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 public struct BatchQueueItem: Identifiable, Equatable, Sendable {
     public var id: String { sourceURL.path }
     public let sourceURL: URL
     public var status: BatchFileStatus
+    public var pdfInspection: PDFInspectionReport?
+    public var explicitTargetPages: [Int]?
+    public var pdfStats: BatchSearchablePDFStats?
 
     public var fileName: String { sourceURL.lastPathComponent }
     public var isPDF: Bool { sourceURL.pathExtension.lowercased() == "pdf" }
     public var isCBZ: Bool { sourceURL.pathExtension.lowercased() == "cbz" }
 
-    public init(sourceURL: URL, status: BatchFileStatus = .queued) {
+    public init(
+        sourceURL: URL,
+        status: BatchFileStatus = .queued,
+        pdfInspection: PDFInspectionReport? = nil,
+        explicitTargetPages: [Int]? = nil,
+        pdfStats: BatchSearchablePDFStats? = nil
+    ) {
         self.sourceURL = sourceURL
         self.status = status
+        self.pdfInspection = pdfInspection
+        self.explicitTargetPages = explicitTargetPages
+        self.pdfStats = pdfStats
     }
 }
 
