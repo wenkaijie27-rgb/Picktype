@@ -317,6 +317,45 @@ def _split_region_into_lines(text: str, box_w: float, box_h: float) -> List[str]
     return out
 
 
+def _extract_candidate_text(page_data: Dict[str, Any]) -> Tuple[str, str]:
+    """Determines whether to write `lines` or `regions` and returns `(source_kind, combined_text)`.
+
+    When `engine == "mlx"` and `regions` carries non-empty text, `regions` always wins so that
+    low-confidence or upside-down Vision `lines` can never overwrite MLX VLM output.
+    """
+    lines_data = page_data.get("lines") or []
+    regions_data = page_data.get("regions") or []
+    engine = str(page_data.get("engine") or "").strip().lower()
+
+    lines_texts = [str(item.get("text") or "").strip() for item in lines_data]
+    lines_texts = [t for t in lines_texts if t]
+
+    region_texts = [_clean_text_for_pdf(str(reg.get("text") or "")) for reg in regions_data]
+    region_texts = [t for t in region_texts if t]
+
+    if engine == "mlx" and region_texts:
+        return ("regions", "\n".join(region_texts))
+    if lines_texts:
+        return ("lines", "\n".join(lines_texts))
+    if region_texts:
+        return ("regions", "\n".join(region_texts))
+    return ("none", "")
+
+
+def _quick_text_quality(text: str) -> Tuple[int, float]:
+    """Returns `(non_ws_chars, bad_rate)` using `pdf_converter` metrics when available."""
+    if not text or not text.strip():
+        return (0, 0.0)
+    try:
+        from pdf_converter import _compute_page_text_metrics
+
+        cc, _wc, ns, sr = _compute_page_text_metrics(text)
+        return (int(cc), float(ns) + float(sr))
+    except Exception:
+        non_ws = len(re.sub(r"\s+", "", text))
+        return (non_ws, 0.0)
+
+
 def draw_invisible_page_overlay(
     page: fitz.Page,
     page_data: Dict[str, Any],
@@ -329,6 +368,7 @@ def draw_invisible_page_overlay(
     page_rect = page.rect
     lines_data = page_data.get("lines") or []
     regions_data = page_data.get("regions") or []
+    source_kind, _ = _extract_candidate_text(page_data)
     lines_written = 0
     used_external = False
     registered_external = False
@@ -365,14 +405,14 @@ def draw_invisible_page_overlay(
         )
         lines_written += 1
 
-    if lines_data:
+    if source_kind == "lines":
         for item in lines_data:
             raw = str(item.get("text") or "").strip()
             if not raw:
                 continue
             rect = _bbox_to_rect(item.get("bbox"), page_rect)
             insert_one_line(raw, rect)
-    elif regions_data:
+    elif source_kind == "regions":
         for region in regions_data:
             cleaned = _clean_text_for_pdf(str(region.get("text") or ""))
             if not cleaned:
@@ -401,6 +441,7 @@ def build_lossless_searchable_pdf(
     replace_existing_ocr: bool = True,
     target_pages: Optional[Set[int]] = None,
     skip_visible_native: bool = True,
+    guard_regression: bool = True,
 ) -> Dict[str, Any]:
     """Builds a lossless dual-layer searchable PDF without re-encoding images or stacking OCR layers."""
     src = Path(source_path)
@@ -421,6 +462,7 @@ def build_lossless_searchable_pdf(
     pages_updated = 0
     pages_stripped_old_ocr = 0
     pages_skipped_native = 0
+    pages_guarded_kept_old: List[int] = []
     lines_written = 0
 
     tmp_out = out.parent / f".picktype_ocr_{uuid.uuid4().hex}.tmp"
@@ -441,6 +483,19 @@ def build_lossless_searchable_pdf(
                     pages_skipped_native += 1
                     continue
                 if replace_existing_ocr and cls["kind"] in ("invisible_ocr_only", "hybrid"):
+                    if guard_regression:
+                        existing_text = page.get_text("text") or ""
+                        _, candidate_text = _extract_candidate_text(page_data)
+                        old_chars, old_bad = _quick_text_quality(existing_text)
+                        new_chars, new_bad = _quick_text_quality(candidate_text)
+                        if old_chars >= 200 and (new_chars < 30 or (new_chars < old_chars * 0.50 and new_bad >= old_bad)):
+                            pages_guarded_kept_old.append(page_num)
+                            print(
+                                f"[SearchablePDF] Guard kept old OCR layer on page {page_num} "
+                                f"(old={old_chars} chars, new={new_chars} chars, old_bad={old_bad:.3f}, new_bad={new_bad:.3f})",
+                                file=sys.stderr,
+                            )
+                            continue
                     if strip_invisible_ocr_layer(page, cls):
                         pages_stripped_old_ocr += 1
                 written, ext_used = draw_invisible_page_overlay(
@@ -482,6 +537,11 @@ def build_lossless_searchable_pdf(
             except Exception:
                 pass
 
+        if pages_updated > 0 or not is_pdf:
+            meta = dict(doc.metadata or {})
+            meta["producer"] = "Picktype Lossless OCR"
+            doc.set_metadata(meta)
+
         doc.save(str(tmp_out), garbage=4, deflate=True, use_objstms=True)
         doc.close()
         os.replace(str(tmp_out), str(out))
@@ -503,6 +563,7 @@ def build_lossless_searchable_pdf(
         "pages_updated": pages_updated,
         "pages_stripped_old_ocr": pages_stripped_old_ocr,
         "pages_skipped_native": pages_skipped_native,
+        "pages_guarded_kept_old": pages_guarded_kept_old,
         "lines_written": lines_written,
     }
 

@@ -136,14 +136,22 @@ public enum PicktypeFailureDomain: String, CaseIterable, Identifiable, Codable, 
             if isLite {
                 return [
                     "LocalOCR/Sources/LocalOCRCore/Vision/VisionOCREngine.swift",
+                    "LocalOCR/Sources/LocalOCRCore/Tools/PDFDocumentInspector.swift",
                     "LocalOCR/Sources/LocalOCRLite/LiteState.swift"
                 ]
             }
             return [
                 "ocr_server.py",
+                "ocr_mlx.py",
+                "searchable_pdf_builder.py",
+                "pdf_converter.py",
+                "swift/vision_ocr.swift",
                 "mlx_memory.py",
-                "LocalOCR/Sources/LocalOCRCore/MLX/MLXServerManager.swift",
-                "LocalOCR/Sources/LocalOCRCore/Vision/VisionOCREngine.swift"
+                "LocalOCR/Sources/LocalOCRCore/Batch/BatchOCRManager.swift",
+                "LocalOCR/Sources/LocalOCRCore/Coordinator/OCRCoordinator.swift",
+                "LocalOCR/Sources/LocalOCRCore/Vision/VisionOCREngine.swift",
+                "LocalOCR/Sources/LocalOCRCore/Tools/PDFDocumentInspector.swift",
+                "LocalOCR/Sources/LocalOCRCore/MLX/MLXServerManager.swift"
             ]
         case .translationAndComic:
             if isLite {
@@ -261,9 +269,22 @@ public final class DiagnosticSessionStore: @unchecked Sendable {
         return d
     }()
 
+    private nonisolated static var isRunningUnderTests: Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil {
+            return true
+        }
+        let proc = ProcessInfo.processInfo.processName.lowercased()
+        return proc.contains("xctest") || proc.contains("swiftpm-testing-helper")
+    }
+
     public init(rootURL: URL? = nil, maxRingBufferCount: Int = 400) {
         let resolvedRoot = rootURL ?? {
             let fm = FileManager.default
+            if Self.isRunningUnderTests {
+                return fm.temporaryDirectory
+                    .appendingPathComponent("picktype-test-logs/\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+            }
             return fm.urls(for: .libraryDirectory, in: .userDomainMask).first?
                 .appendingPathComponent("Logs/LocalOCR", isDirectory: true)
                 ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/LocalOCR", isDirectory: true)

@@ -208,6 +208,9 @@ public struct BatchSearchablePDFStats: Equatable, Hashable, Codable, Sendable {
     public let pagesSkippedNative: Int
     public let pagesSkippedClean: Int
     public let policyUsed: String
+    public let healthScoreBefore: Int?
+    public let healthScoreAfter: Int?
+    public let guardedPagesCount: Int
 
     public init(
         sourceBytes: Int64,
@@ -216,7 +219,10 @@ public struct BatchSearchablePDFStats: Equatable, Hashable, Codable, Sendable {
         pagesStrippedOldOCR: Int,
         pagesSkippedNative: Int,
         pagesSkippedClean: Int = 0,
-        policyUsed: String = "smart_incremental"
+        policyUsed: String = "smart_incremental",
+        healthScoreBefore: Int? = nil,
+        healthScoreAfter: Int? = nil,
+        guardedPagesCount: Int = 0
     ) {
         self.sourceBytes = sourceBytes
         self.outputBytes = outputBytes
@@ -225,10 +231,18 @@ public struct BatchSearchablePDFStats: Equatable, Hashable, Codable, Sendable {
         self.pagesSkippedNative = pagesSkippedNative
         self.pagesSkippedClean = pagesSkippedClean
         self.policyUsed = policyUsed
+        self.healthScoreBefore = healthScoreBefore
+        self.healthScoreAfter = healthScoreAfter
+        self.guardedPagesCount = guardedPagesCount
     }
 
     public func localizedSummary(_ lang: AppLanguage) -> String {
         var parts: [String] = []
+        if let before = healthScoreBefore, let after = healthScoreAfter {
+            parts.append(L10n.t("健康度 \(before) → \(after)", "Health \(before) → \(after)", lang))
+        } else if let after = healthScoreAfter {
+            parts.append(L10n.t("健康度 \(after)/100", "Health \(after)/100", lang))
+        }
         if sourceBytes > 0 && outputBytes > 0 {
             let srcStr = MediaProbeInfo.formatBytes(sourceBytes)
             let outStr = MediaProbeInfo.formatBytes(outputBytes)
@@ -244,6 +258,9 @@ public struct BatchSearchablePDFStats: Equatable, Hashable, Codable, Sendable {
         let skipped = pagesSkippedNative + pagesSkippedClean
         if skipped > 0 {
             parts.append(L10n.t("跳过 \(skipped) 页", "Skipped \(skipped)p", lang))
+        }
+        if guardedPagesCount > 0 {
+            parts.append(L10n.t("保护旧层 \(guardedPagesCount) 页", "Guarded \(guardedPagesCount)p", lang))
         }
         return parts.joined(separator: " · ")
     }

@@ -50,6 +50,8 @@ PAGE_NUM_PATTERNS = [
 # OCR-garbled short page numbers often seen in scanned books (e.g. "IO", "! I", "l2", "1O", "| 1").
 OCR_PAGE_NUM_RE = re.compile(r"^[!|lI1iOo0\s\-–—.]{1,5}$")
 TOKEN_RE = re.compile(r"[^\s]+")
+INITIAL_TOKEN_RE = re.compile(r"^[\(\[\"'“‘]*[A-Z]\.[\)\],:;\"'”’]*$")
+STANDALONE_BULLET_RE = re.compile(r"^[·•‣◦▪▫]+$")
 ALPHA_WORD_RE = re.compile(r"^[A-Za-z]+$")
 DIGIT_ALPHA_CONFUSE_RE = re.compile(r"[A-Za-z][01|!~·\\]+[A-Za-z]|[A-Za-z]+[01|!~·\\]+[A-Za-z]+|\d[A-Za-z]{2,}")
 PROTECTED_MODEL_TOKEN_RE = re.compile(
@@ -104,8 +106,13 @@ def _compute_page_text_metrics(text: str) -> Tuple[int, int, float, float]:
     weird_chars = 0
 
     for tok in tokens:
+        if STANDALONE_BULLET_RE.match(tok):
+            continue
+        if INITIAL_TOKEN_RE.match(tok):
+            alpha_tokens += 1
+            continue
         stripped = tok.strip(".,;:!?\"'()[]{}“”‘’—–-")
-        if not stripped:
+        if not stripped or STANDALONE_BULLET_RE.match(stripped):
             continue
         if ALPHA_WORD_RE.match(stripped):
             alpha_tokens += 1
@@ -114,7 +121,8 @@ def _compute_page_text_metrics(text: str) -> Tuple[int, int, float, float]:
             continue
         if PROTECTED_MODEL_TOKEN_RE.match(stripped):
             continue
-        weird_in_tok = len(WEIRD_OCR_SYMBOL_RE.findall(stripped))
+        stripped_for_weird = stripped.lstrip("·•‣◦▪▫")
+        weird_in_tok = len(WEIRD_OCR_SYMBOL_RE.findall(stripped_for_weird))
         if weird_in_tok > 0:
             weird_chars += weird_in_tok
             noisy_tokens += 1
@@ -187,23 +195,50 @@ def inspect_pdf(pdf_path: str) -> Dict[str, object]:
             page = doc[idx]
             text = page.get_text("text") or ""
             char_count, word_count, noise_score, split_ratio = _compute_page_text_metrics(text)
-            max_cov = _page_max_image_coverage(page)
-            page_area = max(1.0, page.rect.width * page.rect.height)
+            page_rect = page.rect
+            page_area = max(1.0, page_rect.width * page_rect.height)
+            max_cov = 0.0
 
             try:
-                for img in page.get_images(full=True):
-                    xref, _, w, h = img[0], img[1], img[2], img[3]
-                    if w < 64 or h < 64:
-                        continue
-                    unique_non_tiny_images.add(xref)
-                    try:
-                        rects = page.get_image_rects(xref)
-                    except Exception:
-                        rects = []
-                    if any(0.02 <= ((r & page.rect).width * (r & page.rect).height) / page_area < 0.85 for r in rects if not (r & page.rect).is_empty):
-                        non_fullpage_images.add(xref)
+                imgs = page.get_images(full=True)
             except Exception:
-                pass
+                imgs = []
+
+            for img in imgs:
+                xref, _, w, h = img[0], img[1], img[2], img[3]
+                if w >= 64 and h >= 64:
+                    unique_non_tiny_images.add(xref)
+
+            need_geom_info = (page_count <= 40) or (char_count < 1000) or (len(imgs) > 1)
+            if not need_geom_info and len(imgs) == 1:
+                _, _, w, h = imgs[0][0], imgs[0][1], imgs[0][2], imgs[0][3]
+                if w >= 300 and h >= 300:
+                    max_cov = 1.0
+                else:
+                    need_geom_info = True
+
+            if need_geom_info and imgs:
+                try:
+                    infos = page.get_image_info(xrefs=True)
+                except Exception:
+                    infos = []
+                for info in infos:
+                    xref = info.get("xref", 0)
+                    w = int(info.get("width") or 0)
+                    h = int(info.get("height") or 0)
+                    bbox = info.get("bbox")
+                    if not bbox or len(bbox) != 4:
+                        continue
+                    inter = fitz.Rect(bbox) & page_rect
+                    if inter.is_empty:
+                        continue
+                    cov = (inter.width * inter.height) / page_area
+                    if cov > max_cov:
+                        max_cov = cov
+                    if xref and w >= 64 and h >= 64 and 0.02 <= cov < 0.85:
+                        non_fullpage_images.add(xref)
+
+            max_cov = round(min(1.0, max_cov), 4)
 
             per_page.append(
                 {
@@ -250,35 +285,48 @@ def inspect_pdf(pdf_path: str) -> Dict[str, object]:
 
         empty_ratio = len(empty_pages) / max(1, page_count)
         dirty_ratio = len(dirty_pages) / max(1, page_count)
-        is_scanner_producer = any(k in f"{creator} {producer}".lower() for k in SCANNER_KEYWORDS)
+        is_picktype_repaired = "picktype" in producer.lower()
+        is_scanner_producer = (not is_picktype_repaired) and any(k in f"{creator} {producer}".lower() for k in SCANNER_KEYWORDS)
 
         if page_count == 0 or empty_ratio >= 0.65 or (avg_non_empty < 30 and len(empty_pages) > 0):
             verdict = "scannedUnOCRd"
         elif empty_ratio >= 0.10 or len(empty_pages) >= 3:
             verdict = "partialOCR"
-        elif dirty_ratio >= 0.08 or len(dirty_pages) >= 5 or (is_scanner_producer and len(dirty_pages) >= 3):
+        elif (
+            dirty_ratio >= 0.06
+            or (len(dirty_pages) >= 5 and dirty_ratio >= 0.015)
+            or (is_scanner_producer and len(dirty_pages) >= 5 and dirty_ratio >= 0.012)
+        ):
             verdict = "dirtyOCR"
         else:
             verdict = "nativeClean"
 
+        text_pages = [p for p in per_page if int(p["char_count"]) >= 30]
         avg_noise = (
-            sum(float(p["noise_score"]) for p in per_page if int(p["char_count"]) >= 30)
-            / max(1, sum(1 for p in per_page if int(p["char_count"]) >= 30))
+            sum(float(p["noise_score"]) for p in text_pages)
+            / max(1, len(text_pages))
         )
-        corruption_rate = round(min(1.0, max(avg_noise, dirty_ratio * 0.6)), 4)
+        avg_split = (
+            sum(float(p["split_ratio"]) for p in text_pages)
+            / max(1, len(text_pages))
+        )
+        corruption_rate = round(min(1.0, max(avg_noise + avg_split * 0.5, dirty_ratio * 0.7)), 4)
 
         penalty = 0.0
-        penalty += empty_ratio * 65.0
-        penalty += dirty_ratio * 45.0
-        penalty += min(25.0, corruption_rate * 80.0)
+        penalty += empty_ratio * 70.0
+        penalty += min(22.0, dirty_ratio * 80.0 + len(dirty_pages) * 0.8)
+        penalty += min(35.0, corruption_rate * 260.0)
+        if is_scanner_producer and dirty_pages:
+            penalty += 6.0
+        raw_score = int(round(100.0 - penalty))
         if verdict == "scannedUnOCRd":
-            health_score = max(0, min(25, int(round(100.0 - penalty))))
+            health_score = max(0, min(25, raw_score))
         elif verdict == "partialOCR":
-            health_score = max(15, min(72, int(round(100.0 - penalty))))
+            health_score = max(15, min(75, raw_score))
         elif verdict == "dirtyOCR":
-            health_score = max(20, min(78, int(round(100.0 - penalty))))
+            health_score = max(20, min(82, raw_score))
         else:
-            health_score = max(80, min(100, int(round(100.0 - penalty))))
+            health_score = max(83, min(100, raw_score))
 
         embedded_image_count = (
             len(non_fullpage_images)

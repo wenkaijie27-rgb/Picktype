@@ -172,6 +172,10 @@ public enum PDFDocumentInspector {
     private static let ocrPageNumRegex = try! NSRegularExpression(
         pattern: #"^[!|lI1iOo0\s\-–—.]{1,5}$"#
     )
+    private static let initialTokenRegex = try! NSRegularExpression(
+        pattern: #"^[\(\[\"'“‘]*[A-Z]\.[\)\],:;\"'”’]*$"#
+    )
+    private static let standaloneBulletChars: Set<Character> = Set("·•‣◦▪▫")
     private static let weirdSymbols: Set<Character> = Set("~·|\\`")
     private static let sentenceEndChars: Set<Character> = Set("。！？.!?:;：；”」』\"")
 
@@ -264,6 +268,7 @@ public enum PDFDocumentInspector {
         var totalChars = 0
         var nonEmptyChars: [Int] = []
         var noiseSum = 0.0
+        var splitSum = 0.0
         var textPages = 0
 
         for idx in 0..<count {
@@ -276,6 +281,7 @@ public enum PDFDocumentInspector {
             } else {
                 textPages += 1
                 noiseSum += metrics.noiseScore
+                splitSum += metrics.splitRatio
                 if metrics.noiseScore >= 0.045 || metrics.splitRatio >= 0.030 {
                     dirtyPages.append(idx + 1)
                 }
@@ -286,29 +292,36 @@ public enum PDFDocumentInspector {
         let avgNonEmpty = nonEmptyChars.isEmpty ? 0 : Double(nonEmptyChars.reduce(0, +)) / Double(nonEmptyChars.count)
         let emptyRatio = Double(emptyPages.count) / Double(max(1, count))
         let dirtyRatio = Double(dirtyPages.count) / Double(max(1, count))
-        let isScanner = scannerKeywords.contains { "\(creator) \(producer)".lowercased().contains($0) }
+        let isPicktypeRepaired = producer.lowercased().contains("picktype")
+        let isScanner = !isPicktypeRepaired && scannerKeywords.contains { "\(creator) \(producer)".lowercased().contains($0) }
 
         let verdict: PDFInspectionVerdict
         if count == 0 || emptyRatio >= 0.65 || (avgNonEmpty < 30 && !emptyPages.isEmpty) {
             verdict = .scannedUnOCRd
         } else if emptyRatio >= 0.10 || emptyPages.count >= 3 {
             verdict = .partialOCR
-        } else if dirtyRatio >= 0.08 || dirtyPages.count >= 5 || (isScanner && dirtyPages.count >= 3) {
+        } else if dirtyRatio >= 0.06
+            || (dirtyPages.count >= 5 && dirtyRatio >= 0.015)
+            || (isScanner && dirtyPages.count >= 5 && dirtyRatio >= 0.012) {
             verdict = .dirtyOCR
         } else {
             verdict = .nativeClean
         }
 
         let avgNoise = textPages > 0 ? noiseSum / Double(textPages) : 0
-        let corruption = min(1.0, max(avgNoise, dirtyRatio * 0.6))
-        let penalty = emptyRatio * 65.0 + dirtyRatio * 45.0 + min(25.0, corruption * 80.0)
+        let avgSplit = textPages > 0 ? splitSum / Double(textPages) : 0
+        let corruption = min(1.0, max(avgNoise + avgSplit * 0.5, dirtyRatio * 0.7))
+        let penalty = emptyRatio * 70.0
+            + min(22.0, dirtyRatio * 80.0 + Double(dirtyPages.count) * 0.8)
+            + min(35.0, corruption * 260.0)
+            + ((isScanner && !dirtyPages.isEmpty) ? 6.0 : 0.0)
         let rawScore = Int((100.0 - penalty).rounded())
         let score: Int
         switch verdict {
         case .scannedUnOCRd: score = max(0, min(25, rawScore))
-        case .partialOCR: score = max(15, min(72, rawScore))
-        case .dirtyOCR: score = max(20, min(78, rawScore))
-        case .nativeClean: score = max(80, min(100, rawScore))
+        case .partialOCR: score = max(15, min(75, rawScore))
+        case .dirtyOCR: score = max(20, min(82, rawScore))
+        case .nativeClean: score = max(83, min(100, rawScore))
         }
 
         return PDFInspectionReport(
@@ -351,8 +364,14 @@ public enum PDFDocumentInspector {
         let trimPunct = CharacterSet.punctuationCharacters
 
         for tok in tokens {
+            if tok.allSatisfy({ standaloneBulletChars.contains($0) }) { continue }
+            let rawRange = NSRange(tok.startIndex..<tok.endIndex, in: tok)
+            if initialTokenRegex.firstMatch(in: tok, range: rawRange) != nil {
+                alphaTokens += 1
+                continue
+            }
             let s = tok.trimmingCharacters(in: trimPunct)
-            guard !s.isEmpty else { continue }
+            guard !s.isEmpty, !s.allSatisfy({ standaloneBulletChars.contains($0) }) else { continue }
             if s.allSatisfy({ $0.isASCII && $0.isLetter }) {
                 alphaTokens += 1
                 if s.count == 1 && s != "a" && s != "A" && s != "I" {
@@ -362,7 +381,8 @@ public enum PDFDocumentInspector {
             }
             let r = NSRange(s.startIndex..<s.endIndex, in: s)
             if protectedModelRegex.firstMatch(in: s, range: r) != nil { continue }
-            let wCount = s.filter { weirdSymbols.contains($0) }.count
+            let sForWeird = String(s.drop(while: { standaloneBulletChars.contains($0) }))
+            let wCount = sForWeird.filter { weirdSymbols.contains($0) }.count
             if wCount > 0 {
                 weirdChars += wCount
                 noisy += 1
@@ -862,10 +882,14 @@ public enum PDFDocumentInspector {
     }
 
     private static func renderPageCGImage(_ page: PDFPage, dpi: CGFloat) -> CGImage? {
-        let bounds = page.bounds(for: .mediaBox)
+        let bounds = page.bounds(for: .cropBox)
+        let rot = ((page.rotation % 360) + 360) % 360
+        let isSwapped = (rot == 90 || rot == 270)
+        let targetW = max(1.0, isSwapped ? bounds.height : bounds.width)
+        let targetH = max(1.0, isSwapped ? bounds.width : bounds.height)
         let scale = dpi / 72.0
-        let w = max(1, Int((bounds.width * scale).rounded()))
-        let h = max(1, Int((bounds.height * scale).rounded()))
+        let w = max(1, Int((targetW * scale).rounded()))
+        let h = max(1, Int((targetH * scale).rounded()))
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
                 data: nil,
@@ -880,8 +904,10 @@ public enum PDFDocumentInspector {
         }
         ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.saveGState()
         ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
+        page.draw(with: .cropBox, to: ctx)
+        ctx.restoreGState()
         return ctx.makeImage()
     }
 }

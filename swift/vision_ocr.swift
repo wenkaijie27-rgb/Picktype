@@ -499,67 +499,10 @@ func buildBlocksAndReadingOrder(_ lines: [InternalLine]) -> (text: String, block
 }
 
 func recognizeWithDocumentRequestSync(_ cgImage: CGImage, config: Config) throws -> (text: String, lines: [InternalLine], blocks: [StreamBlockResult], isVertical: Bool, tableCount: Int) {
-    if config.cpuOnly {
-        let (text, lines, blocks, isVert) = try recognizeWithVNTextRequest(cgImage, config: config)
-        return (text, lines, blocks, isVert, 0)
-    }
-    if #available(macOS 26.0, *), config.level == .accurate {
-        final class Box: @unchecked Sendable {
-            var result: Result<(String, [InternalLine], Int), Error>?
-        }
-        let box = Box()
-        let sem = DispatchSemaphore(value: 0)
-        Task.detached {
-            do {
-                var docReq = RecognizeDocumentsRequest()
-                docReq.textRecognitionOptions.useLanguageCorrection = true
-                docReq.barcodeDetectionOptions.enabled = false
-                if config.autoDetectLanguage {
-                    docReq.textRecognitionOptions.automaticallyDetectLanguage = true
-                    docReq.textRecognitionOptions.recognitionLanguages = [
-                        Locale.Language(identifier: "zh-Hans"),
-                        Locale.Language(identifier: "zh-Hant"),
-                        Locale.Language(identifier: "ja-JP"),
-                        Locale.Language(identifier: "en-US"),
-                        Locale.Language(identifier: "ko-KR"),
-                    ]
-                } else if !config.languages.isEmpty {
-                    docReq.textRecognitionOptions.recognitionLanguages = config.languages.map { Locale.Language(identifier: $0) }
-                }
-                let observations = try await docReq.perform(on: cgImage)
-                if let doc = observations.first?.document {
-                    let lines: [InternalLine] = doc.text.lines.map { obs in
-                        let r = obs.boundingBox.verticallyFlipped().cgRect
-                        return InternalLine(
-                            text: obs.transcript,
-                            confidence: obs.confidence,
-                            minX: Double(r.minX),
-                            maxX: Double(r.maxX),
-                            minY: Double(r.minY),
-                            maxY: Double(r.maxY)
-                        )
-                    }
-                    let transcript = doc.text.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    box.result = .success((transcript, lines, doc.tables.count))
-                } else {
-                    box.result = .success(("", [], 0))
-                }
-            } catch {
-                box.result = .failure(error)
-            }
-            sem.signal()
-        }
-        sem.wait()
-        if let res = box.result {
-            let (transcript, lines, tables) = try res.get()
-            if !transcript.isEmpty || !lines.isEmpty {
-                let (orderedText, blocks, isVert) = buildBlocksAndReadingOrder(lines)
-                let finalText = (isVert || transcript.isEmpty) ? orderedText : transcript
-                return (finalText, lines, blocks, isVert, tables)
-            }
-        }
-    }
-
+    // Classic VNRecognizeTextRequest (Revision 3, ANE/GPU) avoids macOS 26 Swift Vision
+    // regressions where RecognizeDocumentsRequest/RecognizeTextRequest silently drop 30-45%
+    // of lines or rotate dense scanned pages 180° upside down. Geometric table/multi-column/
+    // formula/confidence routing runs downstream in detectComplexity().
     let (text, lines, blocks, isVert) = try recognizeWithVNTextRequest(cgImage, config: config)
     return (text, lines, blocks, isVert, 0)
 }
@@ -599,10 +542,10 @@ func recognizeWithVNTextRequest(_ cgImage: CGImage, config: Config) throws -> (S
     if !config.autoDetectLanguage && !config.languages.isEmpty {
         request.recognitionLanguages = config.languages
     } else {
-        request.recognitionLanguages = ["en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR"]
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "ja-JP", "en-US", "ko-KR"]
     }
 
-    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
     try handler.perform([request])
     if let err = capturedError {
         throw err
@@ -737,14 +680,18 @@ func loadCGImage(from url: URL) -> CGImage? {
 }
 
 func renderPDFPage(_ page: PDFPage, dpi: CGFloat, maxLongestSide: CGFloat = 2200.0) -> CGImage? {
-    let bounds = page.bounds(for: .mediaBox)
+    let bounds = page.bounds(for: .cropBox)
+    let rot = ((page.rotation % 360) + 360) % 360
+    let isSwapped = (rot == 90 || rot == 270)
+    let targetW = max(1.0, isSwapped ? bounds.height : bounds.width)
+    let targetH = max(1.0, isSwapped ? bounds.width : bounds.height)
     var scale = dpi / 72.0
-    let longestPx = max(bounds.width * scale, bounds.height * scale)
+    let longestPx = max(targetW * scale, targetH * scale)
     if longestPx > maxLongestSide && longestPx > 1 {
         scale *= (maxLongestSide / longestPx)
     }
-    let width = max(1, Int((bounds.width * scale).rounded()))
-    let height = max(1, Int((bounds.height * scale).rounded()))
+    let width = max(1, Int((targetW * scale).rounded()))
+    let height = max(1, Int((targetH * scale).rounded()))
 
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(
@@ -762,8 +709,7 @@ func renderPDFPage(_ page: PDFPage, dpi: CGFloat, maxLongestSide: CGFloat = 2200
 
     ctx.saveGState()
     ctx.scaleBy(x: scale, y: scale)
-    ctx.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-    page.draw(with: .mediaBox, to: ctx)
+    page.draw(with: .cropBox, to: ctx)
     ctx.restoreGState()
 
     return ctx.makeImage()

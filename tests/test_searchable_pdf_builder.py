@@ -245,6 +245,104 @@ class SearchablePDFBuilderTests(unittest.TestCase):
             explicit = plan_pdf_ocr_pages(pdf_path, policy="smart_incremental", explicit_pages=[1, 3, 4])
             self.assertEqual(explicit["target_pages"], [3, 4])
 
+    def test_mlx_engine_prefers_regions_over_stray_vision_lines(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt_spdf_mlx_") as tmp:
+            src_pdf = Path(tmp) / "mlx_src.pdf"
+            out_pdf = Path(tmp) / "mlx_out.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=595, height=842)
+            doc.save(str(src_pdf))
+            doc.close()
+
+            payload = {
+                "pages": [{
+                    "page": 1,
+                    "width": 595,
+                    "height": 842,
+                    "engine": "mlx",
+                    "lines": [
+                        {"text": "XHANI UPSIDE DOWN GARBAGE", "bbox": [100, 100, 140, 800]},
+                    ],
+                    "regions": [
+                        {"label": "text", "bbox": [100, 100, 200, 850], "text": "INDEX Murray Mike 85 Apple Computer 120"},
+                    ],
+                }]
+            }
+            stats = build_lossless_searchable_pdf(src_pdf, payload, out_pdf)
+            self.assertEqual(stats["pages_updated"], 1)
+
+            chk = pymupdf.open(str(out_pdf))
+            txt = chk[0].get_text("text")
+            self.assertIn("INDEX Murray Mike", txt)
+            self.assertNotIn("XHANI UPSIDE DOWN GARBAGE", txt)
+            chk.close()
+
+    def test_regression_guard_keeps_old_ocr_when_new_drops_severely(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt_spdf_guard_") as tmp:
+            src_pdf = Path(tmp) / "guard_src.pdf"
+            out_pdf = Path(tmp) / "guard_out.pdf"
+            doc = pymupdf.open()
+            pg = doc.new_page(width=595, height=842)
+            good_line = "Within Pepsi we were a band of obsessive misfits thrown together by luck and circumstance."
+            for row in range(8):
+                pg.insert_text((50, 100 + row * 24), good_line, fontname="helv", fontsize=10, render_mode=3)
+            doc.save(str(src_pdf))
+            doc.close()
+
+            payload = {
+                "pages": [{
+                    "page": 1,
+                    "width": 595,
+                    "height": 842,
+                    "lines": [
+                        {"text": "XHANI 9E-5Z 1PAO", "bbox": [100, 100, 140, 500]},
+                    ],
+                }]
+            }
+            stats = build_lossless_searchable_pdf(src_pdf, payload, out_pdf, replace_existing_ocr=True, guard_regression=True)
+            self.assertEqual(stats["pages_guarded_kept_old"], [1])
+            self.assertEqual(stats["pages_updated"], 0)
+            self.assertEqual(stats["pages_stripped_old_ocr"], 0)
+
+            chk = pymupdf.open(str(out_pdf))
+            txt = chk[0].get_text("text")
+            self.assertIn("Within Pepsi", txt)
+            self.assertNotIn("XHANI", txt)
+            chk.close()
+
+    def test_producer_metadata_updated_while_preserving_title_and_toc(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt_spdf_meta_") as tmp:
+            src_pdf = Path(tmp) / "meta_src.pdf"
+            out_pdf = Path(tmp) / "meta_out.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=595, height=842)
+            doc.set_metadata({
+                "title": "Odyssey Test Book",
+                "author": "John Sculley",
+                "producer": "Acrobat 11.0.23 Paper Capture Plug-in",
+            })
+            toc = [[1, "Chapter One", 1]]
+            doc.set_toc(toc)
+            doc.save(str(src_pdf))
+            doc.close()
+
+            payload = {
+                "pages": [{
+                    "page": 1,
+                    "lines": [{"text": "Clean OCR replacement text line", "bbox": [100, 80, 140, 700]}],
+                }]
+            }
+            stats = build_lossless_searchable_pdf(src_pdf, payload, out_pdf)
+            self.assertEqual(stats["pages_updated"], 1)
+
+            chk = pymupdf.open(str(out_pdf))
+            meta = chk.metadata or {}
+            self.assertEqual(meta.get("producer"), "Picktype Lossless OCR")
+            self.assertEqual(meta.get("title"), "Odyssey Test Book")
+            self.assertEqual(meta.get("author"), "John Sculley")
+            self.assertEqual(chk.get_toc(), toc)
+            chk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

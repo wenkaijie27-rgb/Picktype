@@ -83,6 +83,11 @@ from translator import (
 VISION_BIN = BASE_DIR / "bin" / "vision-ocr"
 _runtime_compute_device = "cpu" if os.environ.get("LOCALOCR_COMPUTE_DEVICE", "auto").strip().lower() == "cpu" else "auto"
 
+
+def _log_ocr(tag: str, message: str) -> None:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"[{ts}] [{tag}] {message}", file=sys.stderr, flush=True)
+
 class _QuietPollingAccessFilter(logging.Filter):
     """Filter out high-frequency health & batch polling requests to reduce disk log churn."""
 
@@ -780,6 +785,12 @@ async def run_ocr_local(
         resolved_media_dir,
         _parse_page_ranges(pages),
     )
+    total_chars = sum(len(p.markdown or "") for p in doc_res.pages)
+    _log_ocr(
+        "OCR-Local",
+        f"file={target.name!r} mode={eff_mode} model={model} pages={len(doc_res.pages)} "
+        f"elapsed={doc_res.elapsed_sec:.2f}s chars={total_chars}",
+    )
     return _build_mlx_response(doc_res, target.name, format)
 
 
@@ -1181,12 +1192,19 @@ def _process_file_streaming(
                 pages_out.append(page_res)
                 update_page_progress(pos + 1, len(page_nums), "mlx", stage="MLX 识别中", is_mlx=True)
         final_pages = _merge_skipped_pages(pages_out, total_pages)
+        elapsed_total = round(time.perf_counter() - file_t0, 3)
+        total_chars = sum(len(p.markdown or "") for p in final_pages)
+        _log_ocr(
+            "OCR-Stream",
+            f"file={file_path.name!r} engine={engine_mode} pages={len(pages_out)} "
+            f"vision=0 mlx={len(pages_out)} elapsed={elapsed_total:.2f}s chars={total_chars}",
+        )
         return DocumentResult(
             file=str(file_path),
             model=model_id,
             layout_model=eff_layout,
             mode=eff_mode,
-            elapsed_sec=round(time.perf_counter() - file_t0, 3),
+            elapsed_sec=elapsed_total,
             pages=final_pages,
         )
 
@@ -1249,11 +1267,24 @@ def _process_file_streaming(
                     update_page_progress(page_num, total_pages, "mlx", stage=f"第 {page_num}/{total_pages} 页升级 MLX（{reason}）")
                     page_img = render_pdf_single_page(file_path, page_num, tmp_dir, dpi=max(dpi, 200)) if is_pdf else file_path
                     mlx_page = _run_mlx_single_image(page_img, page_num, model_id, eff_layout, eff_mode)
-                    if vision_lines:
+                    mlx_page.engine = "mlx"
+                    needs_comic_geometry = bool(formats) and bool(set(formats) & {"translated_pdf", "translated_cbz"})
+                    mlx_has_output = bool((mlx_page.markdown or "").strip()) or bool(mlx_page.regions)
+                    if needs_comic_geometry:
+                        if vision_blocks:
+                            mlx_page.blocks = vision_blocks
+                        if vision_lines and not mlx_has_output:
+                            mlx_page.lines = vision_lines
+                    elif not mlx_has_output and vision_lines:
                         mlx_page.lines = vision_lines
-                    if vision_blocks:
-                        mlx_page.blocks = vision_blocks
-                    mlx_page.is_vertical = is_vertical
+                    if not mlx_has_output:
+                        mlx_page.is_vertical = is_vertical
+                    mlx_chars = len((mlx_page.markdown or "").strip())
+                    _log_ocr(
+                        "OCR-MLX-Upgrade",
+                        f"file={file_path.name!r} page={page_num}/{total_pages} reason={reason!r} "
+                        f"vision_chars={len(vision_text)} mlx_chars={mlx_chars} mlx_regions={len(mlx_page.regions)}",
+                    )
                     pages_out.append(mlx_page)
                     update_page_progress(page_num, total_pages, "mlx", stage="识别中", is_mlx=True)
                 else:
@@ -1295,12 +1326,21 @@ def _process_file_streaming(
 
     doc_total_pages = get_pdf_page_count(file_path) if is_pdf else 1
     final_pages = _merge_skipped_pages(pages_out, doc_total_pages)
+    elapsed_total = round(time.perf_counter() - file_t0, 3)
+    v_count = sum(1 for p in pages_out if p.engine == "vision")
+    m_count = sum(1 for p in pages_out if p.engine == "mlx")
+    total_chars = sum(len(p.markdown or "") for p in final_pages)
+    _log_ocr(
+        "OCR-Stream",
+        f"file={file_path.name!r} engine={engine_mode} pages={len(pages_out)} "
+        f"vision={v_count} mlx={m_count} elapsed={elapsed_total:.2f}s chars={total_chars}",
+    )
     return DocumentResult(
         file=str(file_path),
         model=model_id if used_mlx else "apple-vision",
         layout_model=eff_layout if used_mlx else None,
         mode=eff_mode if used_mlx else "vision",
-        elapsed_sec=round(time.perf_counter() - file_t0, 3),
+        elapsed_sec=elapsed_total,
         pages=final_pages,
     )
 
@@ -1338,6 +1378,11 @@ def _run_batch_worker(
     per_file_pages: Optional[dict] = None,
 ) -> None:
     job_t0 = time.perf_counter()
+    _log_ocr(
+        "OCR-Batch-Start",
+        f"job={job_id[:8]} files={len(file_paths)} formats={formats} engine={engine_mode} "
+        f"policy={pdf_ocr_policy} model={model_id} dpi={dpi}",
+    )
     try:
         with _batch_lock:
             job = _batch_jobs[job_id]
@@ -1396,6 +1441,13 @@ def _run_batch_worker(
                             target_pages_list = list(pdf_plan.get("target_pages") or [])
                             replace_existing_ocr_flag = bool(pdf_plan.get("replace_existing_ocr", True))
                             existing_texts_map = pdf_plan.get("existing_page_texts") or {}
+                            _log_ocr(
+                                "OCR-Plan",
+                                f"file={file_path.name!r} policy={pdf_plan.get('policy')} total={pdf_plan.get('total_pages')} "
+                                f"verdict={pdf_plan.get('verdict')} health={pdf_plan.get('health_score')} "
+                                f"target={len(target_pages_list)} skipped_clean={len(pdf_plan.get('skipped_clean_pages') or [])} "
+                                f"native={len(pdf_plan.get('native_vector_pages') or [])} dirty={list(pdf_plan.get('dirty_pages') or [])[:12]}",
+                            )
                         except Exception:
                             pdf_plan = None
 
@@ -1436,9 +1488,39 @@ def _run_batch_worker(
                         skip_visible_native=True,
                         stats_out=pdf_stats_out,
                     )
-                    if pdf_plan is not None and pdf_stats_out:
-                        pdf_stats_out["pages_skipped_clean"] = len(pdf_plan.get("skipped_clean_pages") or [])
-                        pdf_stats_out["policy_used"] = str(pdf_plan.get("policy") or pdf_ocr_policy)
+                    if pdf_stats_out:
+                        if pdf_plan is not None:
+                            pdf_stats_out["pages_skipped_clean"] = len(pdf_plan.get("skipped_clean_pages") or [])
+                            pdf_stats_out["policy_used"] = str(pdf_plan.get("policy") or pdf_ocr_policy)
+                            if pdf_plan.get("health_score") is not None:
+                                pdf_stats_out["health_score_before"] = int(pdf_plan["health_score"])
+                        guarded_list = list(pdf_stats_out.get("pages_guarded_kept_old") or [])
+                        pdf_stats_out["guarded_pages_count"] = len(guarded_list)
+
+                    if "searchable_pdf" in formats:
+                        spdf_path = next((p for p in written if p.name.endswith("_ocr.pdf") and p.is_file()), None)
+                        if spdf_path is not None:
+                            try:
+                                from pdf_converter import inspect_pdf as _inspect_pdf
+
+                                with _batch_lock:
+                                    _bump_batch_job(_batch_jobs[job_id], stage="正在复检输出 PDF 健康度…", stage_id="batchExport")
+                                post_rep = _inspect_pdf(str(spdf_path))
+                                pdf_stats_out["health_score_after"] = int(post_rep["health_score"])
+                                pdf_stats_out["verdict_after"] = str(post_rep["verdict"])
+                                pdf_stats_out["dirty_pages_after"] = len(post_rep.get("dirty_pages") or [])
+                            except Exception:
+                                pass
+                    if pdf_stats_out:
+                        _log_ocr(
+                            "OCR-Export",
+                            f"file={file_path.name!r} size={pdf_stats_out.get('source_bytes')}->{pdf_stats_out.get('output_bytes')} "
+                            f"({pdf_stats_out.get('size_ratio')}) updated={pdf_stats_out.get('pages_updated')} "
+                            f"stripped={pdf_stats_out.get('pages_stripped_old_ocr')} skipped_native={pdf_stats_out.get('pages_skipped_native')} "
+                            f"skipped_clean={pdf_stats_out.get('pages_skipped_clean', 0)} guarded={pdf_stats_out.get('guarded_pages_count', 0)} "
+                            f"health={pdf_stats_out.get('health_score_before')}->{pdf_stats_out.get('health_score_after')} "
+                            f"verdict_after={pdf_stats_out.get('verdict_after')} dirty_after={pdf_stats_out.get('dirty_pages_after')}",
+                        )
                     md_text = combine_pages_markdown(doc_res)
                     glossary_prompt = _effective_glossary(glossary)
                     eff_persona = translate_persona or _runtime_translation_persona
@@ -1549,6 +1631,7 @@ def _run_batch_worker(
                     _batch_jobs[job_id]["elapsed_sec"] = round(time.perf_counter() - job_t0, 2)
                     _batch_jobs[job_id]["preview_markdown"] = "\n\n---\n\n".join(preview_chunks)
             except Exception as exc:
+                _log_ocr("OCR-Batch-Error", f"job={job_id[:8]} file={file_path.name!r} error={exc}")
                 with _batch_lock:
                     item = _batch_jobs[job_id]["items"][idx]
                     item["status"] = "error"
@@ -1583,6 +1666,7 @@ def _run_batch_worker(
                     j["zip_ready"] = True
                 _bump_batch_job(j, stage="已完成", stage_id="batchExport")
     except Exception as exc:
+        _log_ocr("OCR-Batch-Error", f"job={job_id[:8]} fatal={exc}")
         with _batch_lock:
             j = _batch_jobs[job_id]
             j["status"] = "error"
@@ -2076,6 +2160,11 @@ def _run_subtitle_worker(
     translate_persona: str = "subtitle",
 ) -> None:
     job_t0 = time.perf_counter()
+    _log_ocr(
+        "OCR-Batch-Start",
+        f"job={job_id[:8]} files={len(file_paths)} formats={formats} engine={engine_mode} "
+        f"policy={pdf_ocr_policy} model={model_id} dpi={dpi}",
+    )
     try:
         with _subtitle_lock:
             _subtitle_jobs[job_id]["status"] = "running"

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import PDFKit
 
 @MainActor
 @Observable
@@ -13,6 +14,7 @@ public final class OCRCoordinator {
     private let lexiconStore: LexiconStore?
     public var onStatusChanged: ((OCRStatus) -> Void)?
     public var onRequestHideMainWindow: (() -> Bool)?
+    public var onRouteMultiPagePDFToBatch: ((URL) -> Void)?
     public var onTranslationAnnounced: ((_ itemID: UUID, _ announcement: TranslationAnnouncement) -> Void)?
     public var telemetry: PipelineTelemetryStore?
     /// The last run started from a screenshot (not a dropped file), so capturing again makes sense.
@@ -56,6 +58,10 @@ public final class OCRCoordinator {
             return false
         }
         return supportedImageExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    public nonisolated static func pdfPageCount(at url: URL) -> Int {
+        PDFDocument(url: url)?.pageCount ?? 1
     }
 
     public init(
@@ -166,6 +172,10 @@ public final class OCRCoordinator {
         if ext == "cbz" {
             setStatus(.error(t("CBZ 漫画包请在「批量 OCR / 漫画」工作台中处理", "Please open CBZ comic archives in Batch OCR / Manga")))
             scheduleIdleReset(after: .seconds(3.0))
+            return
+        }
+        if ext == "pdf", Self.pdfPageCount(at: url) > 1, let routeToBatch = onRouteMultiPagePDFToBatch {
+            routeToBatch(url)
             return
         }
 
@@ -568,6 +578,13 @@ public final class OCRCoordinator {
 
         if !decision.useMLX {
             let charCount = visionText.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+            DiagnosticSessionStore.shared.record(
+                level: .info,
+                domain: .ocrAndModels,
+                source: "OCRCoordinator",
+                message: "Vision OCR completed (\(visionResult.elapsedMs) ms, \(charCount) chars)",
+                detail: decision.reasons.joined(separator: "; ")
+            )
             setStatus(.completedVision(
                 elapsedMs: visionResult.elapsedMs,
                 charCount: charCount,
@@ -728,6 +745,12 @@ public final class OCRCoordinator {
             }
 
             let charCount = chosenText.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+            DiagnosticSessionStore.shared.record(
+                level: .info,
+                domain: .ocrAndModels,
+                source: "OCRCoordinator",
+                message: "MLX OCR completed (\(String(format: "%.2f", result.elapsedSec))s, \(charCount) chars, \(chosenFormat.rawValue))"
+            )
             setStatus(.completedMLX(
                 elapsedSec: result.elapsedSec,
                 charCount: charCount,
@@ -790,6 +813,13 @@ public final class OCRCoordinator {
                 telemetry?.failStage(.screenshotOCR, stage: .shotFineMLX, message: error.localizedDescription)
                 setStatus(.error(error.localizedDescription))
             } else {
+                DiagnosticSessionStore.shared.record(
+                    level: .warning,
+                    domain: .ocrAndModels,
+                    source: "OCRCoordinator",
+                    message: "MLX refinement fell back to Vision",
+                    detail: error.localizedDescription
+                )
                 telemetry?.markFallback(.screenshotOCR, stage: .shotFineMLX, reason: error.localizedDescription)
                 telemetry?.finishRun(.screenshotOCR, blueprint: shotBP, outputCount: 1)
                 setStatus(.fallbackVision(

@@ -52,6 +52,9 @@ private struct BatchPollResponse: Decodable {
         let pages_skipped_native: Int?
         let pages_skipped_clean: Int?
         let policy_used: String?
+        let health_score_before: Int?
+        let health_score_after: Int?
+        let guarded_pages_count: Int?
     }
     struct ItemMeta: Decodable {
         let name: String
@@ -363,7 +366,10 @@ public final class BatchOCRManager {
                         pagesStrippedOldOCR: ps.pages_stripped_old_ocr ?? 0,
                         pagesSkippedNative: ps.pages_skipped_native ?? 0,
                         pagesSkippedClean: ps.pages_skipped_clean ?? 0,
-                        policyUsed: ps.policy_used ?? settings.batchPDFOCRPolicy.rawValue
+                        policyUsed: ps.policy_used ?? settings.batchPDFOCRPolicy.rawValue,
+                        healthScoreBefore: ps.health_score_before,
+                        healthScoreAfter: ps.health_score_after,
+                        guardedPagesCount: ps.guarded_pages_count ?? 0
                     )
                 }
                 items[idx].status = .done(elapsedSec: meta.elapsed_sec ?? 0, outputs: outs)
@@ -382,6 +388,18 @@ public final class BatchOCRManager {
                 if case .done(_, let outs) = item.status { return acc + outs.count }
                 return acc
             }
+            let totalGuarded = items.reduce(0) { $0 + ($1.pdfStats?.guardedPagesCount ?? 0) }
+            let summaries = items.compactMap { item -> String? in
+                guard let summary = item.pdfStats?.localizedSummary(.en), !summary.isEmpty else { return nil }
+                return "\(item.fileName): \(summary)"
+            }
+            DiagnosticSessionStore.shared.record(
+                level: totalGuarded > 0 ? .warning : .info,
+                domain: settings.batchWorkbenchMode == .comicTranslate ? .translationAndComic : .ocrAndModels,
+                source: "BatchOCRManager",
+                message: "Batch job completed (\(status.completed)/\(status.total), \(String(format: "%.1f", status.elapsed_sec ?? 0))s, vision=\(status.vision_pages ?? 0)p, mlx=\(status.mlx_pages ?? 0)p)",
+                detail: summaries.isEmpty ? nil : summaries.joined(separator: " | ")
+            )
             telemetry?.finishRun(.batchOCR, blueprint: blueprint, outputCount: max(status.completed, outputCount))
             activeJobID = nil
             setJobState(.completed(
@@ -511,6 +529,13 @@ public final class BatchOCRManager {
 
             let started = try JSONDecoder().decode(BatchStartResponse.self, from: data)
             activeJobID = started.job_id
+            DiagnosticSessionStore.shared.record(
+                level: .info,
+                domain: isComicMode ? .translationAndComic : .ocrAndModels,
+                source: "BatchOCRManager",
+                message: "Batch job started (\(started.total) files)",
+                detail: "job=\(started.job_id.prefix(8)) mode=\(activeMode.rawValue) engine=\(settings.batchEngineMode.rawValue) policy=\(settings.batchPDFOCRPolicy.rawValue) formats=\(payload.formats.joined(separator: ","))"
+            )
             setJobState(.running(BatchRunningProgress(
                 completedFiles: 0,
                 totalFiles: started.total,
@@ -624,7 +649,8 @@ public final class BatchOCRManager {
     private func setJobState(_ newState: BatchJobState) {
         jobState = newState
         if case .failed(let msg) = newState {
-            DiagnosticSessionStore.shared.record(level: .error, domain: .translationAndComic, source: "BatchOCRManager", message: msg)
+            let failDomain: PicktypeFailureDomain = settings.batchWorkbenchMode == .comicTranslate ? .translationAndComic : .ocrAndModels
+            DiagnosticSessionStore.shared.record(level: .error, domain: failDomain, source: "BatchOCRManager", message: msg)
         }
         onProgressChanged?(newState)
     }

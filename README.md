@@ -18,7 +18,7 @@
 
 ---
 
-## 下载与版本对比（`v2.7.0`）
+## 下载与版本对比（`v2.8.0`）
 
 前往 [**Releases 页面**](https://github.com/wenkaijie27-rgb/Picktype/releases/latest) 获取最新安装包及 `.sha256` 校验文件：
 
@@ -26,7 +26,7 @@
 | :--- | :---: | :---: |
 | **处理器架构** | Apple Silicon (`arm64`) | Intel (`x86_64`) |
 | **最低系统版本** | macOS 26+ | macOS 26+ |
-| **安装包** | `Picktype-AppleSilicon-v2.7.0-arm64.dmg/.zip` | `Picktype-Lite-v2.7.0-Intel-macOS26.dmg/.zip` |
+| **安装包** | `Picktype-AppleSilicon-v2.8.0-arm64.dmg/.zip` | `Picktype-Lite-v2.8.0-Intel-macOS26.dmg/.zip` |
 | **T=0 冻屏截屏识别 & 即时翻译** | ✅ Apple Vision + MLX 精识别 + Google / Microsoft / Apple 离线 / BYOK | ✅ Apple Vision + Google / Microsoft / Apple 离线 / BYOK |
 | **滚动长截屏 & 屏幕取色** | ✅ 多尺度防重影拼接、回滚续接、裁切导出、像素放大镜 | ✅ 100% 对等 |
 | **会议录制（`⌥⇧R`）** | ✅ ScreenCaptureKit 系统音 + 麦克风（无插件注入）+ 纪要导出 | ✅ 纯录制工作台 100% 对等 |
@@ -103,18 +103,16 @@ flowchart LR
 
 ---
 
-## `v2.7.0` 核心升级：无损双层可搜索 PDF 引擎、增量补跑与长截屏提示优化
+## `v2.8.0` 核心升级：OCR 可靠性重构、精准健康度评分与全链路排障日志
 
-- **对象级无损双层可搜索 PDF 引擎（`searchable_pdf_builder.py`）**
-  - 基于 PyMuPDF `get_texttrace()` 精准区分原生矢量文字与旧 `3 Tr` 隐藏 OCR 层；剥离旧 OCR 层后再写入新层，彻底杜绝复制双倍行与旧层错字叠加。
-  - 字节级保留原图流、书签/TOC 与超链接，采用零字节内置字体（`helv` / `china-s` / `japan` / `korea`）与 `garbage=4 / deflate / use_objstms` 压缩（477 页扫描书 `Odyssey` 实测 `102.17 MB → 101.71 MB`，`0.9956×`，杜绝旧版 Quartz 重绘导致的体积暴涨）。
-- **批量 OCR 已有文字层三态策略与增量补跑**
-  - 新增 `bin/vision-ocr --pages` 按页识别；默认「增量补跑」（跳过原生矢量页与干净 OCR 页，仅识别缺字页并替换脏旧 OCR 层），支持切为「全本替换旧 OCR」或「仅补跑缺字页」。
-  - 拖入 PDF 自动体检并在完成后展示体积变化与处理页数统计；支持从「文档转换」带着体检结果转入批量 OCR。
-- **文档转换异常页修复侧边保存无损 `_ocr.pdf`**
-  - Full 版在「补跑异常页 OCR」时可选勾选「同时保存修复后的无损双层 PDF」，在输出目录旁生成 `<原名>_ocr.pdf`（永不覆盖源文件）并在质检报告中展示路径。
-- **滚动长截屏「滚太快」状态锁存与顶置悬浮提示**
-  - 新增 `ScrollWarningLatch` 状态机（最短滞留 1.8s + 丢轨期间常驻 + 回滚续接成功后 1.5s 绿色确认），在录屏选框顶部绘制不进入捕获画面的高对比度橙/绿状态浮条，收紧丢轨恢复阈值，不再一闪而过。
+- **Apple Vision 引擎可靠性重构（Full & Lite 共享）**
+  - 全线切回经典 `VNRecognizeTextRequest`（Revision 3，ANE/GPU），规避 macOS 26 新版 Swift Vision API 在密集扫描页静默丢字 30–45% 与整页 180° 倒置的缺陷；渲染统一对齐 `.cropBox` 与 0°/90°/180°/270° 页面旋转。
+- **MLX 精识别保护与双层 PDF 防退化守卫**
+  - 修复升级 MLX 后结果被 Vision 行覆盖的问题；[searchable_pdf_builder.py](searchable_pdf_builder.py) 新增逐页防退化保护（新层字数暴跌时保留旧层并告警）与 `Producer = Picktype Lossless OCR` 元数据更新。
+- **精准 PDF 健康度评分与 7×–9× 体检加速**
+  - 消除英文人名缩写与独立项目符号 `·` 误判，取消 `78` 硬封顶悬崖，改用连续评分公式；477 页体检从 `26.2s` 降至 `~3s`；批量 OCR 完成自动复检并展示 `健康度 X → Y` 前后对比；多页 PDF 拖入主窗自动转交批量 OCR。
+- **全链路结构化 OCR 排障日志与测试隔离**
+  - `server.log` 与 `app.jsonl` 完整记录批量/单图策略、页码规划、Vision/MLX 路由、防退化保护与前后健康度；单元测试自动隔离临时日志目录，不再污染用户日志；补全 AI 排障源码引用清单。
 
 ---
 
@@ -128,7 +126,7 @@ cd Picktype
 python3 LocalOCR/scripts/ui_lint.py --check
 python3 LocalOCR/scripts/surface_check.py --check
 
-# 2. 运行 Python 与 Swift 全量测试（155 Python + 389 Swift）
+# 2. 运行 Python 与 Swift 全量测试（160 Python + 397 Swift）
 .venv/bin/python -m unittest discover -s tests
 swift test --package-path LocalOCR \
   -Xswiftc -plugin-path \
@@ -138,6 +136,6 @@ swift test --package-path LocalOCR \
 bash LocalOCR/build.sh --run
 
 # 4. 生成双架构公开 Release 制品（DMG / ZIP / SHA256）
-bash LocalOCR/build.sh --release-dir /tmp/picktype-release --version v2.7.0
-bash LocalOCR/build.sh --lite-intel --release-dir /tmp/picktype-release --version v2.7.0
+bash LocalOCR/build.sh --release-dir /tmp/picktype-release --version v2.8.0
+bash LocalOCR/build.sh --lite-intel --release-dir /tmp/picktype-release --version v2.8.0
 ```

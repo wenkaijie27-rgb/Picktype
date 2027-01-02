@@ -105,18 +105,8 @@ public struct VisionOCREngine: Sendable {
         ) else { return }
         ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
-        guard let cgImage = ctx.makeImage() else { return }
-
-        if cpuOnly {
-            _ = try? await recognizeWithLegacyVNRequest(cgImage: cgImage, cpuOnly: true)
-            return
-        }
-
-        var docRequest = RecognizeDocumentsRequest()
-        docRequest.textRecognitionOptions.recognitionLanguages = Self.defaultLanguages
-        docRequest.textRecognitionOptions.automaticallyDetectLanguage = true
-        docRequest.barcodeDetectionOptions.enabled = false
-        _ = try? await docRequest.perform(on: cgImage)
+        let cgImage = ctx.makeImage()!
+        _ = try? await recognizeWithLegacyVNRequest(cgImage: cgImage, cpuOnly: cpuOnly)
     }
 
     public func recognize(imageURL: URL, cpuOnly: Bool = false, customWords: [String] = []) async throws -> VisionAnalysisResult {
@@ -134,12 +124,15 @@ public struct VisionOCREngine: Sendable {
     }
 
     public func recognizeFast(cgImage: CGImage) async throws -> String {
-        var request = RecognizeTextRequest()
-        request.recognitionLevel = .fast
-        request.usesLanguageCorrection = false
-        request.recognitionLanguages = Self.defaultLanguages
-        let observations = try await request.perform(on: cgImage)
-        return observations.map(\.transcript).joined(separator: "\n")
+        let lines = try await recognizeWithLegacyVNRequest(
+            cgImage: cgImage,
+            options: VisionRecognitionOptions(
+                cpuOnly: false,
+                recognitionLevel: .fast,
+                usesLanguageCorrection: false
+            )
+        )
+        return lines.map(\.text).joined(separator: "\n")
     }
 
     private static func loadImage(_ imageURL: URL) throws -> CGImage {
@@ -162,66 +155,12 @@ public struct VisionOCREngine: Sendable {
         let clock = ContinuousClock()
         let start = clock.now
 
-        if options.cpuOnly {
-            let lines = try await recognizeWithLegacyVNRequest(cgImage: cgImage, options: options)
-            let (assembled, isVerticalJP) = VerticalTextLayout.assembleReadingOrder(lines)
-            let elapsed = Self.elapsedMilliseconds(since: start, clock: clock)
-            return VisionAnalysisResult(
-                text: assembled,
-                lines: lines,
-                tableCount: 0,
-                listCount: 0,
-                paragraphCount: assembled.isEmpty ? 0 : 1,
-                hasTitle: false,
-                isVerticalJapanese: isVerticalJP,
-                elapsedMs: elapsed
-            )
-        }
-
-        if options.recognitionLevel == .accurate {
-            var docRequest = RecognizeDocumentsRequest()
-            docRequest.textRecognitionOptions.recognitionLanguages = Self.defaultLanguages
-            docRequest.textRecognitionOptions.automaticallyDetectLanguage = true
-            docRequest.textRecognitionOptions.useLanguageCorrection = options.usesLanguageCorrection
-            docRequest.textRecognitionOptions.customWords = options.customWords
-            docRequest.barcodeDetectionOptions.enabled = false
-
-            let docObservations = try await docRequest.perform(on: cgImage)
-            if let doc = docObservations.first?.document {
-                let transcript = doc.text.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                let mappedLines = doc.text.lines
-                    .map(Self.mapObservation)
-                    .filter { options.minimumTextHeight <= 0 || $0.height >= options.minimumTextHeight }
-                if !transcript.isEmpty || !mappedLines.isEmpty {
-                    let (orderedText, isVerticalJP) = VerticalTextLayout.assembleReadingOrder(mappedLines)
-                    let finalText = (options.minimumTextHeight > 0 || isVerticalJP || transcript.isEmpty) ? orderedText : transcript
-                    let elapsed = Self.elapsedMilliseconds(since: start, clock: clock)
-                    return VisionAnalysisResult(
-                        text: finalText,
-                        lines: mappedLines,
-                        tableCount: doc.tables.count,
-                        listCount: doc.lists.count,
-                        paragraphCount: doc.paragraphs.count,
-                        hasTitle: doc.title != nil,
-                        isVerticalJapanese: isVerticalJP,
-                        elapsedMs: elapsed
-                    )
-                }
-            }
-        }
-
-        // Fast mode or fallback to RecognizeTextRequest for sparse or stylized UI/single-line captures
-        var textRequest = RecognizeTextRequest()
-        textRequest.recognitionLevel = options.recognitionLevel == .fast ? .fast : .accurate
-        textRequest.usesLanguageCorrection = options.usesLanguageCorrection
-        textRequest.recognitionLanguages = Self.defaultLanguages
-        textRequest.customWords = options.customWords
-
-        let textObservations = try await textRequest.perform(on: cgImage)
-        let lines = textObservations
-            .map(Self.mapObservation)
-            .filter { options.minimumTextHeight <= 0 || $0.height >= options.minimumTextHeight }
+        // Classic VNRecognizeTextRequest (Revision 3, ANE/GPU) avoids macOS 26 Swift Vision
+        // regressions where RecognizeDocumentsRequest/RecognizeTextRequest silently drop 30-45%
+        // of lines or rotate dense scanned pages 180° upside down.
+        let lines = try await recognizeWithLegacyVNRequest(cgImage: cgImage, options: options)
         let (assembled, isVerticalJP) = VerticalTextLayout.assembleReadingOrder(lines)
+        let paragraphCount = Self.estimateParagraphCount(from: lines)
         let elapsed = Self.elapsedMilliseconds(since: start, clock: clock)
 
         return VisionAnalysisResult(
@@ -229,7 +168,7 @@ public struct VisionOCREngine: Sendable {
             lines: lines,
             tableCount: 0,
             listCount: 0,
-            paragraphCount: assembled.isEmpty ? 0 : 1,
+            paragraphCount: paragraphCount,
             hasTitle: false,
             isVerticalJapanese: isVerticalJP,
             elapsedMs: elapsed
@@ -280,13 +219,43 @@ public struct VisionOCREngine: Sendable {
             }
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "ja-JP", "en-US", "ko-KR"]
 
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
             try handler.perform([request])
             if let capturedError {
                 throw capturedError
             }
             return capturedLines
         }.value
+    }
+
+    private static func estimateParagraphCount(from lines: [VisionLine]) -> Int {
+        guard !lines.isEmpty else { return 0 }
+        let sorted = lines.sorted { $0.midY < $1.midY }
+        var rows: [(minY: Double, maxY: Double, height: Double)] = []
+        for item in sorted {
+            if let last = rows.last {
+                let threshold = max(0.005, min(last.height, item.height) * 0.55)
+                if abs(((last.minY + last.maxY) * 0.5) - item.midY) <= threshold {
+                    let minY = min(last.minY, item.minY)
+                    let maxY = max(last.maxY, item.maxY)
+                    rows[rows.count - 1] = (minY, maxY, max(0.001, maxY - minY))
+                    continue
+                }
+            }
+            rows.append((item.minY, item.maxY, max(0.001, item.height)))
+        }
+        guard rows.count > 1 else { return 1 }
+        var count = 1
+        for idx in 1..<rows.count {
+            let prev = rows[idx - 1]
+            let cur = rows[idx]
+            let gap = cur.minY - prev.maxY
+            let refH = max(0.01, max(prev.height, cur.height))
+            if gap > refH * 1.15 {
+                count += 1
+            }
+        }
+        return count
     }
 
     private static func mapObservation(_ obs: RecognizedTextObservation) -> VisionLine {

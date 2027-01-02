@@ -175,6 +175,59 @@ class PDFConverterTests(unittest.TestCase):
             self.assertNotIn("FI SH ON A HOOK", md)
             self.assertGreater(stats["headers_removed"], 5)
 
+    def test_initials_and_bullets_not_misclassified_as_dirty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "bib.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            lines = [
+                "BIBLIOGRAPHY",
+                "BUZAN, TONY: Use Both Sides of Your Brain (E. P. Dutton).",
+                "CHRISTOPHER, ROBERT C.: The Japanese Mind (Linden Press).",
+                "CLARKE, ARTHUR C.: Profiles of the Future (Warner Books).",
+                "COHEN, J. BERNARD: Revolution in Science (Harvard Press).",
+                "PETERS, THOMAS J., and ROBERT H. WATERMAN, JR.: In Search of Excellence.",
+                "PORTER, MICHAEL E.: Competitive Advantage (Free Press).",
+                "· Structure",
+                "· People",
+                "· Process",
+                "· Myths",
+                "· Rituals",
+            ]
+            y = 90
+            for ln in lines:
+                page.insert_text((72, y), ln, fontsize=11)
+                y += 18
+            doc.save(str(pdf))
+            doc.close()
+
+            report = pdf_converter.inspect_pdf(str(pdf))
+            self.assertEqual(report["dirty_pages"], [])
+            self.assertEqual(report["verdict"], "nativeClean")
+            self.assertGreaterEqual(report["health_score"], 95)
+
+    def test_picktype_producer_clears_scanner_penalty_and_raises_score(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dirty = Path(td) / "dirty.pdf"
+            repaired = Path(td) / "repaired.pdf"
+            self._make_dirty_ocr_pdf(dirty)
+            before = pdf_converter.inspect_pdf(str(dirty))
+
+            doc = pymupdf.open()
+            for i in range(5):
+                page = doc.new_page(width=595, height=842)
+                page.insert_text((72, 140), f"Page {i+1} clean paragraph restored accurately with normal English spelling.", fontsize=11)
+                page.insert_text((72, 158), "No split letters, no weird symbols, and no digit confusion anywhere.", fontsize=11)
+            doc.set_metadata({"creator": "ScanSnap Manager", "producer": "Picktype Lossless OCR"})
+            doc.save(str(repaired))
+            doc.close()
+
+            after = pdf_converter.inspect_pdf(str(repaired))
+            self.assertEqual(before["verdict"], "dirtyOCR")
+            self.assertEqual(after["verdict"], "nativeClean")
+            self.assertGreater(after["health_score"], before["health_score"])
+            self.assertGreaterEqual(after["health_score"], 95)
+
 
 if __name__ == "__main__":
     unittest.main()

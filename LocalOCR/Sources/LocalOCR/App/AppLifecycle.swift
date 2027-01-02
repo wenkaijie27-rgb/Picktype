@@ -297,6 +297,13 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         coordinator.onTranslationAnnounced = { [weak self] itemID, announcement in
             self?.hudController?.showTranslation(itemID: itemID, announcement)
         }
+        coordinator.onRouteMultiPagePDFToBatch = { [weak self] url in
+            guard let self else { return }
+            self.settings.batchWorkbenchMode = .documentOCR
+            self.batchManager.addInputs([url])
+            self.uiState.selectedMainTab = .batch
+            self.showBatchWindow()
+        }
         meetingRecorder.onNotice = { [weak self] in self?.showMeetingNotice($0) }
         appUpdater.quitGuard = quitGuard
         batchManager.onProgressChanged = { [weak self] state in
