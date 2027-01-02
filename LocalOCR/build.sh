@@ -14,7 +14,7 @@ RUN_AFTER_BUILD=false
 ADHOC_ONLY=false
 LITE_INTEL=false
 RELEASE_DIR=""
-RELEASE_VERSION="v2.8.0"
+RELEASE_VERSION="v2.9.0"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --version)
-            RELEASE_VERSION="${2:-v2.8.0}"
+            RELEASE_VERSION="${2:-v2.9.0}"
             shift 2
             ;;
         *)
@@ -88,7 +88,7 @@ stage_runtime_bundle() {
     local target_bin="$target_runtime/bin"
     mkdir -p "$target_runtime" "$target_bin"
 
-    for f in ocr_server.py ocr_mlx.py doc_parser.py pdf_converter.py searchable_pdf_builder.py translator.py lexicon.py mlx_memory.py comic_translator.py pdf_translator.py subtitle_worker.py speech_worker.py download_model.py model_smoke.py onnx_inpaint.py crop_reader.py web_ui.html requirements.txt requirements.lock; do
+    for f in ocr_server.py ocr_mlx.py doc_parser.py pdf_converter.py searchable_pdf_builder.py text_reflow.py toc_engine.py translator.py lexicon.py mlx_memory.py comic_translator.py pdf_translator.py subtitle_worker.py speech_worker.py download_model.py model_smoke.py onnx_inpaint.py crop_reader.py web_ui.html requirements.txt requirements.lock; do
         cp -X "$ROOT_DIR/$f" "$target_runtime/$f"
     done
     for tool in vision-ocr searchable-pdf translated-pdf; do
@@ -281,6 +281,10 @@ cp -X "$RESOURCES/lexicon/term_sources.json" "$APP_BUNDLE/Contents/Resources/lex
 mkdir -p "$APP_BUNDLE/Contents/Resources/models"
 cp -X "$RESOURCES/models/catalog.json" "$APP_BUNDLE/Contents/Resources/models/catalog.json"
 cp -X "$RESOURCES/models/benchmarks.json" "$APP_BUNDLE/Contents/Resources/models/benchmarks.json"
+if [ -d "$RESOURCES/ml/LineBreakReflowClassifier.mlmodelc" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/ml"
+    cp -R -X "$RESOURCES/ml/LineBreakReflowClassifier.mlmodelc" "$APP_BUNDLE/Contents/Resources/ml/LineBreakReflowClassifier.mlmodelc"
+fi
 
 if [ "$LITE_INTEL" = false ]; then
     stage_runtime_bundle "$APP_BUNDLE"

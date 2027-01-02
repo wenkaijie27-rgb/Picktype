@@ -32,6 +32,7 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("WebKit"),
                 .linkedFramework("PDFKit"),
+                .linkedFramework("CoreML"),
                 .linkedLibrary("sqlite3"),
             ]
         ),

@@ -494,6 +494,21 @@ public enum PDFDocumentInspector {
         let headingThresh = medianFontSize * 1.25
         let indentThresh = max(8.0, 0.75 * medianFontSize)
 
+        // Build native PDF outline lookup if present
+        var tocByPage: [Int: [(level: Int, title: String)]] = [:]
+        var hasNativeOutline = false
+        if let root = doc.outlineRoot {
+            Self.collectPDFOutline(root, level: 1, in: doc, into: &tocByPage)
+            hasNativeOutline = !tocByPage.isEmpty
+        }
+        var contentsPages = Set<Int>()
+        if !hasNativeOutline {
+            let parsed = detectPrintedContentsAndAnchor(rawPages: rawPages, photoPlatePages: photoPlatePages)
+            tocByPage = parsed.tocByPage
+            contentsPages = parsed.contentsPages
+        }
+        let isLatinDominant = isLatinDominantDocument(rawPages)
+
         var blocks: [String] = []
         var blockIsHeading: [Bool] = []
         var seenTopHeading = false
@@ -512,8 +527,9 @@ public enum PDFDocumentInspector {
             var pageFigs = extractedFiguresByPage[page1] ?? []
             guard !kept.isEmpty || !pageFigs.isEmpty else { continue }
 
+            let isPhotoPlate = photoPlatePages.contains(page1)
             // Handle full-page photo plate replacement when enabled
-            if embedPhotoPlates && photoPlatePages.contains(page1),
+            if embedPhotoPlates && isPhotoPlate,
                let plateIdx = pageFigs.firstIndex(where: { $0.isPhotoPlate }) {
                 let capText = kept.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -522,6 +538,28 @@ public enum PDFDocumentInspector {
                 let cleanedCap = String(capText).replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
                 blocks.append("![\(cleanedCap)](\(pageFigs[plateIdx].relativePath))")
                 blockIsHeading.append(true)
+                continue
+            }
+            if isPhotoPlate {
+                let plateText = kept.map { cleanHeadingArtifacts($0.text) }.filter { !$0.isEmpty }.joined(separator: " ")
+                if !plateText.isEmpty {
+                    blocks.append(plateText)
+                    blockIsHeading.append(false)
+                }
+                continue
+            }
+            if contentsPages.contains(pageIdx) {
+                if pageIdx == contentsPages.min() {
+                    blocks.append("# Contents")
+                    blockIsHeading.append(true)
+                }
+                let rows = kept.map { cleanHeadingArtifacts($0.text) }.filter {
+                    !$0.isEmpty && !isContentsHeaderLine($0)
+                }
+                if !rows.isEmpty {
+                    blocks.append(rows.joined(separator: "\n"))
+                    blockIsHeading.append(false)
+                }
                 continue
             }
 
@@ -574,9 +612,18 @@ public enum PDFDocumentInspector {
             let pageRightX: CGFloat = x1s.count >= 4 ? x1s[Int(Double(x1s.count) * 0.90)] : (x1s.last ?? 500)
             let pageBodyW = max(120.0, pageRightX - pageLeftX)
 
+            let pageAnchors = tocByPage[pageIdx] ?? []
+            var usedAnchorIndices = Set<Int>()
+            let suppressHeuristic = (!hasNativeOutline && tocByPage.count >= 8)
+
             var prevLine: SwiftPDFLine?
-            for (idxInPage, ln) in kept.enumerated() {
-                if consumedCaptionLines.contains(idxInPage) { continue }
+            var idxInPage = 0
+            while idxInPage < kept.count {
+                if consumedCaptionLines.contains(idxInPage) {
+                    idxInPage += 1
+                    continue
+                }
+                let ln = kept[idxInPage]
                 while figCursor < pageFigs.count && pageFigs[figCursor].yFromTop <= ln.yFromTop {
                     let fig = pageFigs[figCursor]
                     blocks.append("![\(fig.caption)](\(fig.relativePath))")
@@ -584,19 +631,106 @@ public enum PDFDocumentInspector {
                     prevLine = nil
                     figCursor += 1
                 }
-                let txt = ln.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !txt.isEmpty else { continue }
-
-                let isHeading = ln.fontSize >= headingThresh
-                    && txt.count <= 80
-                    && !txt.hasSuffix(".") && !txt.hasSuffix("。") && !txt.hasSuffix(",") && !txt.hasSuffix("，")
-                if isHeading {
-                    let prefix = seenTopHeading ? "## " : "# "
-                    seenTopHeading = true
-                    blocks.append("\(prefix)\(txt)")
-                    blockIsHeading.append(true)
-                    prevLine = ln
+                let txt = cleanHeadingArtifacts(ln.text)
+                guard !txt.isEmpty else {
+                    idxInPage += 1
                     continue
+                }
+
+                // 1) TOC anchor match (single line or merged 2-3 consecutive lines)
+                if !pageAnchors.isEmpty && txt.count <= 100 {
+                    var spanCands: [(text: String, adv: Int)] = [(txt, 1)]
+                    var comb = txt
+                    for step in 1...2 {
+                        let nxtI = idxInPage + step
+                        guard nxtI < kept.count, !consumedCaptionLines.contains(nxtI) else { break }
+                        let nxtLn = kept[nxtI]
+                        if (nxtLn.yFromTop - kept[nxtI - 1].yFromTop) > max(ln.fontSize, nxtLn.fontSize, 12.0) * 2.5 { break }
+                        if nxtLn.fontSize >= medianFontSize * 1.15 || isStandaloneChapterNumber(comb) != nil {
+                            comb = mergeHeadingTexts(comb, cleanHeadingArtifacts(nxtLn.text))
+                            spanCands.append((comb, step + 1))
+                        } else {
+                            break
+                        }
+                    }
+                    var matched: (lvl: Int, title: String, adv: Int)?
+                    for (aIdx, anchor) in pageAnchors.enumerated() where !usedAnchorIndices.contains(aIdx) {
+                        let normAnchor = normalizeHFKey(anchor.title).lowercased()
+                        for cand in spanCands.reversed() {
+                            let normCand = normalizeHFKey(cand.text).lowercased()
+                            if !normCand.isEmpty && !normAnchor.isEmpty &&
+                                (normCand == normAnchor || normalizedSimilarity(normCand, normAnchor) >= 0.78) {
+                                matched = (anchor.level, anchor.title, cand.adv)
+                                usedAnchorIndices.insert(aIdx)
+                                break
+                            }
+                        }
+                        if matched != nil { break }
+                    }
+                    if let m = matched {
+                        seenTopHeading = true
+                        let hashes = String(repeating: "#", count: max(1, min(3, m.lvl)))
+                        blocks.append("\(hashes) \(m.title)")
+                        blockIsHeading.append(true)
+                        prevLine = kept[idxInPage + m.adv - 1]
+                        idxInPage += m.adv
+                        continue
+                    }
+                }
+
+                // 2) Strict-gated heuristic heading with multi-line merging
+                let vGapHere = prevLine.map { ln.yFromTop - $0.yFromTop } ?? 999.0
+                let isHeading = !suppressHeuristic
+                    && ln.fontSize >= headingThresh
+                    && isValidHeadingCandidate(
+                        txt,
+                        fontSize: ln.fontSize,
+                        medianFontSize: medianFontSize,
+                        x0: ln.minX,
+                        pageLeftX: pageLeftX,
+                        verticalGap: vGapHere,
+                        medianLineGap: medianGap,
+                        isLatinDominant: isLatinDominant
+                    )
+                if isHeading {
+                    var merged = txt
+                    var adv = 1
+                    while idxInPage + adv < kept.count && adv <= 2 {
+                        let nxtI = idxInPage + adv
+                        if consumedCaptionLines.contains(nxtI) { break }
+                        let nxtLn = kept[nxtI]
+                        let nxtTxt = cleanHeadingArtifacts(nxtLn.text)
+                        if nxtTxt.isEmpty { break }
+                        let gapToNxt = nxtLn.yFromTop - kept[nxtI - 1].yFromTop
+                        if gapToNxt <= max(ln.fontSize, nxtLn.fontSize) * 2.4
+                            && nxtLn.fontSize >= headingThresh * 0.92
+                            && isValidHeadingCandidate(
+                                nxtTxt,
+                                fontSize: nxtLn.fontSize,
+                                medianFontSize: medianFontSize,
+                                x0: nxtLn.minX,
+                                pageLeftX: pageLeftX,
+                                verticalGap: 999.0,
+                                medianLineGap: medianGap,
+                                isLatinDominant: isLatinDominant
+                            ) {
+                            merged = mergeHeadingTexts(merged, nxtTxt)
+                            adv += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let isBareNumber = isStandaloneChapterNumber(merged) != nil &&
+                        merged.range(of: #"^(?:Chapter|Part|Section|Appendix|第)"#, options: [.regularExpression, .caseInsensitive]) == nil
+                    if !isBareNumber {
+                        let prefix = seenTopHeading ? "## " : "# "
+                        seenTopHeading = true
+                        blocks.append("\(prefix)\(merged)")
+                        blockIsHeading.append(true)
+                        prevLine = kept[idxInPage + adv - 1]
+                        idxInPage += adv
+                        continue
+                    }
                 }
 
                 let isIndented = (ln.minX - pageLeftX) > indentThresh
@@ -606,11 +740,13 @@ public enum PDFDocumentInspector {
                     if !isIndented && !isList && !endsWithSentenceTerminator(blocks.last!) {
                         blocks[blocks.count - 1] = joinWrappedPDFLines(blocks[blocks.count - 1], txt)
                         prevLine = ln
+                        idxInPage += 1
                         continue
                     }
                     blocks.append(txt)
                     blockIsHeading.append(false)
                     prevLine = ln
+                    idxInPage += 1
                     continue
                 }
 
@@ -631,6 +767,7 @@ public enum PDFDocumentInspector {
                     blockIsHeading.append(false)
                 }
                 prevLine = ln
+                idxInPage += 1
             }
             while figCursor < pageFigs.count {
                 let fig = pageFigs[figCursor]
@@ -642,6 +779,291 @@ public enum PDFDocumentInspector {
 
         let avg = Double(totalChars) / Double(count)
         return (blocks.joined(separator: "\n\n"), count, avg, headersRemoved)
+    }
+
+    // MARK: - Industrial TOC & Heading Helpers (Shared by Full Fallback & Lite)
+
+    public static func cleanHeadingArtifacts(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        s = s.replacingOccurrences(of: #"\\\(\s*\^?\{?[^)]{1,8}\}?\s*\\\)"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\(\s*\\?\^?\{?\s*[*†‡\d]{1,4}\s*\}?\s*\)"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\$\s*\^?\{?[*†‡\d]{1,6}\}?\s*\$"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\\?\^\{[^}]{1,8}\}"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\(\s*\)"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        s = s.replacingOccurrences(of: #"(?<=[A-Za-z0-9\p{Han}])[†‡*]+$"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        if s.hasSuffix("\\") {
+            s = String(s.dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        return s
+    }
+
+    private static func isCJKChar(_ ch: Character) -> Bool {
+        for scalar in ch.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x30FF).contains(v) || (0x31F0...0x31FF).contains(v) ||
+               (0x3400...0x4DBF).contains(v) || (0x4E00...0x9FFF).contains(v) || (0xF900...0xFAFF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isPureCJKFragment(_ text: String) -> Bool {
+        let compact = text.filter { !$0.isWhitespace }
+        guard !compact.isEmpty, compact.count <= 3 else { return false }
+        return compact.allSatisfy { isCJKChar($0) }
+    }
+
+    public static func isStandaloneChapterNumber(_ text: String) -> String? {
+        let t = cleanHeadingArtifacts(text)
+        guard !t.isEmpty, t.count <= 40 else { return nil }
+        if t.range(of: #"^\d{1,3}\.?$"#, options: .regularExpression) != nil {
+            return t.hasSuffix(".") ? String(t.dropLast()) : t
+        }
+        if t.range(of: #"^[IVXLCDM]{1,5}\.?$"#, options: .regularExpression) != nil {
+            return t.hasSuffix(".") ? String(t.dropLast()) : t
+        }
+        if t.range(of: #"^(?:(?:Chapter|Part|Section|Appendix|Book)\s+[\dIVXLCDM]+:?|第[一二三四五六七八九十百千万\d]+[章节篇部卷回][:：]?)$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return t
+        }
+        return nil
+    }
+
+    public static func mergeHeadingTexts(_ first: String, _ second: String) -> String {
+        let a = cleanHeadingArtifacts(first)
+        let b = cleanHeadingArtifacts(second)
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        if a.range(of: #"^(?:\d{1,3}|[IVXLCDM]{1,5})\.?$"#, options: .regularExpression) != nil {
+            let core = a.hasSuffix(".") ? String(a.dropLast()) : a
+            return "\(core). \(b)"
+        }
+        if a.hasSuffix(":") || a.hasSuffix("：") {
+            return "\(a) \(b)"
+        }
+        if let lastA = a.last, let firstB = b.first, (isCJKChar(lastA) || isCJKChar(firstB)) {
+            if a.range(of: #"^(?:Chapter|Part|Section|Appendix|Book)\s+"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                return "\(a) \(b)"
+            }
+            return "\(a)\(b)"
+        }
+        return "\(a) \(b)"
+    }
+
+    public static func isValidHeadingCandidate(
+        _ text: String,
+        fontSize: CGFloat = 0,
+        medianFontSize: CGFloat = 11,
+        x0: CGFloat = 0,
+        pageLeftX: CGFloat = 0,
+        verticalGap: CGFloat = 999,
+        medianLineGap: CGFloat = 14,
+        isLatinDominant: Bool = false
+    ) -> Bool {
+        let t = cleanHeadingArtifacts(text)
+        guard !t.isEmpty, t.count <= 90 else { return false }
+        guard t.range(of: #"[A-Za-z0-9\p{Han}]"#, options: .regularExpression) != nil else { return false }
+        if t.range(of: #"^(?:1[5-9]|20)\d{2}$"#, options: .regularExpression) != nil { return false }
+        let badEnds = CharacterSet(charactersIn: ".。,，;；?？!！")
+        if let last = t.unicodeScalars.last, badEnds.contains(last) { return false }
+        if t.hasSuffix(":") || t.hasSuffix("：") {
+            let core = String(t.dropLast()).trimmingCharacters(in: .whitespaces)
+            guard !core.isEmpty, core.count <= 48 else { return false }
+            if let f = core.first, f.isASCII, f.isLowercase { return false }
+        }
+        if let f = t.first, f.isASCII, f.isLowercase {
+            let secondIsUpper = t.count >= 2 && t[t.index(after: t.startIndex)].isASCII && t[t.index(after: t.startIndex)].isUppercase
+            if !secondIsUpper { return false }
+        }
+        if isLatinDominant && isPureCJKFragment(t) { return false }
+        let hasExplicitPrefix = isStandaloneChapterNumber(t) != nil ||
+            t.range(of: #"^\d{1,3}\.\s+[A-Z\p{Han}]"#, options: .regularExpression) != nil
+        if !hasExplicitPrefix && medianFontSize > 0 && fontSize > 0 &&
+            fontSize < medianFontSize * 1.45 &&
+            abs(x0 - pageLeftX) <= 6.0 &&
+            verticalGap < medianLineGap * 1.35 {
+            return false
+        }
+        return true
+    }
+
+    private static func isLatinDominantDocument(_ pages: [[SwiftPDFLine]]) -> Bool {
+        var latin = 0
+        var cjk = 0
+        for pg in pages {
+            for ln in pg {
+                for ch in ln.text {
+                    if ch.isASCII && ch.isLetter {
+                        latin += 1
+                    } else if isCJKChar(ch) {
+                        cjk += 1
+                    }
+                }
+            }
+        }
+        return latin >= 300 && (Double(cjk) / Double(max(1, latin + cjk))) < 0.02
+    }
+
+    private static func isContentsHeaderLine(_ text: String) -> Bool {
+        let key = text.lowercased().filter { $0.isLetter || isCJKChar($0) }
+        guard !key.isEmpty, key.count <= 20 else { return false }
+        let cjkKeys = ["\u{76EE}\u{5F55}", "\u{76EE}\u{9304}", "\u{76EE}\u{6B21}"]
+        if ["contents", "tableofcontents"].contains(key) || cjkKeys.contains(key) { return true }
+        if key.allSatisfy(\.isASCII), (6...12).contains(key.count) {
+            return normalizedSimilarity(key, "contents") >= 0.80
+        }
+        return false
+    }
+
+    private static func collectPDFOutline(
+        _ node: PDFOutline,
+        level: Int,
+        in doc: PDFDocument,
+        into map: inout [Int: [(level: Int, title: String)]]
+    ) {
+        if let label = node.label.map(cleanHeadingArtifacts), !label.isEmpty,
+           let dest = node.destination, let page = dest.page {
+            let pIdx = doc.index(for: page)
+            if pIdx >= 0 && pIdx < doc.pageCount {
+                map[pIdx, default: []].append((max(1, min(3, level)), label))
+            }
+        }
+        for i in 0..<node.numberOfChildren {
+            if let child = node.child(at: i) {
+                collectPDFOutline(child, level: level + 1, in: doc, into: &map)
+            }
+        }
+    }
+
+    private static func detectPrintedContentsAndAnchor(
+        rawPages: [[SwiftPDFLine]],
+        photoPlatePages: Set<Int>
+    ) -> (tocByPage: [Int: [(level: Int, title: String)]], contentsPages: Set<Int>) {
+        let scanLimit = min(25, rawPages.count)
+        var firstIdx: Int?
+        for pIdx in 0..<scanLimit {
+            for ln in rawPages[pIdx].prefix(10) where ln.midYFromTopFrac <= 0.38 {
+                if isContentsHeaderLine(ln.text) {
+                    firstIdx = pIdx
+                    break
+                }
+            }
+            if firstIdx != nil { break }
+        }
+        guard let startIdx = firstIdx else { return ([:], []) }
+        var contentsPages: Set<Int> = [startIdx]
+        for nxt in (startIdx + 1)..<min(rawPages.count, startIdx + 5) {
+            let hasHeader = rawPages[nxt].prefix(4).contains { $0.midYFromTopFrac <= 0.22 && isContentsHeaderLine($0.text) }
+            let numberedRows = rawPages[nxt].filter { $0.text.range(of: #"\d{1,4}$"#, options: .regularExpression) != nil }.count
+            if hasHeader || numberedRows >= 4 {
+                contentsPages.insert(nxt)
+            } else {
+                break
+            }
+        }
+
+        // Parse simple Contents entries (`[chapterNum.] Title [printedPage]`)
+        var entries: [(title: String, bodyNorm: String, printedPage: Int?, level: Int)] = []
+        for pIdx in contentsPages.sorted() {
+            let lines = rawPages[pIdx].sorted {
+                if abs($0.yFromTop - $1.yFromTop) <= 6.0 { return $0.minX < $1.minX }
+                return $0.yFromTop < $1.yFromTop
+            }
+            var rows: [[SwiftPDFLine]] = []
+            for ln in lines {
+                if let last = rows.last?.first, abs(ln.yFromTop - last.yFromTop) <= 6.0 {
+                    rows[rows.count - 1].append(ln)
+                } else {
+                    rows.append([ln])
+                }
+            }
+            for row in rows {
+                let joined = row.map { $0.text.trimmingCharacters(in: .whitespaces) }.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+                if joined.isEmpty || isContentsHeaderLine(joined) { continue }
+                if joined.range(of: #"^\d{1,4}$"#, options: .regularExpression) != nil { continue }
+                var cells = row
+                var pp: Int?
+                if cells.count >= 2, let lastStr = cells.last?.text.trimmingCharacters(in: .whitespaces),
+                   let pNum = Int(lastStr), (1...3000).contains(pNum) {
+                    pp = pNum
+                    cells.removeLast()
+                }
+                var textTitle = cells.map { $0.text.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
+                if pp == nil, let m = textTitle.range(of: #"\s+(\d{1,4})$"#, options: .regularExpression) {
+                    let numStr = textTitle[m].trimmingCharacters(in: .whitespaces)
+                    if let pNum = Int(numStr), (1...3000).contains(pNum) {
+                        pp = pNum
+                        textTitle = String(textTitle[..<m.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                let cleaned = cleanHeadingArtifacts(textTitle)
+                guard cleaned.count >= 3, cleaned.count <= 90 else { continue }
+                let isNumbered = cleaned.range(of: #"^\d{1,3}\.\s+"#, options: .regularExpression) != nil
+                let bodyOnly = cleaned.replacingOccurrences(of: #"^\d{1,3}\.\s+"#, with: "", options: .regularExpression)
+                let bodyNorm = normalizeHFKey(bodyOnly).lowercased()
+                guard !bodyNorm.isEmpty else { continue }
+                entries.append((cleaned, bodyNorm, pp, isNumbered ? 1 : 2))
+            }
+        }
+        guard entries.count >= 3 else { return ([:], []) }
+
+        let firstBody = (contentsPages.max() ?? 0) + 1
+        var offsets: [Int] = []
+        for e in entries {
+            guard let pp = e.printedPage, e.bodyNorm.count >= 5 else { continue }
+            var bestP: Int?
+            var bestSc = 0.0
+            for p in firstBody..<rawPages.count where !contentsPages.contains(p) && !photoPlatePages.contains(p + 1) {
+                for ln in rawPages[p].prefix(8) where ln.midYFromTopFrac <= 0.55 || ln.fontSize >= 14.0 {
+                    let kn = normalizeHFKey(ln.text).lowercased()
+                    let sc = normalizedSimilarity(e.bodyNorm, kn)
+                    if sc > bestSc {
+                        bestSc = sc
+                        bestP = p
+                    }
+                }
+            }
+            if let bp = bestP, bestSc >= 0.80 {
+                offsets.append((bp + 1) - pp)
+            }
+        }
+        offsets.sort()
+        let pageOffset: Int? = offsets.isEmpty ? nil : offsets[offsets.count / 2]
+
+        var tocByPage: [Int: [(level: Int, title: String)]] = [:]
+        var lastAssigned = firstBody - 1
+        for e in entries {
+            if let pp = e.printedPage, let off = pageOffset {
+                let expected = max(firstBody, min(rawPages.count - 1, pp + off - 1))
+                let lo = max(lastAssigned, expected - 6)
+                let hi = min(rawPages.count - 1, expected + 6)
+                var bestP: Int?
+                var bestSc = 0.0
+                for p in lo...hi where !contentsPages.contains(p) && !photoPlatePages.contains(p + 1) {
+                    let top = Array(rawPages[p].prefix(8))
+                    for i in top.indices {
+                        let cand1 = normalizeHFKey(top[i].text).lowercased()
+                        var sc = normalizedSimilarity(e.bodyNorm, cand1)
+                        if i + 1 < top.count {
+                            let cand2 = normalizeHFKey(mergeHeadingTexts(top[i].text, top[i + 1].text)).lowercased()
+                            sc = max(sc, normalizedSimilarity(e.bodyNorm, cand2))
+                        }
+                        if sc > bestSc {
+                            bestSc = sc
+                            bestP = p
+                        }
+                    }
+                }
+                let chosen = (bestP != nil && bestSc >= 0.62) ? bestP! : expected
+                if !contentsPages.contains(chosen) && !photoPlatePages.contains(chosen + 1) {
+                    tocByPage[chosen, default: []].append((e.level, e.title))
+                    lastAssigned = max(lastAssigned, chosen)
+                }
+            }
+        }
+        return (tocByPage, contentsPages)
     }
 
     private static func extractCoordinateLines(from page: PDFPage, pageIdx: Int) -> [SwiftPDFLine] {

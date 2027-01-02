@@ -343,6 +343,158 @@ class SearchablePDFBuilderTests(unittest.TestCase):
             self.assertEqual(chk.get_toc(), toc)
             chk.close()
 
+    def test_winansi_smart_quotes_dashes_use_helvetica_not_cjk(self) -> None:
+        from searchable_pdf_builder import pick_font_for_text
+
+        sample = '5. “The Guy from Corporate America” — it’s $10.'
+        fname, ffile = pick_font_for_text(sample)
+        self.assertEqual(fname, "helv")
+        self.assertIsNone(ffile)
+
+        with tempfile.TemporaryDirectory(prefix="pt_spdf_winansi_") as tmp:
+            src_pdf = Path(tmp) / "src.pdf"
+            out_pdf = Path(tmp) / "out.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=420, height=660)
+            doc.save(str(src_pdf))
+            doc.close()
+
+            payload = {
+                "pages": [{
+                    "page": 1,
+                    "lines": [
+                        {
+                            "text": sample,
+                            "bbox": [120, 80, 142, 860],
+                        }
+                    ],
+                }]
+            }
+            build_lossless_searchable_pdf(src_pdf, payload, out_pdf)
+
+            chk = pymupdf.open(str(out_pdf))
+            txt = chk[0].get_text("text")
+            self.assertIn("“The Guy from Corporate America”", txt)
+            self.assertIn("—", txt)
+            self.assertIn("it’s $10.", txt)
+            self.assertNotIn("·", txt)
+            fonts = chk[0].get_fonts()
+            base_fonts = [f[3] for f in fonts]
+            self.assertTrue(any("Helvetica" in bf for bf in base_fonts), f"Expected Helvetica, got {base_fonts}")
+            self.assertFalse(any("STSong" in bf or "Heiti" in bf for bf in base_fonts), f"Unexpected CJK font in {base_fonts}")
+            chk.close()
+
+    def test_uniform_body_font_size_and_full_width_selection_with_and_without_words(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt_spdf_uniform_") as tmp:
+            src_pdf = Path(tmp) / "src.pdf"
+            out_pdf = Path(tmp) / "out.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=420, height=660)
+            doc.save(str(src_pdf))
+            doc.close()
+
+            # Realistic tight word bboxes spanning the full line width (~7px word spacing on 420pt page)
+            line1_words = [
+                {"text": "Hello", "bbox": [100, 80, 118, 145]},
+                {"text": "world", "bbox": [100, 152, 118, 222]},
+                {"text": "today", "bbox": [100, 229, 118, 302]},
+                {"text": "the", "bbox": [100, 309, 118, 355]},
+                {"text": "company", "bbox": [100, 362, 118, 495]},
+                {"text": "was", "bbox": [100, 502, 118, 560]},
+                {"text": "spending", "bbox": [100, 567, 118, 695]},
+                {"text": "nearly", "bbox": [100, 702, 118, 795]},
+                {"text": "$10", "bbox": [100, 802, 118, 860]},
+            ]
+            payload = {
+                "pages": [{
+                    "page": 1,
+                    "lines": [
+                        {
+                            "text": "Hello world today the company was spending nearly $10",
+                            "bbox": [100, 80, 118, 860],
+                            "words": line1_words,
+                        },
+                        {
+                            "text": "Second line of body text without word boxes right here.",
+                            "bbox": [140, 80, 161, 860],  # taller jitter
+                        },
+                        {
+                            "text": "Third line of body text slightly shorter bbox right here.",
+                            "bbox": [180, 80, 195, 860],  # shorter jitter
+                        },
+                        {
+                            "text": "Fourth line of body text matching normal prose width here.",
+                            "bbox": [220, 80, 238, 860],
+                        },
+                    ],
+                }]
+            }
+            build_lossless_searchable_pdf(src_pdf, payload, out_pdf)
+
+            chk = pymupdf.open(str(out_pdf))
+            raw_stream = chk[0].read_contents().decode("latin1")
+            import re as _re
+            tf_sizes = set(_re.findall(r"/PtHelv\s+([0-9.]+)\s+Tf", raw_stream))
+            self.assertEqual(len(tf_sizes), 1, f"Expected single uniform /PtHelv Tf size, got {tf_sizes}")
+
+            target_x1 = 420.0 * 0.86
+            target_x0 = 420.0 * 0.08
+            target_w = target_x1 - target_x0
+            seen_sizes = set()
+            by_y = {}
+            for b in chk[0].get_text("dict")["blocks"]:
+                for ln in b.get("lines", []):
+                    spans = ln.get("spans", [])
+                    if not spans:
+                        continue
+                    row_key = round(min(s["bbox"][1] for s in spans) / 3.0)
+                    for s in spans:
+                        seen_sizes.add(round(s["size"], 2))
+                    by_y.setdefault(row_key, []).extend(spans)
+            lines_out = []
+            for row_key in sorted(by_y):
+                spans = sorted(by_y[row_key], key=lambda s: s["bbox"][0])
+                x0 = min(s["bbox"][0] for s in spans)
+                x1 = max(s["bbox"][2] for s in spans)
+                lines_out.append((x0, x1, "".join(s["text"] for s in spans)))
+            chk.close()
+
+            self.assertLessEqual(max(seen_sizes) - min(seen_sizes), 1.5, f"Font size jitter too high: {seen_sizes}")
+            self.assertEqual(len(lines_out), 4)
+            for x0, x1, txt in lines_out:
+                coverage = (x1 - x0) / target_w
+                self.assertGreaterEqual(coverage, 0.94, f"Line width coverage too narrow ({coverage:.2%}) for {txt!r}")
+
+    def test_four_rotations_with_nonzero_cropbox_align_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt_spdf_rot_") as tmp:
+            for rot in (0, 90, 180, 270):
+                src_pdf = Path(tmp) / f"rot_{rot}.pdf"
+                out_pdf = Path(tmp) / f"rot_{rot}_ocr.pdf"
+                d = pymupdf.open()
+                pg = d.new_page(width=400, height=600)
+                pg.set_cropbox(pymupdf.Rect(10, 20, 390, 580))
+                pg.set_rotation(rot)
+                d.save(str(src_pdf))
+                d.close()
+
+                payload = {
+                    "pages": [{
+                        "page": 1,
+                        "lines": [
+                            {"text": f"ROTATED {rot} TEXT LINE", "bbox": [200, 150, 240, 750]}
+                        ],
+                    }]
+                }
+                build_lossless_searchable_pdf(src_pdf, payload, out_pdf)
+
+                chk = pymupdf.open(str(out_pdf))
+                p = chk[0]
+                txt = p.get_text("text")
+                self.assertIn(f"ROTATED {rot} TEXT LINE", txt)
+                spans = [s for b in p.get_text("dict")["blocks"] for l in b.get("lines", []) for s in l.get("spans", [])]
+                self.assertTrue(spans, f"No spans extracted for rot={rot}")
+                chk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

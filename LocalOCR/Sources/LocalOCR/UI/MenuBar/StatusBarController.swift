@@ -676,6 +676,11 @@ final class StatusBarController: NSObject {
         colorItem.target = self
         menu.addItem(colorItem)
 
+        let reflowItem = NSMenuItem(title: t("剪贴板去断行", "Reflow Clipboard"), action: #selector(triggerClipboardReflow), keyEquivalent: "")
+        reflowItem.showGlobalShortcut(hotKeyManager.binding(for: .clipboardReflow))
+        reflowItem.target = self
+        menu.addItem(reflowItem)
+
         menu.addItem(.separator())
 
         let uploadItem = NSMenuItem(title: t("上传文件 / 批量 OCR…", "Upload / Batch OCR…"), action: #selector(triggerUploadBatch), keyEquivalent: "")
@@ -761,6 +766,13 @@ final class StatusBarController: NSObject {
 
     @objc private func triggerColorPicker() {
         hotKeyManager.runFromMenu(.colorPicker) { onStartColorPicker() }
+    }
+
+    @objc private func triggerClipboardReflow() {
+        hotKeyManager.runFromMenu(.clipboardReflow) {
+            let service = ClipboardPDFReflowService()
+            _ = service.reflowPasteboard(playSound: settings.playSound, lang: settings.appLanguage)
+        }
     }
 
     @objc private func triggerUploadBatch() {

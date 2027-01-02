@@ -208,9 +208,37 @@ def strip_invisible_ocr_layer(page: fitz.Page, classification: Optional[Dict[str
     return False
 
 
+_WINANSI_MEASURE_TRANS = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "n",
+    "\u2014": "M",
+    "\u2026": "...",
+    "\u2022": "*",
+    "\u00a0": " ",
+})
+
+_WINANSI_FONT_NAME = "PtHelv"
+
+
+def _is_winansi_compatible(text: str) -> bool:
+    """Returns True when text encodes cleanly to WinAnsi (cp1252) without CJK or missing glyphs."""
+    if not text:
+        return True
+    try:
+        text.encode("cp1252")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def pick_font_for_text(text: str, shared_unicode_font: Optional[str] = None) -> Tuple[str, Optional[str]]:
     """Chooses a zero-byte built-in PDF font whenever possible, falling back to one shared Unicode TTF."""
-    has_non_latin1 = False
+    if _is_winansi_compatible(text):
+        return ("helv", None)
+
     has_hangul = False
     has_kana = False
     has_cjk = False
@@ -220,7 +248,6 @@ def pick_font_for_text(text: str, shared_unicode_font: Optional[str] = None) -> 
         cp = ord(ch)
         if cp <= 0xFF:
             continue
-        has_non_latin1 = True
         if (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF) or (0x3130 <= cp <= 0x318F):
             has_hangul = True
         elif 0x3040 <= cp <= 0x30FF:
@@ -232,14 +259,11 @@ def pick_font_for_text(text: str, shared_unicode_font: Optional[str] = None) -> 
             or (0x4E00 <= cp <= 0x9FFF)
             or (0xF900 <= cp <= 0xFAFF)
             or (0xFF00 <= cp <= 0xFFEF)
-            or cp in (0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026)
         ):
             has_cjk = True
-        else:
+        elif cp not in (0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x20AC, 0x2122):
             has_other_unicode = True
 
-    if not has_non_latin1:
-        return ("helv", None)
     if has_hangul:
         return ("korea", None)
     if has_kana:
@@ -252,6 +276,162 @@ def pick_font_for_text(text: str, shared_unicode_font: Optional[str] = None) -> 
     if has_cjk:
         return ("china-s", None)
     return ("helv", None)
+
+
+def _measure_helv_width(text: str, fontsize: float) -> float:
+    """Measures natural Helvetica advance width for a WinAnsi string (preserving smart-quote metrics)."""
+    if not text:
+        return 0.0
+    mapped = text.translate(_WINANSI_MEASURE_TRANS)
+    try:
+        return float(fitz.get_text_length(mapped, fontname="helv", fontsize=fontsize))
+    except Exception:
+        return len(mapped) * 0.52 * fontsize
+
+
+def _pdf_escape_cp1252(text: str) -> bytes:
+    """Encodes text to WinAnsi (cp1252) and escapes bytes for a PDF literal string `(...)`."""
+    raw = text.encode("cp1252", errors="replace")
+    out = bytearray()
+    for b in raw:
+        if b in (40, 41, 92):  # '(', ')', '\'
+            out.append(92)
+            out.append(b)
+        elif 32 <= b <= 126:
+            out.append(b)
+        else:
+            out.extend(f"\\{b:03o}".encode("ascii"))
+    return bytes(out)
+
+
+def _ensure_winansi_helv_font(
+    doc: fitz.Document,
+    page: fitz.Page,
+    font_xref_cache: Dict[int, int],
+) -> str:
+    """Registers a single zero-byte WinAnsi Helvetica Type1 font per doc and attaches it to page Resources."""
+    doc_key = id(doc)
+    font_xref = font_xref_cache.get(doc_key)
+    if font_xref is None:
+        font_xref = doc.get_new_xref()
+        doc.update_object(
+            font_xref,
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>",
+        )
+        font_xref_cache[doc_key] = font_xref
+
+    res_kind, res_val = doc.xref_get_key(page.xref, "Resources")
+    if res_kind == "xref":
+        res_xref = int(res_val.split()[0])
+    elif res_kind == "dict":
+        res_xref = page.xref
+    else:
+        res_xref = doc.get_new_xref()
+        doc.update_object(res_xref, "<</Font<<>>>>")
+        doc.xref_set_key(page.xref, "Resources", f"{res_xref} 0 R")
+
+    if res_xref == page.xref:
+        fk, fv = doc.xref_get_key(page.xref, "Resources/Font")
+        if fk == "xref":
+            doc.xref_set_key(int(fv.split()[0]), _WINANSI_FONT_NAME, f"{font_xref} 0 R")
+        else:
+            doc.xref_set_key(page.xref, f"Resources/Font/{_WINANSI_FONT_NAME}", f"{font_xref} 0 R")
+    else:
+        fk, fv = doc.xref_get_key(res_xref, "Font")
+        if fk == "xref":
+            doc.xref_set_key(int(fv.split()[0]), _WINANSI_FONT_NAME, f"{font_xref} 0 R")
+        else:
+            doc.xref_set_key(res_xref, f"Font/{_WINANSI_FONT_NAME}", f"{font_xref} 0 R")
+    return _WINANSI_FONT_NAME
+
+
+def _append_page_content_stream(doc: fitz.Document, page: fitz.Page, stream_bytes: bytes) -> None:
+    """Safely appends a raw PDF content stream to `page` while isolating existing graphics state."""
+    if not stream_bytes:
+        return
+    try:
+        page.wrap_contents()
+    except Exception:
+        pass
+    c_xref = doc.get_new_xref()
+    doc.update_object(c_xref, "<<>>")
+    doc.update_stream(c_xref, stream_bytes)
+    ck, cv = doc.xref_get_key(page.xref, "Contents")
+    if ck == "xref":
+        doc.xref_set_key(page.xref, "Contents", f"[{cv} {c_xref} 0 R]")
+    elif ck == "array":
+        inner = cv.strip()[1:-1].strip()
+        if inner:
+            doc.xref_set_key(page.xref, "Contents", f"[{inner} {c_xref} 0 R]")
+        else:
+            doc.xref_set_key(page.xref, "Contents", f"[{c_xref} 0 R]")
+    else:
+        doc.xref_set_key(page.xref, "Contents", f"[{c_xref} 0 R]")
+
+
+def _page_visual_to_pdf_basis(page: fitz.Page) -> Tuple[int, float, float, float, float, float, float]:
+    """Returns `(rot, pdf_x0, pdf_y0, W, H, vis_W, vis_H)` mapping visual top-left coords to PDF user space."""
+    rot = ((int(page.rotation or 0) % 360) + 360) % 360
+    mb = page.mediabox
+    cb = page.cropbox
+    pdf_x0 = float(cb.x0)
+    pdf_x1 = float(cb.x1)
+    pdf_y1 = float(mb.y1 - cb.y0)
+    pdf_y0 = float(mb.y1 - cb.y1)
+    W = max(1e-3, pdf_x1 - pdf_x0)
+    H = max(1e-3, pdf_y1 - pdf_y0)
+    vis_W = max(1e-3, float(page.rect.width))
+    vis_H = max(1e-3, float(page.rect.height))
+    return (rot, pdf_x0, pdf_y0, W, H, vis_W, vis_H)
+
+
+def _visual_to_pdf_tm(
+    vx: float,
+    vy: float,
+    basis: Tuple[int, float, float, float, float, float, float],
+) -> Tuple[float, float, int, int, int, int]:
+    """Maps visual `(vx, vy)` (top-left origin on `page.rect`) to PDF `(px, py, ux, uy, vx_, vy_)`."""
+    rot, pdf_x0, pdf_y0, W, H, vis_W, vis_H = basis
+    nx = vx / vis_W
+    ny = vy / vis_H
+    if rot == 90:
+        return (pdf_x0 + ny * W, pdf_y0 + nx * H, 0, 1, -1, 0)
+    if rot == 180:
+        return ((pdf_x0 + W) - nx * W, pdf_y0 + ny * H, -1, 0, 0, -1)
+    if rot == 270:
+        return ((pdf_x0 + W) - ny * W, (pdf_y0 + H) - nx * H, 0, -1, 1, 0)
+    return (pdf_x0 + nx * W, (pdf_y0 + H) - ny * H, 1, 0, 0, 1)
+
+
+def _compute_uniform_line_font_sizes(rects: Sequence[fitz.Rect], texts: Sequence[str]) -> List[float]:
+    """Computes quantized uniform vertical font sizes so body text never jitters into false bold headings."""
+    if not rects:
+        return []
+    body_heights = [
+        float(r.height)
+        for r, t in zip(rects, texts)
+        if len(t.strip()) >= 12 and float(r.height) >= 4.0
+    ]
+    if len(body_heights) < 3:
+        body_heights = [float(r.height) for r in rects if float(r.height) >= 4.0]
+    if not body_heights:
+        return [10.0] * len(rects)
+
+    body_heights.sort()
+    body_h = body_heights[len(body_heights) // 2]
+    body_sy = round(max(6.5, min(16.0, body_h * 0.82)) * 2.0) / 2.0
+
+    sizes: List[float] = []
+    for r in rects:
+        h = float(r.height)
+        if h >= body_h * 1.25:
+            sy = round(max(body_sy * 1.18, min(42.0, h * 0.82)) * 2.0) / 2.0
+        elif h <= body_h * 0.72:
+            sy = round(max(5.0, min(body_sy * 0.85, h * 0.82)) * 2.0) / 2.0
+        else:
+            sy = body_sy
+        sizes.append(sy)
+    return sizes
 
 
 def _measure_text_width(text: str, fontname: str, fontfile: Optional[str], fontsize: float) -> float:
@@ -360,8 +540,15 @@ def draw_invisible_page_overlay(
     page: fitz.Page,
     page_data: Dict[str, Any],
     shared_unicode_font: Optional[str] = None,
+    _font_xref_cache: Optional[Dict[int, int]] = None,
 ) -> Tuple[int, bool]:
     """Writes one clean invisible OCR text layer (`render_mode=3`) aligned to page coordinates.
+
+    Features:
+    - Uniform body font size (`sy`) per page to prevent random bold heading artifacts when pasting.
+    - WinAnsi `/PtHelv` zero-byte font for English/Western text with real curly quotes & dashes.
+    - Word-level exact placement + `Tc`/`Tw` horizontal fit (`100 Tz` default) for 100% Preview selection.
+    - Exact ISO 32000-1 coordinate mapping across 0/90/180/270 rotations and non-zero CropBox.
 
     Returns `(lines_written, used_external_unicode_font)`.
     """
@@ -373,45 +560,16 @@ def draw_invisible_page_overlay(
     used_external = False
     registered_external = False
 
-    def insert_one_line(raw_text: str, rect: fitz.Rect) -> None:
-        nonlocal lines_written, used_external, registered_external
-        text = raw_text.strip()
-        if not text:
-            return
-        fontname, fontfile = pick_font_for_text(text, shared_unicode_font=shared_unicode_font)
-        if fontfile:
-            used_external = True
-            if not registered_external:
-                try:
-                    page.insert_font(fontname=fontname, fontfile=fontfile)
-                    registered_external = True
-                except Exception:
-                    fontname, fontfile = ("helv", None)
-        if fontname == "helv":
-            text = _sanitize_for_builtin_font(text, fontname)
-
-        fontsize = max(4.0, min(42.0, rect.height * 0.85))
-        measured = _measure_text_width(text, fontname, fontfile, fontsize)
-        if measured > rect.width and measured > 1.0:
-            fontsize = max(4.0, fontsize * (rect.width / measured) * 0.98)
-
-        baseline_y = min(page_rect.y1 - 1.0, max(page_rect.y0 + 4.0, rect.y1 - rect.height * 0.16))
-        page.insert_text(
-            (rect.x0, baseline_y),
-            text,
-            fontname=fontname,
-            fontsize=fontsize,
-            render_mode=3,
-        )
-        lines_written += 1
-
+    entries: List[Tuple[str, fitz.Rect, Optional[List[Dict[str, Any]]]]] = []
     if source_kind == "lines":
         for item in lines_data:
             raw = str(item.get("text") or "").strip()
             if not raw:
                 continue
             rect = _bbox_to_rect(item.get("bbox"), page_rect)
-            insert_one_line(raw, rect)
+            raw_words = item.get("words")
+            words_list = raw_words if isinstance(raw_words, list) and raw_words else None
+            entries.append((raw, rect, words_list))
     elif source_kind == "regions":
         for region in regions_data:
             cleaned = _clean_text_for_pdf(str(region.get("text") or ""))
@@ -429,7 +587,179 @@ def draw_invisible_page_overlay(
                     rect.x1,
                     rect.y0 + (idx + 1) * step_h,
                 )
-                insert_one_line(ln, ln_rect)
+                entries.append((ln, ln_rect, None))
+
+    if not entries:
+        return 0, False
+
+    entries.sort(key=lambda e: (e[1].y0, e[1].x0))
+    uniform_sizes = _compute_uniform_line_font_sizes([e[1] for e in entries], [e[0] for e in entries])
+
+    doc = page.parent
+    basis = _page_visual_to_pdf_basis(page)
+    rot = basis[0]
+    stream_ops: List[bytes] = []
+    active_sy: Optional[float] = None
+    active_tz: int = 100
+    cache = _font_xref_cache if _font_xref_cache is not None else {}
+
+    def _emit_winansi_line(text: str, rect: fitz.Rect, line_sy: float, words_list: Optional[List[Dict[str, Any]]]) -> bool:
+        nonlocal active_sy, active_tz
+        baseline_y = min(page_rect.y1 - 1.0, max(page_rect.y0 + 4.0, rect.y1 - rect.height * 0.16))
+        if active_sy != line_sy:
+            stream_ops.append(f"/{_WINANSI_FONT_NAME} {line_sy:.2f} Tf\n".encode("ascii"))
+            active_sy = line_sy
+
+        if words_list:
+            valid_words: List[Tuple[str, fitz.Rect]] = []
+            for w in words_list:
+                if not isinstance(w, dict):
+                    continue
+                wt = str(w.get("text") or "").strip()
+                wb = w.get("bbox")
+                if not wt or not wb or len(wb) < 4:
+                    continue
+                if not _is_winansi_compatible(wt):
+                    return False
+                wr = _bbox_to_rect(wb, page_rect)
+                if wr.width >= 1.5:
+                    valid_words.append((wt, wr))
+            if valid_words:
+                n_w = len(valid_words)
+                for i, (wt, wr) in enumerate(valid_words):
+                    is_last = i == n_w - 1
+                    tok = wt + ("" if is_last else " ")
+                    esc = _pdf_escape_cp1252(tok)
+                    w_nat = _measure_helv_width(wt, line_sy)
+                    target_w = float(wr.width)
+                    tz_val = 100
+                    tc_val = 0.0
+                    if len(wt) >= 2 and w_nat > 1.0:
+                        raw_tc = (target_w - w_nat) / float(len(wt))
+                        tc_val = max(-0.09 * line_sy, min(0.09 * line_sy, raw_tc))
+                        after_tc = w_nat + tc_val * float(len(wt))
+                        if is_last and after_tc < target_w * 0.88:
+                            tz_val = max(100, min(130, int(round(100.0 * target_w / max(1.0, after_tc)))))
+                            tc_val = tc_val / (tz_val / 100.0)
+                        elif not is_last and after_tc > float(valid_words[i + 1][1].x0 - wr.x0) + 2.0:
+                            # Only shrink Tz when word would collide with the next word's origin
+                            avail_w = max(2.0, float(valid_words[i + 1][1].x0 - wr.x0) - 1.0)
+                            tz_val = max(72, min(100, int(round(100.0 * avail_w / max(1.0, w_nat)))))
+                            tc_val = 0.0
+                    elif is_last and w_nat > 1.0 and target_w < w_nat * 0.80:
+                        tz_val = max(72, min(100, int(round(100.0 * target_w / w_nat))))
+                    if tz_val != active_tz:
+                        stream_ops.append(f"{tz_val} Tz ".encode("ascii"))
+                        active_tz = tz_val
+                    px, py, ux, uy, vx_, vy_ = _visual_to_pdf_tm(float(wr.x0), baseline_y, basis)
+                    stream_ops.append(
+                        f"{tc_val:.4f} Tc 0 Tw {ux} {uy} {vx_} {vy_} {px:.3f} {py:.3f} Tm (".encode("ascii")
+                        + esc
+                        + b") Tj\n"
+                    )
+                if active_tz != 100:
+                    stream_ops.append(b"100 Tz ")
+                    active_tz = 100
+                return True
+
+        # Fallback: whole-line exact width fill via safe Tc -> Tw -> Tz (compensating Tc/Tw by Tz!)
+        w_nat = _measure_helv_width(text, line_sy)
+        target_w = float(rect.width)
+        delta = target_w - w_nat
+        tc_val = 0.0
+        tw_val = 0.0
+        tz_val = 100
+        n_spaces = text.count(" ")
+        n_chars = max(1, len(text) - 1)
+        if delta >= 0.0:
+            if n_spaces > 0:
+                tw_val = min(0.42 * line_sy, (delta * 0.55) / float(n_spaces))
+                rem = max(0.0, delta - tw_val * n_spaces)
+            else:
+                rem = delta
+            if len(text) >= 2 and rem > 0.0:
+                tc_val = min(0.09 * line_sy, rem / float(n_chars))
+                rem = max(0.0, rem - tc_val * n_chars)
+            if rem > 0.0 and n_spaces > 0 and tw_val < 0.42 * line_sy:
+                extra_tw = min(0.42 * line_sy - tw_val, rem / float(n_spaces))
+                tw_val += extra_tw
+                rem = max(0.0, rem - extra_tw * n_spaces)
+            after_sp = w_nat + tc_val * n_chars + tw_val * n_spaces
+            if after_sp > 1.0 and rem > target_w * 0.03:
+                tz_val = max(100, min(165, int(round(100.0 * target_w / after_sp))))
+                # In PDF spec, Tz scales (glyph_advance + Tc + Tw). Divide back so effective gaps never split words/lines.
+                scale = tz_val / 100.0
+                tc_val = min(0.09 * line_sy, tc_val) / scale
+                tw_val = min(0.42 * line_sy, tw_val) / scale
+        else:
+            if len(text) >= 2:
+                raw_tc = delta / float(n_chars)
+                tc_val = max(-0.09 * line_sy, raw_tc)
+                after_tc = w_nat + tc_val * n_chars
+            else:
+                after_tc = w_nat
+            if after_tc > target_w * 1.04 and after_tc > 1.0:
+                tz_val = max(72, min(100, int(round(100.0 * target_w / after_tc))))
+        if tz_val != active_tz:
+            stream_ops.append(f"{tz_val} Tz ".encode("ascii"))
+            active_tz = tz_val
+        px, py, ux, uy, vx_, vy_ = _visual_to_pdf_tm(float(rect.x0), baseline_y, basis)
+        esc = _pdf_escape_cp1252(text)
+        stream_ops.append(
+            f"{tc_val:.4f} Tc {tw_val:.4f} Tw {ux} {uy} {vx_} {vy_} {px:.3f} {py:.3f} Tm (".encode("ascii")
+            + esc
+            + b") Tj\n"
+        )
+        if active_tz != 100:
+            stream_ops.append(b"100 Tz ")
+            active_tz = 100
+        return True
+
+    for (raw_text, rect, words_list), line_sy in zip(entries, uniform_sizes):
+        text = raw_text.strip()
+        if not text:
+            continue
+        fontname, fontfile = pick_font_for_text(text, shared_unicode_font=shared_unicode_font)
+        if fontname == "helv" and fontfile is None and doc is not None and _is_winansi_compatible(text):
+            if _emit_winansi_line(text, rect, line_sy, words_list):
+                lines_written += 1
+                continue
+
+        if fontfile:
+            used_external = True
+            if not registered_external:
+                try:
+                    page.insert_font(fontname=fontname, fontfile=fontfile)
+                    registered_external = True
+                except Exception:
+                    fontname, fontfile = ("helv", None)
+        if fontname == "helv":
+            text = _sanitize_for_builtin_font(text, fontname)
+
+        fontsize = line_sy
+        measured = _measure_text_width(text, fontname, fontfile, fontsize)
+        scale_x = 1.0
+        if measured > 1.0 and rect.width > 2.0:
+            scale_x = max(0.78, min(1.40, float(rect.width) / measured))
+
+        baseline_y = min(page_rect.y1 - 1.0, max(page_rect.y0 + 4.0, rect.y1 - rect.height * 0.16))
+        pt = fitz.Point(rect.x0, baseline_y)
+        morph = (pt, fitz.Matrix(scale_x, 0, 0, 1.0, 0, 0)) if abs(scale_x - 1.0) >= 0.03 else None
+        page.insert_text(
+            pt,
+            text,
+            fontname=fontname,
+            fontsize=fontsize,
+            render_mode=3,
+            rotate=rot if rot in (90, 180, 270) else 0,
+            morph=morph,
+        )
+        lines_written += 1
+
+    if stream_ops and doc is not None:
+        _ensure_winansi_helv_font(doc, page, cache)
+        full_stream = b"q\nBT\n3 Tr\n100 Tz\n" + b"".join(stream_ops) + b"0 Tc 0 Tw 100 Tz\nET\nQ\n"
+        _append_page_content_stream(doc, page, full_stream)
 
     return lines_written, used_external
 
@@ -442,6 +772,8 @@ def build_lossless_searchable_pdf(
     target_pages: Optional[Set[int]] = None,
     skip_visible_native: bool = True,
     guard_regression: bool = True,
+    toc_entries: Optional[List[List[Any]]] = None,
+    auto_generate_toc: bool = True,
 ) -> Dict[str, Any]:
     """Builds a lossless dual-layer searchable PDF without re-encoding images or stacking OCR layers."""
     src = Path(source_path)
@@ -458,12 +790,14 @@ def build_lossless_searchable_pdf(
             continue
 
     shared_uni = _resolve_shared_unicode_font()
+    font_xref_cache: Dict[int, int] = {}
     used_external_font = False
     pages_updated = 0
     pages_stripped_old_ocr = 0
     pages_skipped_native = 0
     pages_guarded_kept_old: List[int] = []
     lines_written = 0
+    toc_bookmarks_written = 0
 
     tmp_out = out.parent / f".picktype_ocr_{uuid.uuid4().hex}.tmp"
     try:
@@ -502,6 +836,7 @@ def build_lossless_searchable_pdf(
                     page,
                     page_data,
                     shared_unicode_font=shared_uni,
+                    _font_xref_cache=font_xref_cache,
                 )
                 if ext_used:
                     used_external_font = True
@@ -525,6 +860,7 @@ def build_lossless_searchable_pdf(
                     page,
                     first_page,
                     shared_unicode_font=shared_uni,
+                    _font_xref_cache=font_xref_cache,
                 )
                 if ext_used:
                     used_external_font = True
@@ -541,6 +877,29 @@ def build_lossless_searchable_pdf(
             meta = dict(doc.metadata or {})
             meta["producer"] = "Picktype Lossless OCR"
             doc.set_metadata(meta)
+
+        if is_pdf:
+            try:
+                has_existing_toc = bool(doc.get_toc(simple=True))
+            except Exception:
+                has_existing_toc = False
+            if not has_existing_toc:
+                candidate_toc: List[List[Any]] = []
+                if toc_entries:
+                    candidate_toc = toc_entries
+                elif auto_generate_toc and pages_updated > 0 and total_pages >= 4:
+                    try:
+                        from toc_engine import extract_toc_from_fitz_doc
+
+                        candidate_toc = extract_toc_from_fitz_doc(doc)
+                    except Exception:
+                        candidate_toc = []
+                if candidate_toc:
+                    try:
+                        doc.set_toc(candidate_toc)
+                        toc_bookmarks_written = len(candidate_toc)
+                    except Exception:
+                        pass
 
         doc.save(str(tmp_out), garbage=4, deflate=True, use_objstms=True)
         doc.close()
@@ -565,6 +924,7 @@ def build_lossless_searchable_pdf(
         "pages_skipped_native": pages_skipped_native,
         "pages_guarded_kept_old": pages_guarded_kept_old,
         "lines_written": lines_written,
+        "toc_bookmarks_written": toc_bookmarks_written,
     }
 
 

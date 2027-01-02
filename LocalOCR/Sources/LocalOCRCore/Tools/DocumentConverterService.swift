@@ -2823,8 +2823,53 @@ public final class DocumentConverterService {
             detectedLanguage = PlainTextBookStructurer.detectDocumentLanguage(markdown)
         }
 
-        // Stage 2: Optional Targeted L2 AI Layout Polishing
+        // Stage 2: Optional 1-pass TOC review (EPUB) + Targeted L2 AI Layout Polishing
         if options.aiPolishLayout, let context {
+            if options.outputFormat == .epub {
+                let headings = DocumentMarkdownPipeline.extractMarkdownHeadings(markdown)
+                if headings.count >= 3 {
+                    let apiKey = (KeychainStore.loadAPIKey() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let backend = DocumentMarkdownPipeline.resolvePolishBackend(
+                        settings: context.settings,
+                        isLite: context.isLite,
+                        hasAPIKey: !apiKey.isEmpty
+                    )
+                    do {
+                        let decisions: [DocumentMarkdownPipeline.TOCDecision]
+                        switch backend {
+                        case .byokAPI(let model):
+                            decisions = try await DocumentMarkdownPipeline.callBYOKReviewTOC(
+                                baseURL: context.settings.customAPIBaseURL,
+                                model: model,
+                                apiKey: apiKey,
+                                headings: headings
+                            )
+                        case .localGeneralLLM(let modelID):
+                            if let mlxManager = context.mlxManager {
+                                let baseURL = try await mlxManager.ensureRunning()
+                                decisions = try await DocumentMarkdownPipeline.callLocalMLXReviewTOC(
+                                    baseURL: baseURL,
+                                    modelID: modelID,
+                                    headings: headings
+                                )
+                            } else {
+                                decisions = []
+                            }
+                        case .unavailableSpecialistOnly, .unavailableNoAPIKey:
+                            decisions = []
+                        }
+                        if !decisions.isEmpty {
+                            markdown = DocumentMarkdownPipeline.applyReviewedTOC(
+                                to: markdown,
+                                headings: headings,
+                                decisions: decisions
+                            )
+                        }
+                    } catch {
+                        // TOC review is strictly fail-open so conversion never breaks.
+                    }
+                }
+            }
             telemetry?.enterStage(.documentConvert, stage: .docPolish, blueprint: blueprint, progress: 0.58, detail: L10n.t("排版精修中", "Polishing", lang))
             let polishedResult = try await polishMarkdownWithAI(
                 itemID: itemID,

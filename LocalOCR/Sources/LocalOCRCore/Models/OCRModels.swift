@@ -209,6 +209,11 @@ public struct HotKeyBinding: Codable, Equatable, Hashable, Sendable {
         carbonModifiers: UInt32(optionKey | shiftKey)
     )
 
+    public static let defaultClipboardReflow = HotKeyBinding(
+        keyCode: UInt32(kVK_ANSI_J),
+        carbonModifiers: UInt32(optionKey | shiftKey)
+    )
+
     public static func from(preset: HotKeyPreset) -> HotKeyBinding {
         switch preset {
         case .cmdShift2:

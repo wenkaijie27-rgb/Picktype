@@ -76,6 +76,7 @@ public final class AppSettings {
         static let colorPickerHotKey = "localocr.colorPickerHotKey"
         static let scrollCaptureHotKey = "localocr.scrollCaptureHotKey"
         static let meetingRecordingHotKey = "localocr.meetingRecordingHotKey"
+        static let clipboardReflowHotKey = "localocr.clipboardReflowHotKey"
         static let showRecordingDot = "localocr.showRecordingDot"
         static let colorCopyFormat = "localocr.colorCopyFormat"
         static let scrollCaptureIncludeShadow = "localocr.scrollCaptureIncludeShadow"
@@ -672,6 +673,15 @@ public final class AppSettings {
                 defaults.set(data, forKey: Keys.meetingRecordingHotKey)
             }
             notifySettingChanged("meetingRecordingHotKey")
+        }
+    }
+
+    public var clipboardReflowHotKey: HotKeyBinding {
+        didSet {
+            if let data = try? JSONEncoder().encode(clipboardReflowHotKey) {
+                defaults.set(data, forKey: Keys.clipboardReflowHotKey)
+            }
+            notifySettingChanged("clipboardReflowHotKey")
         }
     }
 
@@ -1499,6 +1509,8 @@ public final class AppSettings {
 
         self.meetingRecordingHotKey = defaults.data(forKey: Keys.meetingRecordingHotKey)
             .flatMap { try? JSONDecoder().decode(HotKeyBinding.self, from: $0) } ?? .defaultMeetingRecording
+        self.clipboardReflowHotKey = defaults.data(forKey: Keys.clipboardReflowHotKey)
+            .flatMap { try? JSONDecoder().decode(HotKeyBinding.self, from: $0) } ?? .defaultClipboardReflow
         self.showRecordingDot = defaults.object(forKey: Keys.showRecordingDot) as? Bool ?? true
 
         if let rawColorFmt = defaults.string(forKey: Keys.colorCopyFormat),

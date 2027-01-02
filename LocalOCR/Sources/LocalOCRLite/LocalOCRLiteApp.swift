@@ -12,6 +12,7 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
     let setupManager = EnvironmentSetupManager()
     let appUpdater = AppUpdateManager(edition: .lite)
     let colorPickerService = ScreenColorPickerService()
+    let clipboardReflowService = ClipboardPDFReflowService()
     let mediaConverter = MediaConverterService()
     let documentConverter = DocumentConverterService()
     let formatConverterUI = FormatConverterUIState()
@@ -349,6 +350,10 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
         colorItem.target = self
         actionsMenu.addItem(colorItem)
 
+        let reflowItem = NSMenuItem(title: t("剪贴板去断行", "Reflow Clipboard"), action: #selector(menuClipboardReflow), keyEquivalent: "")
+        reflowItem.target = self
+        actionsMenu.addItem(reflowItem)
+
         // The title and state follow the recording each time the menu opens (validateMenuItem).
         let meetingItem = NSMenuItem(title: meetingRecorder.menuTitle(lang), action: #selector(menuToggleMeetingRecording), keyEquivalent: "")
         meetingItem.target = self
@@ -484,6 +489,36 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
     @objc private func menuCaptureOCR() { hotKeyManager.runFromMenu(.screenshotOCR) { coordinator.startScreenshotOCR() } }
     @objc private func menuScrollCapture() { hotKeyManager.runFromMenu(.scrollCapture) { startScrollCapture() } }
     @objc private func menuColorPicker() { hotKeyManager.runFromMenu(.colorPicker) { startColorPicker() } }
+    @objc private func menuClipboardReflow() { hotKeyManager.runFromMenu(.clipboardReflow) { triggerClipboardReflow() } }
+
+    func triggerClipboardReflow() {
+        let lang = settings.appLanguage
+        let outcome = clipboardReflowService.reflowPasteboard(playSound: settings.playSound, lang: lang)
+        switch outcome {
+        case .empty:
+            hudController?.show(HUDNotice(
+                title: L10n.t("剪贴板为空", "Clipboard is empty", lang),
+                detail: L10n.t("先从 PDF 复制文字再按快捷键", "Copy text from a PDF first", lang),
+                tone: .warning
+            ))
+        case .unchanged:
+            hudController?.show(HUDNotice(
+                title: L10n.t("未发现需合并的断行", "No PDF breaks to merge", lang),
+                detail: L10n.t("已保留原剪贴板内容", "Clipboard left unchanged", lang),
+                tone: .success
+            ))
+        case .reflowed(let merged, let hyphens, let usedML):
+            let tag = usedML ? "CoreML" : L10n.t("规则", "rules", lang)
+            let detail = hyphens > 0
+                ? L10n.t("接回 \(hyphens) 处连字符 · \(tag)", "Rejoined \(hyphens) hyphens · \(tag)", lang)
+                : tag
+            hudController?.show(HUDNotice(
+                title: L10n.t("已合并 \(merged) 处断行", "Merged \(merged) line breaks", lang),
+                detail: detail,
+                tone: .success
+            ))
+        }
+    }
 
     func startColorPicker() {
         colorPickerService.startPicking(settings: settings)
@@ -501,6 +536,7 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
             (.scrollCapture, settings.scrollCaptureHotKey, { [weak self] in self?.startScrollCapture() }),
             // Last, so a combination the user already chose for another action wins.
             (.meetingRecording, settings.meetingRecordingHotKey, { [weak self] in self?.toggleMeetingRecording() }),
+            (.clipboardReflow, settings.clipboardReflowHotKey, { [weak self] in self?.triggerClipboardReflow() }),
         ])
         for failure in failures {
             let recorder = switch failure.action {
@@ -508,6 +544,7 @@ final class LiteAppLifecycle: NSObject, NSApplicationDelegate, NSWindowDelegate,
             case .colorPicker: uiState.colorHotKeyRecorder
             case .scrollCapture: uiState.scrollHotKeyRecorder
             case .meetingRecording: uiState.meetingHotKeyRecorder
+            case .clipboardReflow: uiState.clipboardReflowHotKeyRecorder
             }
             recorder.showTaken(failure.binding, lang: settings.appLanguage)
         }

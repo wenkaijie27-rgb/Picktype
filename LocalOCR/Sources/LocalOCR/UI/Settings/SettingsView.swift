@@ -681,6 +681,18 @@ struct SettingsView: View {
                         )
                     }
 
+                    Divider()
+
+                    settingRow(title: t("剪贴板去断行", "Reflow clipboard"), help: t("合并 PDF 断行并接回连字符", "Merge PDF breaks and rejoin hyphens")) {
+                        HotKeyRecorderButton(
+                            action: .clipboardReflow,
+                            binding: $settings.clipboardReflowHotKey,
+                            lang: lang,
+                            recorderState: uiState.clipboardReflowHotKeyRecorder,
+                            hotKeyManager: hotKeyManager
+                        )
+                    }
+
                     HStack(spacing: DS.Space.xs) {
                         Toggle(t("录会议时在状态栏显示红点", "Show a red dot on the menu bar icon while recording a meeting"), isOn: $settings.showRecordingDot)
                         InfoButton(t("关掉后不影响录制。是否正在录，可以右键点状态栏图标查看。", "Recording works the same with it off. Right-click the menu bar icon to see whether a recording is running."))

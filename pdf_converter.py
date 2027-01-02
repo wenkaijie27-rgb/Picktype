@@ -15,7 +15,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import pymupdf as fitz  # type: ignore
@@ -531,6 +531,14 @@ def _should_insert_space(lhs: str, rhs: str) -> bool:
 
 
 def _join_wrapped_lines(lhs: str, rhs: str) -> str:
+    try:
+        from text_reflow import rejoin_hyphenated_pair
+
+        rejoined = rejoin_hyphenated_pair(lhs, rhs)
+        if rejoined is not None:
+            return rejoined
+    except Exception:
+        pass
     if len(lhs) >= 2 and lhs.endswith("-") and lhs[-2].isascii() and lhs[-2].isalpha() and rhs and rhs[0].isascii() and rhs[0].islower():
         return lhs[:-1] + rhs
     return lhs + (" " if _should_insert_space(lhs, rhs) else "") + rhs
@@ -764,19 +772,21 @@ def extract_pdf_to_markdown(
         p_start = max(0, (start_page - 1) if start_page else 0)
         p_end = min(total_pages, end_page if end_page else total_pages)
 
-        # Pre-scan xref page occurrences to filter repeated watermarks/logos & identify photo-plate pages.
+        # Always pre-scan pages for photo-plate detection (so magazine headlines never leak into EPUB TOC
+        # even when media extraction is disabled). Collect xref page counts only when extracting media.
         xref_pages: Dict[int, set] = {}
         page_char_counts: List[int] = []
         page_covs: List[float] = []
         page_noises: List[float] = []
-        if media_path is not None or embed_photo_plates:
-            for idx in range(total_pages):
-                pg = doc[idx]
-                txt = pg.get_text("text") or ""
-                cc, _, ns, _ = _compute_page_text_metrics(txt)
-                page_char_counts.append(cc)
-                page_noises.append(ns)
-                page_covs.append(_page_max_image_coverage(pg))
+        collect_xrefs = media_path is not None or embed_photo_plates
+        for idx in range(total_pages):
+            pg = doc[idx]
+            txt = pg.get_text("text") or ""
+            cc, _, ns, _ = _compute_page_text_metrics(txt)
+            page_char_counts.append(cc)
+            page_noises.append(ns)
+            page_covs.append(_page_max_image_coverage(pg))
+            if collect_xrefs:
                 try:
                     for im in pg.get_images(full=True):
                         xref_pages.setdefault(int(im[0]), set()).add(idx)
@@ -796,14 +806,27 @@ def extract_pdf_to_markdown(
                 elif has_overall_text_layer and cov >= 0.60 and (cc < photo_char_cap or (cc < median_text_chars * 0.50 and ns >= 0.10)):
                     photo_plate_set.add(idx + 1)
 
+        from toc_engine import (
+            clean_heading_artifacts,
+            is_latin_dominant_document,
+            is_standalone_chapter_number,
+            is_valid_heading_candidate,
+            match_printed_contents_to_pages,
+            merge_heading_texts,
+            parse_printed_contents,
+        )
+
         # Build TOC lookup: 0-based page -> list of (level, normalized_title, raw_title)
         toc_by_page: Dict[int, List[Tuple[int, str, str]]] = {}
+        resolved_toc_entries: List[List[Any]] = []
         toc_used = 0
+        has_existing_pdf_toc = False
         for level, title, page_num in doc.get_toc(simple=True):
             p_idx = int(page_num) - 1
             if p_start <= p_idx < p_end:
-                t_clean = str(title).strip()
+                t_clean = clean_heading_artifacts(str(title))
                 if t_clean:
+                    has_existing_pdf_toc = True
                     toc_by_page.setdefault(p_idx, []).append((max(1, min(3, int(level))), _normalize_hf_key(t_clean), t_clean))
 
         raw_pages: List[List[_LineBox]] = []
@@ -813,6 +836,20 @@ def extract_pdf_to_markdown(
                 raw_pages.append([])
             else:
                 raw_pages.append(_extract_page_lines(doc[idx], idx))
+
+        contents_page_indices: set[int] = set()
+        if not has_existing_pdf_toc and p_start == 0 and p_end == total_pages:
+            printed_entries, contents_page_indices = parse_printed_contents(raw_pages)
+            if printed_entries:
+                toc_by_page, resolved_toc_entries = match_printed_contents_to_pages(
+                    printed_entries,
+                    raw_pages,
+                    contents_page_indices,
+                    photo_plate_set,
+                )
+        is_latin_dominant = is_latin_dominant_document(raw_pages)
+        headings_merged = 0
+        headings_rejected = 0
 
         hf_clusters = _find_fuzzy_hf_clusters(raw_pages) if skip_headers_footers else []
         headers_removed = 0
@@ -941,7 +978,9 @@ def extract_pdf_to_markdown(
             page_right_x = page_x1s[int(len(page_x1s) * 0.90)] if len(page_x1s) >= 4 else body_right_x
             page_body_width = max(120.0, page_right_x - page_left_x)
 
-            toc_entries = toc_by_page.get(p_idx, [])
+            toc_entries = list(toc_by_page.get(p_idx, []))
+            used_toc_keys_on_page: set[int] = set()
+            is_contents_page = p_idx in contents_page_indices
             prev_ln: Optional[_LineBox] = None
             fig_cursor = 0
 
@@ -954,37 +993,162 @@ def extract_pdf_to_markdown(
                     prev_ln = None
                     fig_cursor += 1
 
-            for idx_in_page, ln in enumerate(kept):
+            # For anchored pages without explicit title match (e.g. heavily degraded chapter opener),
+            # emit the anchor heading once at top when none of the lines matched later.
+            matched_toc_any_on_page = False
+            if is_contents_page and kept:
+                # Keep printed Contents page flat (do not promote every chapter row as a split heading)
+                if p_idx == min(contents_page_indices):
+                    blocks.append("# Contents")
+                    block_is_heading.append(True)
+                content_rows = []
+                for ln in kept:
+                    cleaned = clean_heading_artifacts(ln.text)
+                    if cleaned and cleaned.lower().replace(" ", "") not in ("contents", "tableofcontents", "目录", "目錄", "目次"):
+                        content_rows.append(cleaned)
+                if content_rows:
+                    blocks.append("\n".join(content_rows))
+                    block_is_heading.append(False)
+                continue
+
+            idx_in_page = 0
+            while idx_in_page < len(kept):
                 if idx_in_page in consumed_caption_indices:
+                    idx_in_page += 1
                     continue
+                ln = kept[idx_in_page]
                 _emit_figs_before(ln.y0)
-                txt = ln.text.strip()
+                txt = clean_heading_artifacts(ln.text)
                 if not txt:
+                    idx_in_page += 1
                     continue
 
-                # Check TOC title match first
+                # 1) Check TOC anchor match first (single line or merged 2-3 consecutive large lines)
                 matched_toc_level: Optional[int] = None
+                matched_toc_title: Optional[str] = None
+                matched_advance = 1
                 if toc_entries and len(txt) <= 100:
-                    norm_ln = _normalize_hf_key(txt)
-                    for lvl, norm_t, _raw in toc_entries:
-                        if norm_t and norm_ln and (norm_ln == norm_t or difflib.SequenceMatcher(None, norm_ln, norm_t).ratio() >= 0.85):
-                            matched_toc_level = lvl
-                            toc_used += 1
+                    # Build up to 3 candidate lookahead spans for split headings like `8` + `A Company in Trouble`
+                    span_cands: List[Tuple[str, int]] = [(txt, 1)]
+                    comb = txt
+                    for step in range(1, 3):
+                        nxt_i = idx_in_page + step
+                        if nxt_i >= len(kept) or nxt_i in consumed_caption_indices:
+                            break
+                        nxt_ln = kept[nxt_i]
+                        if (nxt_ln.y0 - kept[nxt_i - 1].y0) > max(ln.font_size, nxt_ln.font_size, 12.0) * 2.5:
+                            break
+                        if nxt_ln.font_size >= median_font_size * 1.15 or is_standalone_chapter_number(comb) is not None:
+                            comb = merge_heading_texts(comb, clean_heading_artifacts(nxt_ln.text))
+                            span_cands.append((comb, step + 1))
+                        else:
                             break
 
-                is_large_heading = (
-                    ln.font_size >= heading_font_thresh
-                    and len(txt) <= 80
-                    and not txt.endswith((".", "。", ",", "，", ";", "；"))
-                )
+                    for t_idx, (lvl, norm_t, raw_t) in enumerate(toc_entries):
+                        if t_idx in used_toc_keys_on_page or not norm_t:
+                            continue
+                        norm_raw = _normalize_hf_key(raw_t)
+                        for cand_str, adv in reversed(span_cands):
+                            norm_c = _normalize_hf_key(cand_str)
+                            if not norm_c:
+                                continue
+                            norm_c_no_num = re.sub(r"^\d+", "", norm_c)
+                            if (
+                                norm_c == norm_t
+                                or norm_c == norm_raw
+                                or (norm_c_no_num and norm_c_no_num == norm_t)
+                                or difflib.SequenceMatcher(None, norm_c, norm_t).ratio() >= 0.78
+                                or (norm_c_no_num and difflib.SequenceMatcher(None, norm_c_no_num, norm_t).ratio() >= 0.78)
+                            ):
+                                matched_toc_level = lvl
+                                matched_toc_title = raw_t
+                                matched_advance = adv
+                                used_toc_keys_on_page.add(t_idx)
+                                toc_used += 1
+                                matched_toc_any_on_page = True
+                                if adv > 1:
+                                    headings_merged += 1
+                                break
+                        if matched_toc_level is not None:
+                            break
 
-                if matched_toc_level is not None or is_large_heading:
-                    lvl = matched_toc_level if matched_toc_level is not None else (1 if not seen_first_heading else 2)
+                if matched_toc_level is not None and matched_toc_title:
                     seen_first_heading = True
-                    blocks.append(f"{'#' * lvl} {txt}")
+                    blocks.append(f"{'#' * matched_toc_level} {matched_toc_title}")
                     block_is_heading.append(True)
-                    prev_ln = ln
+                    prev_ln = kept[idx_in_page + matched_advance - 1]
+                    idx_in_page += matched_advance
                     continue
+
+                # 2) Non-TOC heuristic headings: strict gating + multi-line merge
+                v_gap_here = (ln.y0 - prev_ln.y0) if prev_ln is not None else 999.0
+                # If a trusted printed/PDF TOC already exists for the whole book, suppress noisy heuristic headings
+                allow_heuristic = not (toc_by_page and not has_existing_pdf_toc and len(resolved_toc_entries) >= 8)
+                is_large_heading = (
+                    allow_heuristic
+                    and ln.font_size >= heading_font_thresh
+                    and is_valid_heading_candidate(
+                        txt,
+                        font_size=ln.font_size,
+                        median_font_size=median_font_size,
+                        x0=ln.x0,
+                        page_left_x=page_left_x,
+                        vertical_gap=v_gap_here,
+                        median_line_gap=median_line_gap,
+                        is_latin_dominant=is_latin_dominant,
+                    )
+                )
+                if not is_large_heading and allow_heuristic and ln.font_size >= heading_font_thresh:
+                    headings_rejected += 1
+
+                if is_large_heading:
+                    merged_heading = txt
+                    adv = 1
+                    # Look ahead up to 2 consecutive large heading lines to merge split chapter numbers/titles
+                    while idx_in_page + adv < len(kept) and adv <= 2:
+                        nxt_i = idx_in_page + adv
+                        if nxt_i in consumed_caption_indices:
+                            break
+                        nxt_ln = kept[nxt_i]
+                        nxt_txt = clean_heading_artifacts(nxt_ln.text)
+                        if not nxt_txt:
+                            break
+                        gap_to_nxt = nxt_ln.y0 - kept[nxt_i - 1].y0
+                        if (
+                            gap_to_nxt <= max(ln.font_size, nxt_ln.font_size) * 2.4
+                            and nxt_ln.font_size >= heading_font_thresh * 0.92
+                            and is_valid_heading_candidate(
+                                nxt_txt,
+                                font_size=nxt_ln.font_size,
+                                median_font_size=median_font_size,
+                                x0=nxt_ln.x0,
+                                page_left_x=page_left_x,
+                                vertical_gap=999.0,
+                                median_line_gap=median_line_gap,
+                                is_latin_dominant=is_latin_dominant,
+                            )
+                        ):
+                            merged_heading = merge_heading_texts(merged_heading, nxt_txt)
+                            headings_merged += 1
+                            adv += 1
+                        else:
+                            break
+
+                    # Reject isolated standalone numbers (`8`) that did not merge with any title line
+                    if is_standalone_chapter_number(merged_heading) is not None and not re.match(
+                        r"^(?:Chapter|Part|Section|Appendix|第)", merged_heading, re.IGNORECASE
+                    ):
+                        headings_rejected += 1
+                    else:
+                        lvl = 1 if not seen_first_heading else 2
+                        seen_first_heading = True
+                        blocks.append(f"{'#' * lvl} {merged_heading}")
+                        block_is_heading.append(True)
+                        if not has_existing_pdf_toc:
+                            resolved_toc_entries.append([lvl, merged_heading, page_1])
+                        prev_ln = kept[idx_in_page + adv - 1]
+                        idx_in_page += adv
+                        continue
 
                 is_indented = (ln.x0 - page_left_x) > indent_thresh
                 is_list = _is_list_marker(txt)
@@ -994,10 +1158,12 @@ def extract_pdf_to_markdown(
                     if not is_indented and not is_list and not _ends_sentence(blocks[-1]):
                         blocks[-1] = _join_wrapped_lines(blocks[-1], txt)
                         prev_ln = ln
+                        idx_in_page += 1
                         continue
                     blocks.append(txt)
                     block_is_heading.append(False)
                     prev_ln = ln
+                    idx_in_page += 1
                     continue
 
                 if prev_ln is not None and blocks and not block_is_heading[-1]:
@@ -1016,6 +1182,19 @@ def extract_pdf_to_markdown(
                     block_is_heading.append(False)
 
                 prev_ln = ln
+                idx_in_page += 1
+
+            # Emit anchored printed-TOC headings that didn't match an OCR line on the target page
+            if toc_entries and not has_existing_pdf_toc:
+                missing_anchors = [toc_entries[i] for i in range(len(toc_entries)) if i not in used_toc_keys_on_page]
+                if missing_anchors and not matched_toc_any_on_page:
+                    # Insert right before this page's first block? Simple & clean: already handled in order on clean books;
+                    # prepend before the first text block added for this page isn't tracked separately, so place safely.
+                    lvl, _nt, raw_t = missing_anchors[0]
+                    insert_pos = max(0, len(blocks) - len(kept))
+                    blocks.insert(insert_pos, f"{'#' * lvl} {raw_t}")
+                    block_is_heading.insert(insert_pos, True)
+                    toc_used += 1
 
             _emit_figs_before(float("inf"))
 
@@ -1031,6 +1210,10 @@ def extract_pdf_to_markdown(
             "headers_removed": headers_removed,
             "paragraphs_count": len(blocks),
             "toc_headings_used": toc_used,
+            "toc_entries": resolved_toc_entries,
+            "printed_contents_pages": sorted(p + 1 for p in contents_page_indices),
+            "headings_merged": headings_merged,
+            "headings_rejected": headings_rejected,
             "images_extracted": images_extracted,
             "captions_bound": captions_bound,
             "photo_plates_embedded": photo_plates_embedded,
@@ -1055,6 +1238,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--media-dir", dest="media_dir", default=None, help="Extract embedded images to this folder")
     parser.add_argument("--media-prefix", dest="media_prefix", default="media", help="Markdown relative media prefix")
     parser.add_argument("--embed-photo-plates", action="store_true", help="Embed full-page photo plates as HD images")
+    parser.add_argument("--write-pdf-toc", dest="write_pdf_toc", default=None, help="Optionally write cleaned TOC bookmarks into target PDF")
     args = parser.parse_args(argv)
 
     try:
@@ -1075,6 +1259,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             embed_photo_plates=args.embed_photo_plates,
             media_prefix=args.media_prefix,
         )
+        if args.write_pdf_toc and fitz is not None:
+            toc_list = res.get("toc_entries") or []
+            if isinstance(toc_list, list) and toc_list:
+                target_pdf = Path(args.write_pdf_toc).expanduser()
+                if target_pdf.is_file():
+                    d = fitz.open(str(target_pdf))
+                    try:
+                        if not d.get_toc(simple=True):
+                            d.set_toc(toc_list)
+                            tmp_pdf = target_pdf.parent / f".{target_pdf.name}.toc.tmp"
+                            d.save(str(tmp_pdf), garbage=3, deflate=True)
+                            d.close()
+                            tmp_pdf.replace(target_pdf)
+                    finally:
+                        if not d.is_closed:
+                            d.close()
         print(json.dumps(res, ensure_ascii=False))
         return 0
     except FileNotFoundError as exc:

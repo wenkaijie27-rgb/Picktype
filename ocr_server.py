@@ -1288,19 +1288,29 @@ def _process_file_streaming(
                     pages_out.append(mlx_page)
                     update_page_progress(page_num, total_pages, "mlx", stage="识别中", is_mlx=True)
                 else:
+                    page_md = vision_text
+                    if not is_vertical and vision_lines:
+                        try:
+                            from text_reflow import reflow_ocr_lines_to_markdown
+
+                            reflowed = reflow_ocr_lines_to_markdown(vision_lines, is_vertical=False)
+                            if reflowed.strip():
+                                page_md = reflowed
+                        except Exception:
+                            page_md = vision_text
                     regions = [RegionResult(
                         label="text",
                         reading_order=1,
                         bbox=[0.0, 0.0, 1000.0, 1000.0],
                         score=1.0,
                         prompt="vision",
-                        text=vision_text,
-                    )] if vision_text else []
+                        text=page_md,
+                    )] if page_md else []
                     pages_out.append(PageResult(
                         page=page_num,
                         width=width,
                         height=height,
-                        markdown=vision_text,
+                        markdown=page_md,
                         regions=regions,
                         lines=vision_lines,
                         blocks=vision_blocks,
@@ -2014,6 +2024,60 @@ async def api_polish_markdown(req: PolishMarkdownRequest) -> dict:
             req.text,
             req.system_prompt,
             req.model_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ReviewTOCRequest(BaseModel):
+    entries: List[dict]
+    printed_contents: Optional[str] = None
+    model_id: Optional[str] = None
+    api_base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    api_model: Optional[str] = None
+
+
+@app.post("/api/review_toc")
+async def api_review_toc(req: ReviewTOCRequest) -> dict:
+    from toc_engine import review_toc_entries_with_llm
+
+    try:
+        return await anyio.to_thread.run_sync(
+            lambda: review_toc_entries_with_llm(
+                req.entries,
+                printed_contents=req.printed_contents,
+                model_id=req.model_id,
+                api_base_url=req.api_base_url or _runtime_byok_base_url,
+                api_key=req.api_key if req.api_key is not None else _runtime_byok_api_key,
+                api_model=req.api_model or _runtime_byok_model,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ClassifyLineBreaksRequest(BaseModel):
+    pairs: List[dict]
+    model_id: Optional[str] = None
+    api_base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    api_model: Optional[str] = None
+
+
+@app.post("/api/classify_line_breaks")
+async def api_classify_line_breaks(req: ClassifyLineBreaksRequest) -> dict:
+    from text_reflow import classify_ambiguous_line_breaks_with_llm
+
+    try:
+        return await anyio.to_thread.run_sync(
+            lambda: classify_ambiguous_line_breaks_with_llm(
+                req.pairs,
+                model_id=req.model_id,
+                api_base_url=req.api_base_url or _runtime_byok_base_url,
+                api_key=req.api_key if req.api_key is not None else _runtime_byok_api_key,
+                api_model=req.api_model or _runtime_byok_model,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

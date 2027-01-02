@@ -12,11 +12,17 @@ struct LineResult: Codable {
     let bbox: [Double] // [x, y, width, height] normalized 0...1 top-left origin
 }
 
+struct StreamWordResult: Codable {
+    let text: String
+    let bbox: [Double] // [y0, x0, y1, x1] normalized 0...1000 top-left origin
+}
+
 struct StreamLineResult: Codable {
     let text: String
     let confidence: Float
     let bbox: [Double] // [y0, x0, y1, x1] normalized 0...1000 top-left origin
     let is_vertical: Bool
+    let words: [StreamWordResult]?
 }
 
 struct StreamBlockResult: Codable {
@@ -245,6 +251,14 @@ func collectFiles(inputs: [String], recursive: Bool) -> [URL] {
     return urls
 }
 
+struct InternalWord {
+    let text: String
+    let minX: Double
+    let maxX: Double
+    let minY: Double // top-left [0, 1]
+    let maxY: Double
+}
+
 struct InternalLine {
     let text: String
     let confidence: Float
@@ -252,6 +266,17 @@ struct InternalLine {
     let maxX: Double
     let minY: Double // top-left [0, 1]
     let maxY: Double
+    let words: [InternalWord]
+
+    init(text: String, confidence: Float, minX: Double, maxX: Double, minY: Double, maxY: Double, words: [InternalWord] = []) {
+        self.text = text
+        self.confidence = confidence
+        self.minX = minX
+        self.maxX = maxX
+        self.minY = minY
+        self.maxY = maxY
+        self.words = words
+    }
 
     var midX: Double { (minX + maxX) * 0.5 }
     var midY: Double { (minY + maxY) * 0.5 }
@@ -498,16 +523,153 @@ func buildBlocksAndReadingOrder(_ lines: [InternalLine]) -> (text: String, block
     return (fullText, blocks, false)
 }
 
-func recognizeWithDocumentRequestSync(_ cgImage: CGImage, config: Config) throws -> (text: String, lines: [InternalLine], blocks: [StreamBlockResult], isVertical: Bool, tableCount: Int) {
+func suppressIsolatedCJKOrnaments(_ lines: [InternalLine]) -> [InternalLine] {
+    guard lines.count >= 2 else { return lines }
+    var latinChars = 0
+    var cjkChars = 0
+    var heights: [Double] = []
+    heights.reserveCapacity(lines.count)
+    for line in lines {
+        if line.height > 0 { heights.append(line.height) }
+        for scalar in line.text.unicodeScalars {
+            let v = scalar.value
+            if (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v) {
+                latinChars += 1
+            } else if (0x3040...0x30FF).contains(v) || (0x4E00...0x9FFF).contains(v) || (0x31F0...0x31FF).contains(v) {
+                cjkChars += 1
+            }
+        }
+    }
+    let totalScript = max(1, latinChars + cjkChars)
+    guard latinChars >= 30 && cjkChars <= 6 && (Double(cjkChars) / Double(totalScript)) < 0.03 else {
+        return lines
+    }
+    let sortedH = heights.sorted()
+    let medianH = sortedH.isEmpty ? 0.02 : sortedH[sortedH.count / 2]
+
+    return lines.filter { line in
+        let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2 else { return true }
+        guard containsCJKOrKana(trimmed) else { return true }
+        let hasLatinOrDigit = trimmed.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0x30...0x39).contains(v) || (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v)
+        }
+        guard !hasLatinOrDigit, line.width < 0.28 else { return true }
+        let isLowConf = line.confidence < 0.85
+        let isCenteredOrnament = abs(line.midX - 0.5) < 0.18
+        let isOversized = line.height > medianH * 1.15
+        if isLowConf || isCenteredOrnament || isOversized {
+            return false
+        }
+        return true
+    }
+}
+
+func extractWordBoxes(from candidate: VNRecognizedText) -> [InternalWord] {
+    let str = candidate.string
+    guard !str.isEmpty else { return [] }
+    var words: [InternalWord] = []
+    var idx = str.startIndex
+    while idx < str.endIndex {
+        while idx < str.endIndex && str[idx].isWhitespace {
+            idx = str.index(after: idx)
+        }
+        if idx >= str.endIndex { break }
+        let start = idx
+        while idx < str.endIndex && !str[idx].isWhitespace {
+            idx = str.index(after: idx)
+        }
+        let range = start..<idx
+        let token = String(str[range])
+        if let rectObs = try? candidate.boundingBox(for: range) {
+            let wb = rectObs.boundingBox
+            let wMinX = max(0.0, Double(wb.minX))
+            let wMaxX = min(1.0, Double(wb.maxX))
+            let wMinY = max(0.0, 1.0 - Double(wb.maxY))
+            let wMaxY = min(1.0, max(wMinY, 1.0 - Double(wb.minY)))
+            if wMaxX > wMinX && wMaxY > wMinY {
+                words.append(InternalWord(text: token, minX: wMinX, maxX: wMaxX, minY: wMinY, maxY: wMaxY))
+            }
+        }
+    }
+    return words
+}
+
+func probeDominantLanguages(doc: PDFDocument, selectedIndices: [Int], config: Config) -> [String]? {
+    guard config.autoDetectLanguage && doc.pageCount >= 8 && selectedIndices.count >= 5 else {
+        return nil
+    }
+    let samplePositions = [
+        selectedIndices[min(selectedIndices.count - 1, max(0, Int(Double(selectedIndices.count) * 0.15)))],
+        selectedIndices[min(selectedIndices.count - 1, max(0, Int(Double(selectedIndices.count) * 0.45)))],
+        selectedIndices[min(selectedIndices.count - 1, max(0, Int(Double(selectedIndices.count) * 0.75)))],
+    ]
+    var uniqueSamples: [Int] = []
+    for p in samplePositions where !uniqueSamples.contains(p) {
+        uniqueSamples.append(p)
+    }
+
+    var latinCount = 0
+    var cjkCount = 0
+    var hasCJKRun3 = false
+
+    for idx in uniqueSamples {
+        autoreleasepool {
+            guard let page = doc.page(at: idx),
+                  let cgImg = renderPDFPage(page, dpi: 110.0, maxLongestSide: 1200.0) else { return }
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .fast
+            req.usesLanguageCorrection = false
+            req.usesCPUOnly = config.cpuOnly
+            if #available(macOS 13.0, *) {
+                req.automaticallyDetectsLanguage = true
+            }
+            req.recognitionLanguages = ["en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR"]
+            let handler = VNImageRequestHandler(cgImage: cgImg, orientation: .up, options: [:])
+            do {
+                try handler.perform([req])
+            } catch {
+                return
+            }
+            guard let obs = req.results else { return }
+            for o in obs {
+                guard let s = o.topCandidates(1).first?.string else { continue }
+                var curRun = 0
+                for scalar in s.unicodeScalars {
+                    let v = scalar.value
+                    if (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v) {
+                        latinCount += 1
+                        curRun = 0
+                    } else if (0x3040...0x30FF).contains(v) || (0x4E00...0x9FFF).contains(v) || (0x31F0...0x31FF).contains(v) {
+                        cjkCount += 1
+                        curRun += 1
+                        if curRun >= 3 { hasCJKRun3 = true }
+                    } else {
+                        curRun = 0
+                    }
+                }
+            }
+        }
+    }
+
+    let total = max(1, latinCount + cjkCount)
+    if latinCount >= 120 && (Double(cjkCount) / Double(total)) < 0.02 && !hasCJKRun3 {
+        return ["en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR"]
+    }
+    return nil
+}
+
+func recognizeWithDocumentRequestSync(_ cgImage: CGImage, config: Config, preferredLanguages: [String]? = nil) throws -> (text: String, lines: [InternalLine], blocks: [StreamBlockResult], isVertical: Bool, tableCount: Int) {
     // Classic VNRecognizeTextRequest (Revision 3, ANE/GPU) avoids macOS 26 Swift Vision
     // regressions where RecognizeDocumentsRequest/RecognizeTextRequest silently drop 30-45%
     // of lines or rotate dense scanned pages 180° upside down. Geometric table/multi-column/
     // formula/confidence routing runs downstream in detectComplexity().
-    let (text, lines, blocks, isVert) = try recognizeWithVNTextRequest(cgImage, config: config)
+    let (text, lines, blocks, isVert) = try recognizeWithVNTextRequest(cgImage, config: config, preferredLanguages: preferredLanguages)
     return (text, lines, blocks, isVert, 0)
 }
 
-func recognizeWithVNTextRequest(_ cgImage: CGImage, config: Config) throws -> (String, [InternalLine], [StreamBlockResult], Bool) {
+func recognizeWithVNTextRequest(_ cgImage: CGImage, config: Config, preferredLanguages: [String]? = nil) throws -> (String, [InternalLine], [StreamBlockResult], Bool) {
     var capturedLines: [InternalLine] = []
     var capturedError: Error? = nil
 
@@ -522,13 +684,15 @@ func recognizeWithVNTextRequest(_ cgImage: CGImage, config: Config) throws -> (S
             let box = obs.boundingBox
             let minY = max(0.0, 1.0 - Double(box.maxY))
             let maxY = max(minY, 1.0 - Double(box.minY))
+            let words = extractWordBoxes(from: top)
             capturedLines.append(InternalLine(
                 text: top.string,
                 confidence: top.confidence,
                 minX: Double(box.minX),
                 maxX: Double(box.maxX),
                 minY: minY,
-                maxY: maxY
+                maxY: maxY,
+                words: words
             ))
         }
     }
@@ -541,6 +705,8 @@ func recognizeWithVNTextRequest(_ cgImage: CGImage, config: Config) throws -> (S
     }
     if !config.autoDetectLanguage && !config.languages.isEmpty {
         request.recognitionLanguages = config.languages
+    } else if let preferred = preferredLanguages, !preferred.isEmpty {
+        request.recognitionLanguages = preferred
     } else {
         request.recognitionLanguages = ["zh-Hans", "zh-Hant", "ja-JP", "en-US", "ko-KR"]
     }
@@ -551,8 +717,9 @@ func recognizeWithVNTextRequest(_ cgImage: CGImage, config: Config) throws -> (S
         throw err
     }
 
-    let (orderedText, blocks, isVert) = buildBlocksAndReadingOrder(capturedLines)
-    return (orderedText, capturedLines, blocks, isVert)
+    let filteredLines = suppressIsolatedCJKOrnaments(capturedLines)
+    let (orderedText, blocks, isVert) = buildBlocksAndReadingOrder(filteredLines)
+    return (orderedText, filteredLines, blocks, isVert)
 }
 
 let mathSymbols: Set<Character> = Set("∑∫√≈≠≤≥±×÷∂∞αβγθλμσΔπ∈∉∀∃⇒⇔⊂⊆∪∩")
@@ -660,7 +827,18 @@ func toLineResults(_ lines: [InternalLine]) -> [LineResult] {
 
 func toStreamLineResults(_ lines: [InternalLine]) -> [StreamLineResult] {
     lines.map { item in
-        StreamLineResult(
+        let streamWords: [StreamWordResult]? = item.words.isEmpty ? nil : item.words.map { w in
+            StreamWordResult(
+                text: w.text,
+                bbox: [
+                    (w.minY * 10000).rounded() / 10.0,
+                    (w.minX * 10000).rounded() / 10.0,
+                    (w.maxY * 10000).rounded() / 10.0,
+                    (w.maxX * 10000).rounded() / 10.0,
+                ]
+            )
+        }
+        return StreamLineResult(
             text: item.text,
             confidence: item.confidence,
             bbox: [
@@ -669,7 +847,8 @@ func toStreamLineResults(_ lines: [InternalLine]) -> [StreamLineResult] {
                 (item.maxY * 10000).rounded() / 10.0,
                 (item.maxX * 10000).rounded() / 10.0,
             ],
-            is_vertical: isVerticalLine(item)
+            is_vertical: isVerticalLine(item),
+            words: streamWords
         )
     }
 }
@@ -798,6 +977,7 @@ func runPDFVisionPipeline(
         return Array(0..<total)
     }()
     guard !selectedIndices.isEmpty else { return [] }
+    let dominantLangs = probeDominantLanguages(doc: doc, selectedIndices: selectedIndices, config: config)
     let workerCount = selectedIndices.count <= 1 ? 1 : min(3, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
 
     if workerCount == 1 {
@@ -820,7 +1000,7 @@ func runPDFVisionPipeline(
                     }
                     return
                 }
-                let (text, lines, blocks, isVert, tables) = try recognizeWithDocumentRequestSync(cgImg, config: config)
+                let (text, lines, blocks, isVert, tables) = try recognizeWithDocumentRequestSync(cgImg, config: config, preferredLanguages: dominantLangs)
                 let (needsMLX, reason) = detectComplexity(text: text, lines: lines, tableCount: tables, isVertical: isVert)
                 let elapsed = (Date().timeIntervalSince(t0) * 1000).rounded() / 1000
                 let evt = StreamPageEvent(
@@ -892,7 +1072,7 @@ func runPDFVisionPipeline(
                         let rawLines: [InternalLine]
                         if let cgImg = job.cgImage {
                             let t0 = Date()
-                            let (text, lines, blocks, isVert, tables) = try recognizeWithDocumentRequestSync(cgImg, config: config)
+                            let (text, lines, blocks, isVert, tables) = try recognizeWithDocumentRequestSync(cgImg, config: config, preferredLanguages: dominantLangs)
                             let (needsMLX, reason) = detectComplexity(text: text, lines: lines, tableCount: tables, isVertical: isVert)
                             let elapsed = (Date().timeIntervalSince(t0) * 1000).rounded() / 1000
                             evt = StreamPageEvent(

@@ -430,6 +430,11 @@ final class LiteStatusBarController: NSObject {
         colorPicker.target = self
         menu.addItem(colorPicker)
 
+        let reflowItem = NSMenuItem(title: t("剪贴板去断行", "Reflow Clipboard"), action: #selector(triggerClipboardReflow), keyEquivalent: "")
+        reflowItem.showGlobalShortcut(hotKeyManager.binding(for: .clipboardReflow))
+        reflowItem.target = self
+        menu.addItem(reflowItem)
+
         menu.autoenablesItems = false
         let meetingItem = NSMenuItem(title: meetingRecorder.menuTitle(lang, withElapsed: true), action: #selector(triggerToggleMeetingRecording), keyEquivalent: "")
         meetingItem.showGlobalShortcut(hotKeyManager.binding(for: .meetingRecording))
@@ -483,6 +488,12 @@ final class LiteStatusBarController: NSObject {
     @objc private func triggerCapture() { hotKeyManager.runFromMenu(.screenshotOCR) { coordinator.startScreenshotOCR() } }
     @objc private func triggerScrollCapture() { hotKeyManager.runFromMenu(.scrollCapture) { onStartScrollCapture() } }
     @objc private func triggerColorPicker() { hotKeyManager.runFromMenu(.colorPicker) { onStartColorPicker() } }
+    @objc private func triggerClipboardReflow() {
+        hotKeyManager.runFromMenu(.clipboardReflow) {
+            let service = ClipboardPDFReflowService()
+            _ = service.reflowPasteboard(playSound: settings.playSound, lang: settings.appLanguage)
+        }
+    }
     @objc private func triggerToggleMeetingRecording() { hotKeyManager.runFromMenu(.meetingRecording) { meetingRecorder.toggleRecording(settings: settings) } }
     @objc private func triggerCopyLatestSource() {
         if let id = coordinator.latestItem?.id { coordinator.copyOriginal(id: id) }

@@ -8,6 +8,7 @@ struct StatusPopoverView: View {
     let subtitleManager: SubtitleManager
     let mlxManager: MLXServerManager
     let colorPickerService: ScreenColorPickerService
+    let clipboardReflowService: ClipboardPDFReflowService
     let meetingRecorder: MeetingRecorderService
     @Bindable var settings: AppSettings
     let updateChecker: ModelUpdateChecker
@@ -36,6 +37,7 @@ struct StatusPopoverView: View {
         subtitleManager: SubtitleManager,
         mlxManager: MLXServerManager,
         colorPickerService: ScreenColorPickerService,
+        clipboardReflowService: ClipboardPDFReflowService = ClipboardPDFReflowService(),
         meetingRecorder: MeetingRecorderService = MeetingRecorderService(),
         settings: AppSettings,
         updateChecker: ModelUpdateChecker,
@@ -63,6 +65,7 @@ struct StatusPopoverView: View {
         self.subtitleManager = subtitleManager
         self.mlxManager = mlxManager
         self.colorPickerService = colorPickerService
+        self.clipboardReflowService = clipboardReflowService
         self.meetingRecorder = meetingRecorder
         self.settings = settings
         self.updateChecker = updateChecker
@@ -341,6 +344,17 @@ struct StatusPopoverView: View {
             ) {
                 closePopoverImmediately()
                 onStartColorPicker()
+            }
+        case .clipboardReflow:
+            ClipboardReflowPopoverWidget(
+                span: span,
+                hotKeyLabel: settings.clipboardReflowHotKey.displayLabel,
+                service: clipboardReflowService,
+                parallaxStore: uiState.parallaxStore,
+                isEditMode: isEditMode,
+                lang: lang
+            ) {
+                _ = clipboardReflowService.reflowPasteboard(playSound: settings.playSound, lang: lang)
             }
         case .meetingRecorder:
             MeetingRecorderPopoverWidget(

@@ -184,6 +184,7 @@ public final class LiteInteractionState {
     let parallaxStore = ParallaxHoverStore()
     let hotKeyRecorder = HotKeyRecorderState()
     let colorHotKeyRecorder = HotKeyRecorderState()
+    let clipboardReflowHotKeyRecorder = HotKeyRecorderState()
     let scrollHotKeyRecorder = HotKeyRecorderState()
     let meetingHotKeyRecorder = HotKeyRecorderState()
     let popoverStudio = PopoverStudioState()

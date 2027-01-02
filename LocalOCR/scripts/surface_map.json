@@ -140,6 +140,26 @@
    }
   },
   {
+   "id": "clipboardReflow",
+   "name": "剪贴板去断行",
+   "claims": [
+    "hotkey.clipboardReflow",
+    "widget.clipboardReflow"
+   ],
+   "on": {
+    "menu": "triggerClipboardReflow",
+    "status": "triggerClipboardReflow",
+    "popover": "clipboardReflow",
+    "hotkey": "clipboardReflow",
+    "search": "剪贴板去断行",
+    "onboarding": "不适用：仅读写剪贴板文本，无需额外权限",
+    "readme": "去断行|断行",
+    "qa": "去断行|断行",
+    "lite_menu": "menuClipboardReflow",
+    "lite_status": "triggerClipboardReflow"
+   }
+  },
+  {
    "id": "mediaConvert",
    "name": "格式转换",
    "claims": [

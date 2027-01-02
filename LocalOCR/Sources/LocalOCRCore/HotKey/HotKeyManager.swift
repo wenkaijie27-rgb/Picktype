@@ -8,6 +8,7 @@ public enum HotKeyAction: UInt32, CaseIterable, Identifiable, Hashable, Sendable
     case colorPicker = 2
     case scrollCapture = 3
     case meetingRecording = 4
+    case clipboardReflow = 5
 
     public var id: UInt32 { rawValue }
 
@@ -17,6 +18,7 @@ public enum HotKeyAction: UInt32, CaseIterable, Identifiable, Hashable, Sendable
         case .colorPicker: L10n.t("屏幕取色", "Color picker", lang)
         case .scrollCapture: L10n.t("滚动长截屏", "Scrolling capture", lang)
         case .meetingRecording: L10n.t("会议录制", "Meeting recording", lang)
+        case .clipboardReflow: L10n.t("剪贴板去断行", "Reflow clipboard", lang)
         }
     }
 }

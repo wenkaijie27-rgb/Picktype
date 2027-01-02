@@ -68,6 +68,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
     case captureHero
     case scrollCapture
     case colorPicker
+    case clipboardReflow
     case meetingRecorder
     case mediaConverter
     case batchEntry
@@ -86,6 +87,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
         case .captureHero: "text.viewfinder"
         case .scrollCapture: "rectangle.expand.vertical"
         case .colorPicker: "eyedropper.halffull"
+        case .clipboardReflow: "text.alignleft"
         case .meetingRecorder: "waveform.badge.mic"
         case .mediaConverter: "arrow.triangle.2.circlepath"
         case .batchEntry: "doc.badge.plus"
@@ -101,7 +103,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
 
     public var isLiteSupported: Bool {
         switch self {
-        case .captureHero, .scrollCapture, .colorPicker, .meetingRecorder, .mediaConverter, .translationControls, .statusBanner, .latestResult, .recentHistory:
+        case .captureHero, .scrollCapture, .colorPicker, .clipboardReflow, .meetingRecorder, .mediaConverter, .translationControls, .statusBanner, .latestResult, .recentHistory:
             return true
         case .batchEntry, .subtitleEntry, .dropZone, .mlxStatusBar:
             return false
@@ -110,7 +112,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
 
     public var supportedSizes: [PopoverWidgetSize] {
         switch self {
-        case .captureHero, .scrollCapture, .colorPicker, .meetingRecorder:
+        case .captureHero, .scrollCapture, .colorPicker, .clipboardReflow, .meetingRecorder:
             return [.compact, .medium, .large]
         case .batchEntry, .subtitleEntry, .mediaConverter:
             return [.compact, .medium]
@@ -123,7 +125,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
 
     public var defaultSize: PopoverWidgetSize {
         switch self {
-        case .scrollCapture, .colorPicker, .meetingRecorder:
+        case .scrollCapture, .colorPicker, .clipboardReflow, .meetingRecorder:
             return .compact
         case .captureHero, .batchEntry, .subtitleEntry, .mediaConverter, .translationControls, .statusBanner, .latestResult, .dropZone, .recentHistory, .mlxStatusBar:
             return .medium
@@ -132,7 +134,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
 
     public var isActionTile: Bool {
         switch self {
-        case .captureHero, .scrollCapture, .colorPicker, .meetingRecorder, .mediaConverter, .batchEntry, .subtitleEntry:
+        case .captureHero, .scrollCapture, .colorPicker, .clipboardReflow, .meetingRecorder, .mediaConverter, .batchEntry, .subtitleEntry:
             return true
         case .translationControls, .statusBanner, .latestResult, .dropZone, .recentHistory, .mlxStatusBar:
             return false
@@ -145,7 +147,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
 
     public var minSpan: PopoverWidgetSpan {
         switch self {
-        case .captureHero, .scrollCapture, .colorPicker, .meetingRecorder, .mediaConverter, .batchEntry, .subtitleEntry:
+        case .captureHero, .scrollCapture, .colorPicker, .clipboardReflow, .meetingRecorder, .mediaConverter, .batchEntry, .subtitleEntry:
             return PopoverWidgetSpan(cols: 1, rows: 1)
         case .mlxStatusBar:
             return PopoverWidgetSpan(cols: 2, rows: 1)
@@ -158,7 +160,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
 
     public var maxSpan: PopoverWidgetSpan {
         switch self {
-        case .captureHero, .scrollCapture, .colorPicker, .meetingRecorder, .mediaConverter, .batchEntry, .subtitleEntry:
+        case .captureHero, .scrollCapture, .colorPicker, .clipboardReflow, .meetingRecorder, .mediaConverter, .batchEntry, .subtitleEntry:
             return PopoverWidgetSpan(cols: 3, rows: 2)
         case .translationControls:
             return PopoverWidgetSpan(cols: 6, rows: 2)
@@ -177,7 +179,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
         switch self {
         case .captureHero:
             return PopoverWidgetSpan(cols: 2, rows: 1)
-        case .scrollCapture, .colorPicker, .meetingRecorder:
+        case .scrollCapture, .colorPicker, .clipboardReflow, .meetingRecorder:
             return PopoverWidgetSpan(cols: 1, rows: 1)
         case .batchEntry, .subtitleEntry, .mediaConverter:
             return PopoverWidgetSpan(cols: 2, rows: 1)
@@ -203,6 +205,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
         case .captureHero: L10n.t("截屏", "OCR", lang)
         case .scrollCapture: L10n.t("长截屏", "Scroll", lang)
         case .colorPicker: L10n.t("取色", "Color", lang)
+        case .clipboardReflow: L10n.t("去断行", "Reflow", lang)
         case .meetingRecorder: L10n.t("会议", "Meet", lang)
         case .mediaConverter: L10n.t("转换", "Convert", lang)
         case .batchEntry: L10n.t("批量", "Batch", lang)
@@ -221,6 +224,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
         case .captureHero: L10n.t("截屏识别", "Screenshot OCR", lang)
         case .scrollCapture: L10n.t("长截屏拼接", "Scroll Capture", lang)
         case .colorPicker: L10n.t("屏幕取色器", "Color Picker", lang)
+        case .clipboardReflow: L10n.t("剪贴板去断行", "Reflow Clipboard", lang)
         case .meetingRecorder: L10n.t("会议录音/录屏", "Meeting Recorder", lang)
         case .mediaConverter: L10n.t("格式转换", "Format Converter", lang)
         case .batchEntry: L10n.t("批量 OCR / 漫画翻译", "Batch OCR & Manga PDF", lang)
@@ -239,6 +243,7 @@ public enum PopoverWidgetID: String, CaseIterable, Codable, Identifiable, Hashab
         case .captureHero: L10n.t("可以从小方块拉成大卡片", "Resizes from a small tile to a large card", lang)
         case .scrollCapture: L10n.t("边滚动边拼接，可裁剪、导出和识别", "Stitch while scrolling; crop, export and recognise", lang)
         case .colorPicker: L10n.t("放大镜取色，自动复制，保留最近的颜色", "Loupe picker; copies the value and keeps recent colors", lang)
+        case .clipboardReflow: L10n.t("合并 PDF 断行并接回连字符", "Merge PDF breaks and rejoin hyphens", lang)
         case .meetingRecorder: L10n.t("录下会议声音和画面，不给会议软件装插件", "Records meeting audio and screen; no plug-ins in meeting apps", lang)
         case .mediaConverter: L10n.t("批量转码音视频，或互转文档格式", "Batch convert media or document formats", lang)
         case .batchEntry: L10n.t("选择 PDF、漫画或文件夹", "Pick PDFs, manga or folders", lang)

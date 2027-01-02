@@ -167,6 +167,209 @@ public enum DocumentMarkdownPipeline {
         return polished.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    public struct HeadingEntry: Equatable, Sendable {
+        public let id: Int
+        public let lineIndex: Int
+        public let level: Int
+        public let text: String
+
+        public init(id: Int, lineIndex: Int, level: Int, text: String) {
+            self.id = id
+            self.lineIndex = lineIndex
+            self.level = level
+            self.text = text
+        }
+    }
+
+    public struct TOCDecision: Equatable, Sendable {
+        public let id: Int
+        public let action: String // "keep" | "merge_with_next" | "drop"
+        public let level: Int
+        public let title: String
+
+        public init(id: Int, action: String, level: Int, title: String) {
+            self.id = id
+            self.action = action
+            self.level = level
+            self.title = title
+        }
+    }
+
+    /// Extracts ATX Markdown headings (`#`..`###`) outside fenced code blocks for 1-pass TOC review.
+    public static func extractMarkdownHeadings(_ markdown: String) -> [HeadingEntry] {
+        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var inCode = false
+        var out: [HeadingEntry] = []
+        for (idx, raw) in lines.enumerated() {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCode.toggle()
+                continue
+            }
+            if inCode { continue }
+            var level = 0
+            for ch in trimmed {
+                if ch == "#" { level += 1 } else { break }
+            }
+            if (1...3).contains(level),
+               trimmed.count > level,
+               trimmed[trimmed.index(trimmed.startIndex, offsetBy: level)] == " " {
+                let text = trimmed.dropFirst(level + 1).trimmingCharacters(in: .whitespaces)
+                if !text.isEmpty {
+                    out.append(HeadingEntry(id: out.count, lineIndex: idx, level: level, text: text))
+                }
+            }
+        }
+        return out
+    }
+
+    /// Applies verified keep/merge_with_next/drop heading decisions without altering any body prose.
+    public static func applyReviewedTOC(
+        to markdown: String,
+        headings: [HeadingEntry],
+        decisions: [TOCDecision]
+    ) -> String {
+        guard !headings.isEmpty, !decisions.isEmpty else { return markdown }
+        var byID: [Int: TOCDecision] = [:]
+        for d in decisions { byID[d.id] = d }
+        var lines = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var keptCount = 0
+        var dropLineIndices = Set<Int>()
+        var replacements: [Int: String] = [:]
+
+        var i = 0
+        while i < headings.count {
+            let cur = headings[i]
+            guard let dec = byID[cur.id] else {
+                keptCount += 1
+                i += 1
+                continue
+            }
+            let act = dec.action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lvl = max(1, min(3, dec.level))
+            let hashes = String(repeating: "#", count: lvl)
+            let cleanedTitle = dec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if act == "drop" {
+                dropLineIndices.insert(cur.lineIndex)
+                i += 1
+                continue
+            }
+            if act == "merge_with_next", i + 1 < headings.count {
+                let nxt = headings[i + 1]
+                let mergedTitle = (!cleanedTitle.isEmpty && cleanedTitle != cur.text)
+                    ? cleanedTitle
+                    : PDFDocumentInspector.mergeHeadingTexts(cur.text, nxt.text)
+                replacements[cur.lineIndex] = "\(hashes) \(mergedTitle)"
+                dropLineIndices.insert(nxt.lineIndex)
+                keptCount += 1
+                i += 2
+                continue
+            }
+            replacements[cur.lineIndex] = "\(hashes) \(cleanedTitle.isEmpty ? cur.text : cleanedTitle)"
+            keptCount += 1
+            i += 1
+        }
+
+        // Guard against catastrophic over-dropping on substantial TOCs
+        if headings.count >= 5 && keptCount < max(1, Int(Double(headings.count) * 0.2)) {
+            return markdown
+        }
+
+        for (idx, repl) in replacements where lines.indices.contains(idx) {
+            lines[idx] = repl
+        }
+        if !dropLineIndices.isEmpty {
+            lines = lines.enumerated().compactMap { dropLineIndices.contains($0.offset) ? nil : $0.element }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Calls Picktype's `/api/review_toc` endpoint backed by a general local MLX LLM (or BYOK).
+    public static func callLocalMLXReviewTOC(
+        baseURL: URL,
+        modelID: String,
+        headings: [HeadingEntry]
+    ) async throws -> [TOCDecision] {
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/review_toc"))
+        BackendAuth.authorize(&request)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let entriesPayload: [[String: Any]] = headings.prefix(180).map {
+            ["id": $0.id, "level": $0.level, "text": $0.text]
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "entries": entriesPayload,
+            "model_id": modelID,
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let used = obj["used_llm"] as? Bool, used,
+              let cleaned = obj["entries"] as? [[String: Any]] else {
+            return []
+        }
+        var decisions: [TOCDecision] = []
+        var keptIDs = Set<Int>()
+        for row in cleaned {
+            guard let id = row["id"] as? Int else { continue }
+            let lvl = (row["level"] as? Int) ?? 1
+            let title = (row["title"] as? String) ?? (row["text"] as? String) ?? ""
+            keptIDs.insert(id)
+            decisions.append(TOCDecision(id: id, action: "keep", level: lvl, title: title))
+        }
+        for h in headings.prefix(180) where !keptIDs.contains(h.id) {
+            decisions.append(TOCDecision(id: h.id, action: "drop", level: h.level, title: h.text))
+        }
+        return decisions
+    }
+
+    /// Calls a BYOK OpenAI-compatible `/chat/completions` endpoint for 1-pass JSON TOC review.
+    public static func callBYOKReviewTOC(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        headings: [HeadingEntry]
+    ) async throws -> [TOCDecision] {
+        let sysPrompt = """
+        You are a book table-of-contents editor. Clean OCR heading candidates without inventing chapters.
+        Return ONLY a JSON array of objects: {"id": <int>, "action": "keep"|"merge_with_next"|"drop", "level": 1|2, "title": "<cleaned title>"}.
+        """
+        let compact = headings.prefix(180).map { h in
+            ["id": h.id, "level": h.level, "text": h.text] as [String: Any]
+        }
+        let jsonData = try JSONSerialization.data(withJSONObject: compact)
+        let userContent = "Candidate headings:\n" + (String(data: jsonData, encoding: .utf8) ?? "[]")
+        let raw = try await callBYOKChatCompletion(
+            baseURL: baseURL,
+            model: model,
+            apiKey: apiKey,
+            systemPrompt: sysPrompt,
+            userContent: userContent
+        )
+        guard let start = raw.firstIndex(of: "["), let end = raw.lastIndex(of: "]"), end > start else {
+            return []
+        }
+        let slice = String(raw[start...end])
+        guard let d = slice.data(using: .utf8),
+              let arr = try JSONSerialization.jsonObject(with: d) as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { row in
+            guard let id = row["id"] as? Int else { return nil }
+            let action = (row["action"] as? String) ?? "keep"
+            let lvl = (row["level"] as? Int) ?? 1
+            let title = (row["title"] as? String) ?? ""
+            return TOCDecision(id: id, action: action, level: lvl, title: title)
+        }
+    }
+
     public static func polishSystemPrompt(_ lang: AppLanguage) -> String {
         L10n.t(
             "你是专业的文档排版精修助手。请仅修复原文因 PDF 抽取或 OCR 产生的错误断行、多余空格、错乱标题层级和损坏的 Markdown 表格结构；保持原意与所有专有名词不变，绝不删减内容，绝不改动代码块（```），直接返回精修后的 Markdown 正文，不要添加任何解释。",

@@ -499,13 +499,32 @@
   },
   {
    "description": {
-    "en": "Very small general model that runs on 8 GB: fixes homophone and name mistakes in subtitles, and does simple translation.",
-    "zh": "很小的通用模型，8 GB 内存也能跑，适合校对字幕里的同音错字和人名，也能做简单翻译。"
+    "en": "Ultra-light general model (~400 MB) for 8 GB Macs: fast subtitle proofreading, table-of-contents cleanup, and simple line-break checks.",
+    "zh": "超轻量通用模型（约 400 MB），8 GB 内存轻松运行，适合字幕快速纠错、目录清洗和断行检查。"
+   },
+   "id": "mlx-community/Qwen3-0.6B-4bit",
+   "name": {
+    "en": "Qwen3-0.6B-4bit (Ultra-Light TOC & Proofread)",
+    "zh": "Qwen3-0.6B-4bit （超轻目录审校和纠错）"
+   },
+   "parameters": "0.6B · 4-bit",
+   "recommendedMemoryGB": 8,
+   "role": "translate.local",
+   "size": "~0.4 GB",
+   "tier": {
+    "en": "Ultra-Light 0.6B",
+    "zh": "超轻校对 0.6B"
+   }
+  },
+  {
+   "description": {
+    "en": "Very small general model that runs on 8 GB: fixes homophone and name mistakes in subtitles, cleans book TOCs and layouts, and does simple translation.",
+    "zh": "很小的通用模型，8 GB 内存也能跑，适合校对字幕错字人名、书籍目录审校和排版精校，也能做简单翻译。"
    },
    "id": "mlx-community/Qwen3-1.7B-4bit",
    "name": {
-    "en": "Qwen3-1.7B-4bit (Fast Proofread & Compact LLM)",
-    "zh": "Qwen3-1.7B-4bit （快速字幕校对和轻量翻译）"
+    "en": "Qwen3-1.7B-4bit (Fast Proofread & TOC Review)",
+    "zh": "Qwen3-1.7B-4bit （快速字幕校对和目录审校）"
    },
    "parameters": "1.7B · 4-bit",
    "recommendedMemoryGB": 8,

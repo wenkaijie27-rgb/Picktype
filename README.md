@@ -18,7 +18,7 @@
 
 ---
 
-## 下载与版本对比（`v2.8.0`）
+## 下载与版本对比（`v2.9.0`）
 
 前往 [**Releases 页面**](https://github.com/wenkaijie27-rgb/Picktype/releases/latest) 获取最新安装包及 `.sha256` 校验文件：
 
@@ -26,7 +26,7 @@
 | :--- | :---: | :---: |
 | **处理器架构** | Apple Silicon (`arm64`) | Intel (`x86_64`) |
 | **最低系统版本** | macOS 26+ | macOS 26+ |
-| **安装包** | `Picktype-AppleSilicon-v2.8.0-arm64.dmg/.zip` | `Picktype-Lite-v2.8.0-Intel-macOS26.dmg/.zip` |
+| **安装包** | `Picktype-AppleSilicon-v2.9.0-arm64.dmg/.zip` | `Picktype-Lite-v2.9.0-Intel-macOS26.dmg/.zip` |
 | **T=0 冻屏截屏识别 & 即时翻译** | ✅ Apple Vision + MLX 精识别 + Google / Microsoft / Apple 离线 / BYOK | ✅ Apple Vision + Google / Microsoft / Apple 离线 / BYOK |
 | **滚动长截屏 & 屏幕取色** | ✅ 多尺度防重影拼接、回滚续接、裁切导出、像素放大镜 | ✅ 100% 对等 |
 | **会议录制（`⌥⇧R`）** | ✅ ScreenCaptureKit 系统音 + 麦克风（无插件注入）+ 纪要导出 | ✅ 纯录制工作台 100% 对等 |
@@ -100,6 +100,17 @@ flowchart LR
         Engine --> OutB["主题自适应 EPUB 3 · 书签 PDF\n定制 Word · 多轨音视频"]
     end
 ```
+
+---
+
+## `v2.9.0` 核心升级：Acrobat 级全宽选区与统一字号、工业级 EPUB/PDF 目录、CoreML 断行分类与剪贴板去断行
+
+- **Acrobat 级双层 PDF 选区与字号统一**
+  - [swift/vision_ocr.swift](swift/vision_ocr.swift) 提取 `VNRecognizedText.boundingBox(for:)` 词级坐标，并增加文档级主语种采样与拉丁主导页孤立装饰符汉字抑制（彻底消除 `可心`/`向心` 幻觉）；[searchable_pdf_builder.py](searchable_pdf_builder.py) 修复英文弯引号/破折号误判 `Heiti` 缺陷，采用零字节 WinAnsi `/PtHelv` 字体、页级统一字号 `sy`、ISO 32000-1 四旋转 `CropBox` 精确坐标与 `Tc → Tw → Tz` 安全补偿（实测 `Odyssey` p.15 选区中位覆盖 **`99.6%`**，`9.50pt` 单一字号覆盖 `99.5%` 字符，体积 `0.9834×`）。
+- **工业级 EPUB / PDF 目录引擎（Full & Lite 对齐）**
+  - 新增 [toc_engine.py](toc_engine.py) 并同步至 [PDFDocumentInspector.swift](LocalOCR/Sources/LocalOCRCore/Tools/PDFDocumentInspector.swift)：清理 VLM LaTeX 上标（`Paradigms(^{*})`）、严格门控小写句尾与轻微抖动正文（`my priority:`）、自动合并跨行章节号与标题（`8` + `A Company in Trouble` → `8. A Company in Trouble`）、自动解析印刷 `Contents`/`目录` 页并通过中位数偏移锚定到真实 PDF 页；修复照片图版漏检阻断杂志标题泄露；同步支持写入 PDF 书签（`doc.set_toc`）与可选 `Qwen3-0.6B/1.7B` / BYOK 单次 JSON 目录审校（`/api/review_toc`）。
+- **零幻觉断行分类 + 自研 `24 KB` CoreML 模型 + 剪贴板 PDF 去断行（`⌥⇧J`，Full & Lite 共享）**
+  - 新增 [text_reflow.py](text_reflow.py)（接入批量 `.md`/`.txt`/`.docx` 导出，自然段落并精准接回连字符，保留 `thirty-eight`/`full-year` 真复合词）与 `/api/classify_line_breaks`；原生 `CreateML` 训练 `LineBreakReflowClassifier.mlmodelc`（5,600 条样本、**`24 KB`**、验证准确率 **`97.86%`**）；新增 Full & Lite 共享 **剪贴板去断行** 工具（全局快捷键 `⌥⇧J`、控制中心小组件、顶部菜单与状态栏右键菜单、设置录制与备份撤销全支持）。
 
 ---
 

@@ -24,7 +24,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
 
 enum SettingsSearch {
     static let index: [SettingsSearchEntry] = [
-        .init(.general, "语言与快捷键", "Language & shortcuts", ["界面语言", "language", "快捷键", "shortcut", "hotkey", "截屏识别", "capture", "取色", "长截屏", "会议录制", "录音", "meeting", "recording", "microphone", "mic", "麦克风", "audio", "音频", "permission", "权限", "screen recording", "录屏", "屏幕录制", "红点", "red dot", "状态栏", "提示音", "sound", "引导", "onboarding", "运行环境"]),
+        .init(.general, "语言与快捷键", "Language & shortcuts", ["界面语言", "language", "快捷键", "shortcut", "hotkey", "截屏识别", "capture", "取色", "长截屏", "剪贴板去断行", "去断行", "断行", "reflow", "clipboard", "会议录制", "录音", "meeting", "recording", "microphone", "mic", "麦克风", "audio", "音频", "permission", "权限", "screen recording", "录屏", "屏幕录制", "红点", "red dot", "状态栏", "提示音", "sound", "引导", "onboarding", "运行环境"]),
         .init(.general, "取色与长截屏", "Color picker & scrolling capture", ["色号", "HEX", "RGB", "color", "阴影", "shadow", "长截屏", "scroll", "保存位置", "PNG", "PDF", "Markdown"]),
         .init(.general, "这台 Mac", "This Mac", ["芯片", "内存", "chip", "memory", "硬件", "hardware", "组件", "Whisper", "FFmpeg", "microphone", "mic", "麦克风", "audio", "音频", "permission", "权限", "screen recording", "录屏", "屏幕录制"]),
         .init(.general, "运行环境目录", "Runtime Folders", ["目录", "folder", "venv", "python", "whisper-cli", "runtime", "path"]),

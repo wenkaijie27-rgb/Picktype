@@ -261,6 +261,7 @@ public final class AppConfigurationUndoManager {
         case "colorPickerHotKey": (.general, zh: "修改取色快捷键", en: "Change color picker shortcut")
         case "scrollCaptureHotKey": (.general, zh: "修改长截屏快捷键", en: "Change scrolling capture shortcut")
         case "meetingRecordingHotKey": (.general, zh: "修改会议录制快捷键", en: "Change meeting recording shortcut")
+        case "clipboardReflowHotKey": (.general, zh: "修改剪贴板去断行快捷键", en: "Change reflow shortcut")
         case "showRecordingDot": (.general, zh: "切换录音红点", en: "Toggle recording dot")
         case "playSound": (.general, zh: "切换提示音", en: "Toggle feedback sounds")
         case "colorCopyFormat": (.general, zh: "修改色号格式", en: "Change color format")

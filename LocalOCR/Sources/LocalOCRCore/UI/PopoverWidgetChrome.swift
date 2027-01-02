@@ -1049,6 +1049,140 @@ public struct ColorPickerPopoverWidget: View {
     }
 }
 
+public struct ClipboardReflowPopoverWidget: View {
+    public let span: PopoverWidgetSpan
+    public let hotKeyLabel: String
+    public let service: ClipboardPDFReflowService
+    public let parallaxStore: ParallaxHoverStore
+    public let isEditMode: Bool
+    public let lang: AppLanguage
+    public let onReflow: () -> Void
+
+    public init(
+        span: PopoverWidgetSpan,
+        hotKeyLabel: String,
+        service: ClipboardPDFReflowService,
+        parallaxStore: ParallaxHoverStore,
+        isEditMode: Bool,
+        lang: AppLanguage,
+        onReflow: @escaping () -> Void
+    ) {
+        self.span = span
+        self.hotKeyLabel = hotKeyLabel
+        self.service = service
+        self.parallaxStore = parallaxStore
+        self.isEditMode = isEditMode
+        self.lang = lang
+        self.onReflow = onReflow
+    }
+
+    private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
+
+    public var body: some View {
+        let subtitle: String = service.lastMergedCount > 0
+            ? t("上次合并 \(service.lastMergedCount) 处", "Last merged \(service.lastMergedCount)")
+            : t("合并断行与连字符", "Merge breaks & hyphens")
+
+        if span.cols >= 2 && span.rows >= 2 {
+            AppleTVParallaxButton(
+                id: "tile-reflow-expanded",
+                store: parallaxStore,
+                cornerRadius: 14,
+                accentGlow: .accentColor,
+                isEnabled: !isEditMode,
+                action: onReflow
+            ) { parallax, _ in
+                HStack(spacing: DS.Space.s) {
+                    Image(systemName: "text.alignleft")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .offset(x: parallax.width * 0.75, y: parallax.height * 0.75)
+                    VStack(alignment: .leading, spacing: DS.Space.xs) {
+                        Text(t("剪贴板去断行", "Reflow Clipboard"))
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: DS.Space.xs)
+                    Text(hotKeyLabel)
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .padding(.horizontal, DS.Space.xs)
+                        .padding(.vertical, DS.Space.xs)
+                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous))
+                }
+                .padding(.horizontal, DS.Space.m)
+                .padding(.vertical, DS.Space.s)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .tileCardSurface()
+            }
+            .help("\(t("剪贴板去断行", "Reflow Clipboard")) (\(hotKeyLabel))")
+        } else if span.cols == 1 {
+            AppleTVParallaxButton(
+                id: "tile-reflow-compact",
+                store: parallaxStore,
+                cornerRadius: 14,
+                accentGlow: .accentColor,
+                isEnabled: !isEditMode,
+                action: onReflow
+            ) { parallax, _ in
+                VStack(spacing: 4) {
+                    Image(systemName: "text.alignleft")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 24, height: 24)
+                        .offset(x: parallax.width * 0.85, y: parallax.height * 0.85)
+                    Text(PopoverWidgetID.clipboardReflow.compactTileTitle(lang))
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    if span.rows >= 2 {
+                        Text(hotKeyLabel)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .tileCardSurface()
+            }
+            .help("\(t("剪贴板去断行", "Reflow Clipboard")) (\(hotKeyLabel))")
+        } else {
+            AppleTVParallaxButton(
+                id: "tile-reflow-pill",
+                store: parallaxStore,
+                cornerRadius: 14,
+                accentGlow: .accentColor,
+                isEnabled: !isEditMode,
+                action: onReflow
+            ) { parallax, _ in
+                HStack(spacing: 8) {
+                    Image(systemName: "text.alignleft")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .offset(x: parallax.width * 0.85, y: parallax.height * 0.85)
+                    Text(t("去断行", "Reflow"))
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(hotKeyLabel)
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .tileCardSurface()
+            }
+            .help("\(t("剪贴板去断行", "Reflow Clipboard")) (\(hotKeyLabel))")
+        }
+    }
+}
+
 public struct ScrollCapturePopoverWidget: View {
     public let span: PopoverWidgetSpan
     public let hotKeyLabel: String

@@ -19,11 +19,14 @@ LocalOCR/.swiftpm/
 # Downloaded AI models & caches (auto-downloaded into ./models/ on demand; anchored to root so LocalOCRCore/Models/ is NOT ignored on case-insensitive APFS!)
 /models/
 *.mlmodelc/
+!LocalOCR/Resources/ml/
+!LocalOCR/Resources/ml/**
 *.mlpackage/
 *.onnx
 *.safetensors
 *.gguf
 *.bin
+!LocalOCR/Resources/ml/**/*.bin
 
 # Local databases, logs & runtime artifacts
 *.sqlite

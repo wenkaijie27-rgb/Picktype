@@ -370,6 +370,11 @@ private struct LocalOCRMenuCommands: Commands {
             }
             .keyboardShortcut(shortcut(.colorPicker))
 
+            Button(t("剪贴板去断行", "Reflow Clipboard")) {
+                lifecycle.hotKeyManager.runFromMenu(.clipboardReflow) { lifecycle.triggerClipboardReflow() }
+            }
+            .keyboardShortcut(shortcut(.clipboardReflow))
+
             Button(lifecycle.meetingRecorder.menuTitle(lang)) {
                 lifecycle.hotKeyManager.runFromMenu(.meetingRecording) { lifecycle.toggleMeetingRecording() }
             }
