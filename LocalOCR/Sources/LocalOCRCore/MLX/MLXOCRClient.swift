@@ -61,7 +61,9 @@ public struct MLXOCRClient: Sendable {
         vlmModel: String = AppSettings.defaultVLMModel,
         layoutModel: String? = AppSettings.defaultLayoutModel,
         termHints: [String] = [],
-        skipHeadersFooters: Bool = false
+        skipHeadersFooters: Bool = false,
+        mediaDir: URL? = nil,
+        pages: [Int]? = nil
     ) async throws -> MLXOCRResult {
         let hintsParam = termHints.prefix(40).joined(separator: "\n")
         let effectiveLayout = layoutModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -85,6 +87,15 @@ public struct MLXOCRClient: Sendable {
             }
             if !hintsParam.isEmpty {
                 components.queryItems?.append(URLQueryItem(name: "hints", value: hintsParam))
+            }
+            if let mediaDir {
+                components.queryItems?.append(URLQueryItem(name: "media_dir", value: mediaDir.path))
+            }
+            if let pages, !pages.isEmpty {
+                let pageList = Array(Set(pages.filter { $0 >= 1 })).sorted().map(String.init).joined(separator: ",")
+                if !pageList.isEmpty {
+                    components.queryItems?.append(URLQueryItem(name: "pages", value: pageList))
+                }
             }
             var req = URLRequest(url: components.url!)
             BackendAuth.authorize(&req)

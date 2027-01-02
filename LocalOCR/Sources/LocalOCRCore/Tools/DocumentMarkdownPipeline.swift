@@ -53,6 +53,7 @@ public enum MarkdownBlockKind: String, Equatable, Sendable {
     case blank
     case heading
     case mediaOrTable
+    case figure
     case prose
 }
 
@@ -60,19 +61,26 @@ public struct MarkdownBlock: Equatable, Sendable {
     public let kind: MarkdownBlockKind
     public let text: String
     public let headingPrefix: String
+    public let imageTarget: String
 
-    public init(kind: MarkdownBlockKind, text: String, headingPrefix: String = "") {
+    public init(kind: MarkdownBlockKind, text: String, headingPrefix: String = "", imageTarget: String = "") {
         self.kind = kind
         self.text = text
         self.headingPrefix = headingPrefix
+        self.imageTarget = imageTarget
     }
 
     public var isTranslatable: Bool {
-        kind == .heading || kind == .prose
+        kind == .heading
+            || kind == .prose
+            || (kind == .figure && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     public var renderedOriginal: String {
-        headingPrefix + text
+        if kind == .figure {
+            return "![\(text)](\(imageTarget))"
+        }
+        return headingPrefix + text
     }
 }
 
@@ -170,7 +178,8 @@ public enum DocumentMarkdownPipeline {
     public static let scannedPDFThresholdCharsPerPage: Double = 45.0
 
     /// Splits Markdown into structured blocks keeping fenced code blocks and horizontal rules intact.
-    public static func splitTranslatableBlocks(_ markdown: String) -> [MarkdownBlock] {
+    public static func splitTranslatableBlocks(_ markdown: String, translateFigureCaptions: Bool = false) -> [MarkdownBlock] {
+        let figureRegex = try? NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)]+)\)$"#)
         let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var blocks: [MarkdownBlock] = []
@@ -220,9 +229,19 @@ public enum DocumentMarkdownPipeline {
                 continue
             }
 
-            if trimmed.range(of: #"^!\[[^\]]*\]\([^)]+\)$"#, options: .regularExpression) != nil {
+            if let regex = figureRegex,
+               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+               match.numberOfRanges >= 3,
+               let altRange = Range(match.range(at: 1), in: trimmed),
+               let targetRange = Range(match.range(at: 2), in: trimmed) {
                 flushProse()
-                blocks.append(MarkdownBlock(kind: .mediaOrTable, text: line))
+                let alt = String(trimmed[altRange])
+                let target = String(trimmed[targetRange])
+                if translateFigureCaptions && !alt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    blocks.append(MarkdownBlock(kind: .figure, text: alt, imageTarget: target))
+                } else {
+                    blocks.append(MarkdownBlock(kind: .mediaOrTable, text: line))
+                }
                 continue
             }
 
@@ -324,6 +343,12 @@ public enum DocumentMarkdownPipeline {
                 if block.kind == .heading {
                     let cleanTr = rawTr.replacingOccurrences(of: "\n", with: " ")
                     output.append(block.headingPrefix + cleanTr)
+                } else if block.kind == .figure {
+                    let escapedTr = rawTr
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "[", with: "\\[")
+                        .replacingOccurrences(of: "]", with: "\\]")
+                    output.append("![\(escapedTr)](\(block.imageTarget))")
                 } else {
                     output.append(rawTr)
                 }
@@ -331,6 +356,12 @@ public enum DocumentMarkdownPipeline {
                 if block.kind == .heading {
                     let cleanTr = rawTr.replacingOccurrences(of: "\n", with: " ")
                     output.append("\(block.headingPrefix)\(block.text) / \(cleanTr)")
+                } else if block.kind == .figure {
+                    let escapedTr = rawTr
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "[", with: "\\[")
+                        .replacingOccurrences(of: "]", with: "\\]")
+                    output.append("![\(block.text) / \(escapedTr)](\(block.imageTarget))")
                 } else {
                     output.append(block.renderedOriginal)
                     output.append("")
@@ -349,131 +380,17 @@ public enum DocumentMarkdownPipeline {
         return output.joined(separator: "\n")
     }
 
-    /// Pure PDF text extraction via PDFKit for selectable PDFs (works on both Full and Lite).
-    /// Strips repeated headers/footers & page numbers, infers headings from font sizes, and merges cross-page sentences.
+    /// Pure PDF text extraction via coordinate-aware PDFKit (works on both Full and Lite).
+    /// Strips fuzzy-clustered headers/footers & page numbers, infers headings from font sizes, and merges cross-page sentences.
     public static func extractPDFTextWithPDFKit(
         at url: URL,
         skipHeadersFooters: Bool = true
     ) -> (markdown: String, pageCount: Int, avgCharsPerPage: Double) {
-        guard let doc = PDFDocument(url: url) else {
-            return ("", 0, 0)
-        }
-        let count = doc.pageCount
-        guard count > 0 else { return ("", 0, 0) }
-
-        struct ExtractedLine {
-            let text: String
-            let maxFontSize: CGFloat
-        }
-
-        var rawPages: [[ExtractedLine]] = []
-        var totalChars = 0
-        for i in 0..<count {
-            guard let page = doc.page(at: i) else {
-                rawPages.append([])
-                continue
-            }
-            let pageLines = extractLinesWithFontSizes(from: page)
-            totalChars += pageLines.reduce(0) { $0 + $1.text.count }
-            rawPages.append(pageLines.map { ExtractedLine(text: $0.text, maxFontSize: $0.maxFontSize) })
-        }
-
-        // Detect repeated first/last lines across pages when pageCount >= 3.
-        var repeatedTemplates: Set<String> = []
-        if skipHeadersFooters && count >= 3 {
-            var counts: [String: Int] = [:]
-            for lines in rawPages where !lines.isEmpty {
-                let candidates = Set([
-                    normalizeHeaderFooterTemplate(lines.first!.text),
-                    normalizeHeaderFooterTemplate(lines.last!.text),
-                ])
-                for tmpl in candidates where !tmpl.isEmpty && tmpl.count <= 80 {
-                    counts[tmpl, default: 0] += 1
-                }
-            }
-            let threshold = max(2, Int(ceil(Double(count) * 0.4)))
-            for (tmpl, hits) in counts where hits >= threshold {
-                repeatedTemplates.insert(tmpl)
-            }
-        }
-
-        // Collect all font sizes to estimate median body font size.
-        var allSizes: [CGFloat] = []
-        for lines in rawPages {
-            for ln in lines where ln.maxFontSize > 0 {
-                allSizes.append(ln.maxFontSize)
-            }
-        }
-        allSizes.sort()
-        let medianFontSize: CGFloat = allSizes.isEmpty ? 11.0 : allSizes[allSizes.count / 2]
-        let headingThreshold = medianFontSize * 1.28
-
-        var outputBlocks: [String] = []
-        var outputBlockFontSizes: [CGFloat] = []
-        var seenTopHeading = false
-
-        for (pageIdx, lines) in rawPages.enumerated() {
-            var filtered: [ExtractedLine] = []
-            for (lineIdx, ln) in lines.enumerated() {
-                let trimmed = ln.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty { continue }
-                if skipHeadersFooters {
-                    let isEdge = (lineIdx == 0 || lineIdx == lines.count - 1)
-                    if isEdge && isPurePageNumberLine(trimmed) {
-                        continue
-                    }
-                    if isEdge && repeatedTemplates.contains(normalizeHeaderFooterTemplate(trimmed)) {
-                        continue
-                    }
-                }
-                filtered.append(ExtractedLine(text: trimmed, maxFontSize: ln.maxFontSize))
-            }
-            guard !filtered.isEmpty else { continue }
-
-            for (idxInPage, ln) in filtered.enumerated() {
-                let isHeadingCandidate = ln.maxFontSize >= headingThreshold
-                    && ln.text.count <= 60
-                    && !ln.text.hasSuffix(".")
-                    && !ln.text.hasSuffix("\u{3002}")
-                    && !ln.text.hasSuffix(",")
-                    && !ln.text.hasSuffix("\u{FF0C}")
-
-                if isHeadingCandidate {
-                    let levelPrefix = (!seenTopHeading) ? "# " : "## "
-                    seenTopHeading = true
-                    outputBlocks.append("\(levelPrefix)\(ln.text)")
-                    outputBlockFontSizes.append(ln.maxFontSize)
-                    continue
-                }
-
-                // Smart cross-page paragraph merging for the first line of a subsequent page.
-                if idxInPage == 0, pageIdx > 0, let prev = outputBlocks.last,
-                   !prev.hasPrefix("#"), !isListMarkerLine(ln.text),
-                   !endsWithSentenceTerminator(prev) {
-                    outputBlocks[outputBlocks.count - 1] = joinWrappedPDFLines(prev, ln.text)
-                    continue
-                }
-
-                // Smart intra-page wrapped-line merging for continuous prose lines.
-                if idxInPage > 0, let prev = outputBlocks.last, let prevSize = outputBlockFontSizes.last,
-                   !prev.hasPrefix("#"),
-                   !isListMarkerLine(ln.text),
-                   !isListMarkerLine(prev),
-                   !endsWithSentenceTerminator(prev),
-                   abs(ln.maxFontSize - prevSize) <= 1.5,
-                   !looksLikeStandaloneChapterLine(ln.text),
-                   isLongEnoughToBeWrappedLine(prev) {
-                    outputBlocks[outputBlocks.count - 1] = joinWrappedPDFLines(prev, ln.text)
-                } else {
-                    outputBlocks.append(ln.text)
-                    outputBlockFontSizes.append(ln.maxFontSize)
-                }
-            }
-        }
-
-        let avg = Double(totalChars) / Double(count)
-        let markdown = outputBlocks.joined(separator: "\n\n")
-        return (markdown, count, avg)
+        let res = PDFDocumentInspector.extractPDFWithCoordinatesSwift(
+            at: url,
+            skipHeadersFooters: skipHeadersFooters
+        )
+        return (res.markdown, res.pageCount, res.avgCharsPerPage)
     }
 
     private static func extractLinesWithFontSizes(from page: PDFPage) -> [(text: String, maxFontSize: CGFloat)] {

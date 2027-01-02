@@ -212,6 +212,11 @@ struct MainWindowView: View {
                 onSendToSubtitles: { url in
                     subtitleManager.addInputs([url], autoStart: true)
                     uiState.selectedMainTab = .subtitle
+                },
+                onSendToBatchOCR: { urls in
+                    settings.batchWorkbenchMode = .documentOCR
+                    batchManager.addInputsAsync(urls)
+                    uiState.selectedMainTab = .batch
                 }
             )
         case .meeting:
@@ -339,7 +344,12 @@ struct MainWindowView: View {
                         }
 
                         captureTrioDeck(isWide: isWideTrio)
-                        capturePipelineStrip
+                        VStack(alignment: .leading, spacing: DS.Space.xs) {
+                            Text(t("截屏识别流程（滚动长截屏与屏幕取色独立运行，不经过此流水线）", "Screenshot OCR flow (Scrolling Capture & Color Picker run independently)"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            capturePipelineStrip
+                        }
                         universalDropZone
                         translationAndColorsStrip
                         statusBanner

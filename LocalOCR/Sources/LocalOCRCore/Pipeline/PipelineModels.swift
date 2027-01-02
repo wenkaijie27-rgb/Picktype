@@ -57,6 +57,10 @@ public enum PipelineStageID: String, CaseIterable, Codable, Hashable, Sendable {
     case batchExport
 
     // Document Convert
+    case docInspect
+    case docExtract
+    case docClean
+    case docStructure
     case docParse
     case docPolish
     case docTranslate
@@ -81,6 +85,25 @@ public enum PipelineStageID: String, CaseIterable, Codable, Hashable, Sendable {
     case lexDomainPacks
     case lexBudgetGate
     case lexPostCorrect
+}
+
+public enum DocumentSourceKind: String, CaseIterable, Equatable, Sendable {
+    case pdf
+    case plainText
+    case structured
+
+    public static func infer(fromExtension ext: String) -> DocumentSourceKind {
+        switch ext.lowercased() {
+        case "pdf": return .pdf
+        case "txt": return .plainText
+        default: return .structured
+        }
+    }
+
+    public static func infer(from urls: [URL]) -> DocumentSourceKind {
+        guard let first = urls.first else { return .structured }
+        return infer(fromExtension: first.pathExtension)
+    }
 }
 
 public enum PipelineNodeCategory: String, Sendable {

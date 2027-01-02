@@ -55,7 +55,7 @@ struct LiteSettingsView: View {
         LiteSearchEntry(tab: .general, zh: "更新", en: "Updates", keywordPairs: [(zh: "版本", en: "version"), (zh: "升级", en: "update")]),
         LiteSearchEntry(tab: .general, zh: "备份与迁移", en: "Backup & migration", keywordPairs: [(zh: "导出", en: "export"), (zh: "导入", en: "import"), (zh: "备份", en: "backup")]),
         LiteSearchEntry(tab: .appearance, zh: "外观与菜单栏弹窗", en: "Appearance & menu bar popover", keywordPairs: [(zh: "浅色", en: "light"), (zh: "深色", en: "dark theme"), (zh: "动效", en: "hover"), (zh: "弹窗", en: "popover"), (zh: "布局", en: "layout")]),
-        LiteSearchEntry(tab: .ocr, zh: "Apple Vision 高级参数", en: "Apple Vision advanced", keywordPairs: [(zh: "识别", en: "vision ocr"), (zh: "冻屏", en: "freeze"), (zh: "计算", en: "cpu"), (zh: "语言纠错", en: "correction")]),
+        LiteSearchEntry(tab: .ocr, zh: "Apple Vision 高级参数", en: "Apple Vision advanced", keywordPairs: [(zh: "识别", en: "vision ocr"), (zh: "冻屏", en: "freeze"), (zh: "计算", en: "cpu"), (zh: "语言纠错", en: "correction"), (zh: "缺字页", en: "missing pages"), (zh: "PDF 体检", en: "pdf inspect")]),
         LiteSearchEntry(tab: .ocr, zh: "使用的模型", en: "Models in use", keywordPairs: [(zh: "系统", en: "system model")]),
         LiteSearchEntry(tab: .translation, zh: "翻译", en: "Translation", keywordPairs: [(zh: "在线", en: "google microsoft"), (zh: "离线", en: "apple"), (zh: "接口", en: "api key byok deepseek openai"), (zh: "测试", en: "test")]),
         LiteSearchEntry(tab: .diagnostics, zh: "AI 排障提示词", en: "AI troubleshooting prompts", keywordPairs: [(zh: "提示词", en: "prompt ai agent"), (zh: "修复", en: "fix patch")]),
@@ -636,6 +636,8 @@ struct LiteSettingsView: View {
                         }
 
                         Toggle(t("启用系统语言纠错", "Enable system language correction"), isOn: $settings.visionUsesLanguageCorrection)
+
+                        Toggle(t("文档转换发现缺字页自动按需补跑 OCR", "Auto-OCR missing PDF pages during conversion"), isOn: $settings.docConvertAutoOCRMissingPages)
 
                         SettingsRow(
                             t("最小文字高度比例", "Minimum text height"),

@@ -341,7 +341,8 @@ public final class SubtitleManager {
             settings: settings,
             ffmpegReady: true,
             whisperReady: true,
-            lexiconCount: lexiconStore?.selectedCount(scope: .subtitle) ?? 0
+            lexiconCount: lexiconStore?.selectedCount(scope: .subtitle) ?? 0,
+            subtitleFilesOnly: !items.isEmpty && items.allSatisfy(\.isSubtitleFile)
         )
         telemetry?.beginRun(.subtitles, blueprint: blueprint, inputCount: items.count)
 

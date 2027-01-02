@@ -15,11 +15,15 @@ struct Phase4UIAndLiteV25Tests {
             settings: settings, ffmpegReady: true, whisperReady: true, lexiconCount: 3, lang: .zhHans
         )
         let batchBP = PipelineBlueprintFactory.batchOCR(
-            settings: settings, mlxReady: true, lexiconCount: 2, lang: .zhHans
+            settings: settings, mode: .comicTranslate, mlxReady: true, lexiconCount: 2, lang: .zhHans
         )
         let docBP = PipelineBlueprintFactory.documentConvert(
             settings: settings, options: DocumentConversionOptions(), isLite: false,
-            pandocReady: true, typstReady: true, lang: .zhHans
+            pandocReady: true, typstReady: true, sourceKind: .structured, lang: .zhHans
+        )
+        let docPdfBP = PipelineBlueprintFactory.documentConvert(
+            settings: settings, options: DocumentConversionOptions(), isLite: false,
+            pandocReady: true, typstReady: true, sourceKind: .pdf, lang: .zhHans
         )
         let mediaReadyBP = PipelineBlueprintFactory.mediaConvert(
             options: MediaConversionOptions(), ffmpegReady: true, hwAccelReady: true, lang: .zhHans
@@ -35,8 +39,8 @@ struct Phase4UIAndLiteV25Tests {
             budgetUsed: 40, budgetLimit: 180, postCorrectEnabled: true, lang: .zhHans
         )
 
-        let allNodes = subBP.nodes + batchBP.nodes + docBP.nodes + mediaReadyBP.nodes + shotBP.nodes + lexBP.nodes
-        let nodeByID = Dictionary(uniqueKeysWithValues: allNodes.map { ($0.id, $0) })
+        let allNodes = subBP.nodes + batchBP.nodes + docBP.nodes + docPdfBP.nodes + mediaReadyBP.nodes + shotBP.nodes + lexBP.nodes
+        let nodeByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         // Every stage enum case should exist across the 6 full blueprints.
         #expect(nodeByID.count == PipelineStageID.allCases.count)

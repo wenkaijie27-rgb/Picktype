@@ -27,8 +27,11 @@ public final class AppSettings {
         static let lanRequireAccessCode = "localocr.lanRequireAccessCode"
         static let useHFMirror = "localocr.useHFMirror"
         static let hasCompletedOnboarding = "localocr.hasCompletedOnboarding"
+        static let batchWorkbenchMode = "localocr.batchWorkbenchMode"
         static let batchFormats = "localocr.batchFormats"
+        static let comicBatchFormats = "localocr.comicBatchFormats"
         static let batchEngineMode = "localocr.batchEngineMode"
+        static let docConvertAutoOCRMissingPages = "localocr.docConvertAutoOCRMissingPages"
         static let batchUseCustomOutputDir = "localocr.batchUseCustomOutputDir"
         static let batchCustomOutputDir = "localocr.batchCustomOutputDir"
         static let transcribeBasePath = "localocr.transcribeBasePath"
@@ -334,6 +337,13 @@ public final class AppSettings {
         didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding) }
     }
 
+    public var batchWorkbenchMode: BatchWorkbenchMode {
+        didSet {
+            defaults.set(batchWorkbenchMode.rawValue, forKey: Keys.batchWorkbenchMode)
+            notifySettingChanged("batchWorkbenchMode")
+        }
+    }
+
     public var batchFormats: Set<BatchExportFormat> {
         didSet {
             defaults.set(batchFormats.map(\.rawValue).sorted(), forKey: Keys.batchFormats)
@@ -341,8 +351,30 @@ public final class AppSettings {
         }
     }
 
+    public var comicBatchFormats: Set<BatchExportFormat> {
+        didSet {
+            defaults.set(comicBatchFormats.map(\.rawValue).sorted(), forKey: Keys.comicBatchFormats)
+            notifySettingChanged("comicBatchFormats")
+        }
+    }
+
+    public func activeBatchFormats(for mode: BatchWorkbenchMode? = nil) -> Set<BatchExportFormat> {
+        switch mode ?? batchWorkbenchMode {
+        case .documentOCR:
+            let docs = batchFormats.filter { !$0.isComicInPlaceFormat }
+            return docs.isEmpty ? [.searchablePDF] : docs
+        case .comicTranslate:
+            let comics = comicBatchFormats.filter(\.isComicInPlaceFormat)
+            return comics.isEmpty ? [.translatedPDF] : comics
+        }
+    }
+
     public var batchEngineMode: BatchEngineMode {
         didSet { defaults.set(batchEngineMode.rawValue, forKey: Keys.batchEngineMode); notifySettingChanged("batchEngineMode") }
+    }
+
+    public var docConvertAutoOCRMissingPages: Bool {
+        didSet { defaults.set(docConvertAutoOCRMissingPages, forKey: Keys.docConvertAutoOCRMissingPages); notifySettingChanged("docConvertAutoOCRMissingPages") }
     }
 
     public var batchUseCustomOutputDir: Bool {
@@ -1244,11 +1276,27 @@ public final class AppSettings {
         self.lanRequireAccessCode = defaults.object(forKey: Keys.lanRequireAccessCode) as? Bool ?? true
         self.useHFMirror = defaults.bool(forKey: Keys.useHFMirror)
         self.hasCompletedOnboarding = defaults.bool(forKey: Keys.hasCompletedOnboarding)
+        if let rawWorkbench = defaults.string(forKey: Keys.batchWorkbenchMode),
+           let wbMode = BatchWorkbenchMode(rawValue: rawWorkbench) {
+            self.batchWorkbenchMode = wbMode
+        } else {
+            self.batchWorkbenchMode = .documentOCR
+        }
+        let parsedLegacyFormats: Set<BatchExportFormat>
         if let rawFormats = defaults.stringArray(forKey: Keys.batchFormats) {
             let parsed = Set(rawFormats.compactMap(BatchExportFormat.init(rawValue:)))
+            parsedLegacyFormats = parsed
             self.batchFormats = parsed.isEmpty ? [.searchablePDF, .markdown] : parsed
         } else {
+            parsedLegacyFormats = []
             self.batchFormats = [.searchablePDF, .markdown]
+        }
+        if let rawComicFormats = defaults.stringArray(forKey: Keys.comicBatchFormats) {
+            let parsedComics = Set(rawComicFormats.compactMap(BatchExportFormat.init(rawValue:))).filter(\.isComicInPlaceFormat)
+            self.comicBatchFormats = parsedComics.isEmpty ? [.translatedPDF] : parsedComics
+        } else {
+            let migratedComics = parsedLegacyFormats.filter(\.isComicInPlaceFormat)
+            self.comicBatchFormats = migratedComics.isEmpty ? [.translatedPDF] : migratedComics
         }
         if let rawEngine = defaults.string(forKey: Keys.batchEngineMode),
            let mode = BatchEngineMode(rawValue: rawEngine) {
@@ -1257,6 +1305,7 @@ public final class AppSettings {
             self.batchEngineMode = .auto
         }
         self.batchUseCustomOutputDir = defaults.bool(forKey: Keys.batchUseCustomOutputDir)
+        self.docConvertAutoOCRMissingPages = defaults.bool(forKey: Keys.docConvertAutoOCRMissingPages)
         self.batchCustomOutputDir = defaults.string(forKey: Keys.batchCustomOutputDir)
             ?? ("~/Downloads/LocalOCR-Output" as NSString).expandingTildeInPath
         let legacyTranscribe = homeDir.appendingPathComponent("Transcribe", isDirectory: true)

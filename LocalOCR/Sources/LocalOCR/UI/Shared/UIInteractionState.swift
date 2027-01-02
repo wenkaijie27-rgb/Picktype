@@ -34,7 +34,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .lan: L10n.t("局域网服务", "LAN Web", lang)
         case .advanced: L10n.t("高级设置", "Advanced", lang)
         case .diagnostics: L10n.t("排障与日志", "Diagnostics & Logs", lang)
-        case .translation: L10n.t("翻译与漫画", "Translate & Manga", lang)
+        case .translation: L10n.t("翻译引擎", "Translation", lang)
         }
     }
 
@@ -54,7 +54,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .lan: L10n.t("同一 Wi-Fi 下的设备用浏览器上传文件", "Upload files from devices on the same Wi-Fi", lang)
         case .advanced: L10n.t("框架底层参数、单模型微调与实时硬件诊断", "Framework tuning, per-model overrides and live diagnostics", lang)
         case .diagnostics: L10n.t("AI 排障提示词、诊断日志、修复提案与只读调试接口", "AI prompts, diagnostic logs, fix patches and local debug interfaces", lang)
-        case .translation: L10n.t("翻译引擎、风格、漫画和翻译记忆", "Engine, style, manga and translation memory", lang)
+        case .translation: L10n.t("全局翻译引擎、风格、接口与翻译记忆", "Global translation engine, style, API and memory", lang)
         }
     }
 

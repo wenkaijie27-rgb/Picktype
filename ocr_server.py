@@ -287,6 +287,29 @@ def get_mlx_engine(
     return engine
 
 
+def _parse_page_ranges(raw: Optional[str]) -> Optional[List[int]]:
+    """Parse comma-separated 1-based page indices/ranges like '1,3,191-193' into a sorted unique list."""
+    if not raw or not raw.strip():
+        return None
+    pages: set[int] = set()
+    for part in re.split(r"[\s,;]+", raw.strip()):
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            if bounds[0].isdigit() and bounds[1].isdigit():
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if lo > hi:
+                    lo, hi = hi, lo
+                for p in range(max(1, lo), min(lo + 2000, hi + 1)):
+                    pages.add(p)
+        elif part.isdigit():
+            val = int(part)
+            if val >= 1:
+                pages.add(val)
+    return sorted(pages) or None
+
+
 def _run_mlx_sync(
     tmp_path: Path,
     model_id: str,
@@ -296,6 +319,8 @@ def _run_mlx_sync(
     prompt: Optional[str],
     skip_headers_footers: bool,
     term_hints: Optional[List[str]] = None,
+    media_dir: Optional[Path] = None,
+    pages: Optional[List[int]] = None,
 ):
     with _engine_lock:
         mlx_engine = get_mlx_engine(model_id=model_id, layout_model_id=layout_model_id, mode=mode)
@@ -305,6 +330,8 @@ def _run_mlx_sync(
             custom_prompt=prompt,
             skip_headers_footers=skip_headers_footers,
             term_hints=term_hints,
+            media_dir=media_dir,
+            pages=pages,
         )
 
 
@@ -724,10 +751,21 @@ async def run_ocr_local(
     layout_model: Optional[str] = Query(DEFAULT_LAYOUT_MODEL),
     prompt: Optional[str] = Query(None),
     hints: Optional[str] = Query(None, max_length=4000),
+    media_dir: Optional[str] = Query(None),
+    pages: Optional[str] = Query(None),
 ) -> dict:
     target = Path(file_path).expanduser()
     if not target.is_file():
         raise HTTPException(status_code=404, detail=f"本地文件不存在: {target}")
+    resolved_media_dir: Optional[Path] = None
+    if media_dir and media_dir.strip():
+        cand = Path(media_dir.strip()).expanduser().resolve()
+        home_resolved = Path.home().resolve()
+        tmp_resolved = Path(tempfile.gettempdir()).resolve()
+        if not (str(cand).startswith(str(home_resolved)) or str(cand).startswith(str(tmp_resolved)) or str(cand).startswith("/var/") or str(cand).startswith("/private/var/")):
+            raise HTTPException(status_code=400, detail="media_dir 必须位于用户目录或系统临时目录内")
+        cand.mkdir(parents=True, exist_ok=True)
+        resolved_media_dir = cand
     eff_mode, eff_layout = _normalize_mlx_args(mode, layout_model)
     doc_res = await anyio.to_thread.run_sync(
         _run_mlx_sync,
@@ -739,6 +777,8 @@ async def run_ocr_local(
         prompt,
         skip_headers_footers,
         _parse_term_hints(hints),
+        resolved_media_dir,
+        _parse_page_ranges(pages),
     )
     return _build_mlx_response(doc_res, target.name, format)
 

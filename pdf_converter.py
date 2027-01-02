@@ -1,0 +1,1044 @@
+#!/usr/bin/env python3
+"""PyMuPDF (fitz) PDF health inspector & coordinate-based Markdown extractor.
+
+Used by Picktype Full's Document Converter v2.6.0. Zero heavy AI models.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import re
+import statistics
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+try:
+    import pymupdf as fitz  # type: ignore
+except ImportError:  # pragma: no cover - fallback for older PyMuPDF
+    try:
+        import fitz  # type: ignore
+    except ImportError:
+        fitz = None  # type: ignore
+
+
+SCANNER_KEYWORDS = (
+    "scansnap",
+    "paper capture",
+    "abbyy",
+    "tesseract",
+    "omnipage",
+    "clearscan",
+    "adobe capture",
+    "kofax",
+    "iris",
+    "finereader",
+)
+
+ROMAN_NUMERAL_RE = re.compile(r"^[ivxlcdm]{1,7}$", re.IGNORECASE)
+PAGE_NUM_PATTERNS = [
+    re.compile(r"^\d{1,5}$"),
+    re.compile(r"^[-–—]\s*\d{1,5}\s*[-–—]$"),
+    re.compile(r"^\d{1,5}\s*/\s*\d{1,5}$"),
+    re.compile(r"^第\s*\d{1,5}\s*页(?:\s*/\s*共\s*\d{1,5}\s*页)?$"),
+    re.compile(r"^page\s+\d{1,5}(?:\s+of\s+\d{1,5})?$", re.IGNORECASE),
+]
+# OCR-garbled short page numbers often seen in scanned books (e.g. "IO", "! I", "l2", "1O", "| 1").
+OCR_PAGE_NUM_RE = re.compile(r"^[!|lI1iOo0\s\-–—.]{1,5}$")
+TOKEN_RE = re.compile(r"[^\s]+")
+ALPHA_WORD_RE = re.compile(r"^[A-Za-z]+$")
+DIGIT_ALPHA_CONFUSE_RE = re.compile(r"[A-Za-z][01|!~·\\]+[A-Za-z]|[A-Za-z]+[01|!~·\\]+[A-Za-z]+|\d[A-Za-z]{2,}")
+PROTECTED_MODEL_TOKEN_RE = re.compile(
+    r"^(?:M[1-9]\w*|A\d{1,2}\w*|H26[45]|AV1|VP9|MP[34]|UTF-?8|UTF-?16|SHA\d*|MD5|PDF|EPUB|X\d{2}|"
+    r"v?\d+(?:\.\d+)+[a-z]?|\d+(?:st|nd|rd|th|px|pt|mm|cm|km|kg|mg|ms|sec|min|hr|KB|MB|GB|TB|kHz|MHz|GHz|dpi|fps|bit|B|K|M|G)|"
+    r"#[0-9A-Fa-f]{3,8}|[0-9]{2,4}s|COVID-?19|3D|2D|4K|8K|1080p|720p|2160p|B2B|B2C|O2O|K8s|i18n|l10n)$",
+    re.IGNORECASE,
+)
+WEIRD_OCR_SYMBOL_RE = re.compile(r"[~·|\\`]")
+SENTENCE_END_CHARS = tuple("。！？.!?:;：；”」』\"")
+
+
+def _normalize_hf_key(text: str) -> str:
+    """Normalize a header/footer candidate for fuzzy clustering."""
+    cleaned = re.sub(r"[\d~·!|\\.,;:'\"()\[\]{}\-–—_/\s]+", "", text)
+    return cleaned.upper()
+
+
+def _is_page_number_like(text: str) -> bool:
+    t = text.strip()
+    if not t or len(t) > 28:
+        return False
+    for pat in PAGE_NUM_PATTERNS:
+        if pat.match(t):
+            return True
+    if ROMAN_NUMERAL_RE.match(t) and len(t) <= 6:
+        return True
+    if OCR_PAGE_NUM_RE.match(t) and any(ch in t for ch in "01!|lI"):
+        compact = re.sub(r"\s+", "", t)
+        if len(compact) <= 4 and compact.lower() not in {"i", "a"}:
+            return True
+        if compact.upper() == "IO" or compact == "!I" or compact == "|I":
+            return True
+    return False
+
+
+def _compute_page_text_metrics(text: str) -> Tuple[int, int, float, float]:
+    """Return (non_ws_chars, word_count, noise_score, split_ratio)."""
+    non_ws = re.sub(r"\s+", "", text)
+    char_count = len(non_ws)
+    if char_count == 0:
+        return 0, 0, 0.0, 0.0
+
+    tokens = TOKEN_RE.findall(text)
+    word_count = len(tokens)
+    if word_count == 0:
+        return char_count, 0, 0.0, 0.0
+
+    noisy_tokens = 0
+    single_letter_tokens = 0
+    alpha_tokens = 0
+    weird_chars = 0
+
+    for tok in tokens:
+        stripped = tok.strip(".,;:!?\"'()[]{}“”‘’—–-")
+        if not stripped:
+            continue
+        if ALPHA_WORD_RE.match(stripped):
+            alpha_tokens += 1
+            if len(stripped) == 1 and stripped not in ("a", "A", "I"):
+                single_letter_tokens += 1
+            continue
+        if PROTECTED_MODEL_TOKEN_RE.match(stripped):
+            continue
+        weird_in_tok = len(WEIRD_OCR_SYMBOL_RE.findall(stripped))
+        if weird_in_tok > 0:
+            weird_chars += weird_in_tok
+            noisy_tokens += 1
+            continue
+        if DIGIT_ALPHA_CONFUSE_RE.search(stripped):
+            noisy_tokens += 1
+            continue
+        # Punctuation-stuck tokens such as "APPt.E", "A;ourneyof", "01·"
+        if len(stripped) >= 4 and re.search(r"[A-Za-z][;:,][A-Za-z]|[A-Z]{2,}[a-z]\.[A-Z]", stripped):
+            noisy_tokens += 1
+            continue
+        # Pure garbage symbol runs (e.g. "1111111", "\\", "'''")
+        if re.match(r"^[1lI!|\\/'\".,;:~·]{4,}$", stripped):
+            noisy_tokens += 1
+
+    noise_score = (noisy_tokens + (weird_chars * 0.5)) / max(1, word_count)
+    # Only count split single-letter tokens meaningfully when page has Latin text
+    if alpha_tokens >= 12:
+        split_ratio = single_letter_tokens / max(1, alpha_tokens)
+    else:
+        split_ratio = 0.0
+    return char_count, word_count, round(min(1.0, noise_score), 4), round(min(1.0, split_ratio), 4)
+
+
+def _page_max_image_coverage(page: "fitz.Page") -> float:
+    rect = page.rect
+    page_area = max(1.0, rect.width * rect.height)
+    max_cov = 0.0
+    try:
+        images = page.get_images(full=True)
+    except Exception:
+        return 0.0
+    for img in images:
+        xref = img[0]
+        try:
+            rects = page.get_image_rects(xref)
+        except Exception:
+            continue
+        for r in rects:
+            inter = r & rect
+            if inter.is_empty:
+                continue
+            cov = (inter.width * inter.height) / page_area
+            if cov > max_cov:
+                max_cov = cov
+    return round(min(1.0, max_cov), 4)
+
+
+def inspect_pdf(pdf_path: str) -> Dict[str, object]:
+    """Inspect PDF quality, text coverage, dirty OCR pages, photo plates, and embedded images."""
+    if fitz is None:
+        raise ImportError("PyMuPDF (fitz) is not installed.")
+    target = Path(pdf_path).expanduser()
+    if not target.is_file():
+        raise FileNotFoundError(f"File not found: {target}")
+
+    doc = fitz.open(str(target))
+    try:
+        page_count = doc.page_count
+        meta = doc.metadata or {}
+        creator = str(meta.get("creator") or "")
+        producer = str(meta.get("producer") or "")
+        outline_count = len(doc.get_toc(simple=True))
+
+        per_page = []
+        unique_non_tiny_images = set()
+        non_fullpage_images = set()
+
+        for idx in range(page_count):
+            page = doc[idx]
+            text = page.get_text("text") or ""
+            char_count, word_count, noise_score, split_ratio = _compute_page_text_metrics(text)
+            max_cov = _page_max_image_coverage(page)
+            page_area = max(1.0, page.rect.width * page.rect.height)
+
+            try:
+                for img in page.get_images(full=True):
+                    xref, _, w, h = img[0], img[1], img[2], img[3]
+                    if w < 64 or h < 64:
+                        continue
+                    unique_non_tiny_images.add(xref)
+                    try:
+                        rects = page.get_image_rects(xref)
+                    except Exception:
+                        rects = []
+                    if any(0.02 <= ((r & page.rect).width * (r & page.rect).height) / page_area < 0.85 for r in rects if not (r & page.rect).is_empty):
+                        non_fullpage_images.add(xref)
+            except Exception:
+                pass
+
+            per_page.append(
+                {
+                    "page": idx + 1,
+                    "char_count": char_count,
+                    "word_count": word_count,
+                    "noise_score": noise_score,
+                    "split_ratio": split_ratio,
+                    "max_img_coverage": max_cov,
+                }
+            )
+
+        substantial_text_pages = sum(1 for p in per_page if p["char_count"] >= 100)
+        has_overall_text_layer = substantial_text_pages >= max(1, int(page_count * 0.2)) if page_count > 0 else False
+        substantial_char_counts = [int(p["char_count"]) for p in per_page if int(p["char_count"]) >= 100]
+        median_text_chars = float(statistics.median(substantial_char_counts)) if substantial_char_counts else 0.0
+        photo_char_cap = max(160.0, min(550.0, median_text_chars * 0.32)) if median_text_chars >= 600.0 else 160.0
+
+        empty_pages: List[int] = []
+        dirty_pages: List[int] = []
+        photo_plate_pages: List[int] = []
+
+        for p in per_page:
+            pg = int(p["page"])
+            cc = int(p["char_count"])
+            ns = float(p["noise_score"])
+            sr = float(p["split_ratio"])
+            cov = float(p["max_img_coverage"])
+
+            if cc < 30:
+                if has_overall_text_layer and cov >= 0.55:
+                    photo_plate_pages.append(pg)
+                else:
+                    empty_pages.append(pg)
+            elif has_overall_text_layer and cov >= 0.60 and (cc < photo_char_cap or (cc < median_text_chars * 0.50 and ns >= 0.10)):
+                photo_plate_pages.append(pg)
+            elif ns >= 0.045 or sr >= 0.030:
+                dirty_pages.append(pg)
+
+        total_chars = sum(int(p["char_count"]) for p in per_page)
+        avg_chars = (total_chars / page_count) if page_count > 0 else 0.0
+        non_empty_chars = [int(p["char_count"]) for p in per_page if int(p["char_count"]) > 0]
+        avg_non_empty = (sum(non_empty_chars) / len(non_empty_chars)) if non_empty_chars else 0.0
+
+        empty_ratio = len(empty_pages) / max(1, page_count)
+        dirty_ratio = len(dirty_pages) / max(1, page_count)
+        is_scanner_producer = any(k in f"{creator} {producer}".lower() for k in SCANNER_KEYWORDS)
+
+        if page_count == 0 or empty_ratio >= 0.65 or (avg_non_empty < 30 and len(empty_pages) > 0):
+            verdict = "scannedUnOCRd"
+        elif empty_ratio >= 0.10 or len(empty_pages) >= 3:
+            verdict = "partialOCR"
+        elif dirty_ratio >= 0.08 or len(dirty_pages) >= 5 or (is_scanner_producer and len(dirty_pages) >= 3):
+            verdict = "dirtyOCR"
+        else:
+            verdict = "nativeClean"
+
+        avg_noise = (
+            sum(float(p["noise_score"]) for p in per_page if int(p["char_count"]) >= 30)
+            / max(1, sum(1 for p in per_page if int(p["char_count"]) >= 30))
+        )
+        corruption_rate = round(min(1.0, max(avg_noise, dirty_ratio * 0.6)), 4)
+
+        penalty = 0.0
+        penalty += empty_ratio * 65.0
+        penalty += dirty_ratio * 45.0
+        penalty += min(25.0, corruption_rate * 80.0)
+        if verdict == "scannedUnOCRd":
+            health_score = max(0, min(25, int(round(100.0 - penalty))))
+        elif verdict == "partialOCR":
+            health_score = max(15, min(72, int(round(100.0 - penalty))))
+        elif verdict == "dirtyOCR":
+            health_score = max(20, min(78, int(round(100.0 - penalty))))
+        else:
+            health_score = max(80, min(100, int(round(100.0 - penalty))))
+
+        embedded_image_count = (
+            len(non_fullpage_images)
+            if (non_fullpage_images or not has_overall_text_layer)
+            else len(photo_plate_pages)
+        )
+        if has_overall_text_layer and embedded_image_count == 0 and len(photo_plate_pages) > 0:
+            embedded_image_count = len(photo_plate_pages)
+
+        return {
+            "page_count": page_count,
+            "outline_count": outline_count,
+            "creator": creator,
+            "producer": producer,
+            "verdict": verdict,
+            "health_score": health_score,
+            "avg_chars_per_page": round(avg_chars, 2),
+            "empty_pages": empty_pages,
+            "dirty_pages": dirty_pages,
+            "photo_plate_pages": photo_plate_pages,
+            "embedded_image_count": embedded_image_count,
+            "estimated_corruption_rate": corruption_rate,
+        }
+    finally:
+        doc.close()
+
+
+@dataclass
+class _LineBox:
+    page_idx: int  # 0-based
+    page_height: float
+    page_width: float
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    font_size: float
+    is_bold: bool
+    text: str
+
+    @property
+    def y_mid(self) -> float:
+        return 0.5 * (self.y0 + self.y1)
+
+    @property
+    def x_mid(self) -> float:
+        return 0.5 * (self.x0 + self.x1)
+
+
+def _extract_page_lines(page: "fitz.Page", page_idx: int) -> List[_LineBox]:
+    pw = max(1.0, float(page.rect.width))
+    ph = max(1.0, float(page.rect.height))
+    d = page.get_text("dict")
+    lines: List[_LineBox] = []
+    for block in d.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for ln in block.get("lines", []):
+            spans = ln.get("spans", [])
+            if not spans:
+                continue
+            parts: List[str] = []
+            sizes: List[float] = []
+            bold_chars = 0
+            total_chars = 0
+            for sp in spans:
+                s_txt = str(sp.get("text") or "")
+                if not s_txt:
+                    continue
+                parts.append(s_txt)
+                sz = float(sp.get("size") or 0.0)
+                if sz > 0 and s_txt.strip():
+                    sizes.append(sz)
+                flags = int(sp.get("flags") or 0)
+                n = len(s_txt.strip())
+                total_chars += n
+                if flags & (1 << 4):  # fitz bold bit
+                    bold_chars += n
+            text = re.sub(r"[ \t]+", " ", "".join(parts)).strip()
+            if not text:
+                continue
+            bbox = ln.get("bbox") or (0.0, 0.0, pw, 0.0)
+            avg_sz = statistics.median(sizes) if sizes else 0.0
+            is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.65
+            lines.append(
+                _LineBox(
+                    page_idx=page_idx,
+                    page_height=ph,
+                    page_width=pw,
+                    x0=float(bbox[0]),
+                    y0=float(bbox[1]),
+                    x1=float(bbox[2]),
+                    y1=float(bbox[3]),
+                    font_size=avg_sz,
+                    is_bold=is_bold,
+                    text=text,
+                )
+            )
+    return _order_lines_for_reading(lines, pw)
+
+
+def _order_lines_for_reading(lines: List[_LineBox], page_width: float) -> List[_LineBox]:
+    """Detect simple 2-column layouts and sort left column then right column."""
+    if len(lines) < 8:
+        return sorted(lines, key=lambda ln: (round(ln.y0, 1), ln.x0))
+
+    mid = page_width * 0.5
+    left = [ln for ln in lines if ln.x1 < mid * 1.04 and (ln.x1 - ln.x0) < page_width * 0.52]
+    right = [ln for ln in lines if ln.x0 > mid * 0.96 and (ln.x1 - ln.x0) < page_width * 0.52]
+    spanning = [ln for ln in lines if ln not in left and ln not in right]
+
+    if len(left) >= 4 and len(right) >= 4:
+        # Check vertical overlap confirms side-by-side columns rather than alternating ragged lines.
+        left_span = (min(ln.y0 for ln in left), max(ln.y1 for ln in left))
+        right_span = (min(ln.y0 for ln in right), max(ln.y1 for ln in right))
+        overlap = min(left_span[1], right_span[1]) - max(left_span[0], right_span[0])
+        if overlap > 80.0:
+            spanning_sorted = sorted(spanning, key=lambda ln: (ln.y0, ln.x0))
+            col_top = min(left_span[0], right_span[0])
+            col_bot = max(left_span[1], right_span[1])
+            header_lines = [ln for ln in spanning_sorted if ln.y_mid < col_top]
+            footer_lines = [ln for ln in spanning_sorted if ln.y_mid > col_bot]
+            middle_span = [ln for ln in spanning_sorted if col_top <= ln.y_mid <= col_bot]
+            left.sort(key=lambda ln: (round(ln.y0, 1), ln.x0))
+            right.sort(key=lambda ln: (round(ln.y0, 1), ln.x0))
+            return header_lines + left + right + middle_span + footer_lines
+
+    return sorted(lines, key=lambda ln: (round(ln.y0, 1), ln.x0))
+
+
+def _find_fuzzy_hf_clusters(
+    pages_lines: Sequence[Sequence[_LineBox]],
+) -> List[str]:
+    """Find normalized header/footer templates in top/bottom 10% bands via fuzzy clustering."""
+    total_pages = len(pages_lines)
+    if total_pages < 2:
+        return []
+    min_pages = 3 if total_pages > 5 else 2
+
+    # Map normalized key -> set of page indices where it appeared in top/bottom 10%
+    key_pages: Dict[str, set] = {}
+    for p_idx, lines in enumerate(pages_lines):
+        if not lines:
+            continue
+        for ln in lines:
+            frac = ln.y_mid / max(1.0, ln.page_height)
+            if not (frac <= 0.10 or frac >= 0.90):
+                continue
+            if len(ln.text) > 90:
+                continue
+            if _is_page_number_like(ln.text):
+                continue
+            norm = _normalize_hf_key(ln.text)
+            if len(norm) < 3 or len(norm) > 60:
+                continue
+            # Merge into an existing cluster if SequenceMatcher ratio >= 0.62
+            matched_rep: Optional[str] = None
+            for rep in key_pages:
+                if abs(len(rep) - len(norm)) > max(4, int(max(len(rep), len(norm)) * 0.45)):
+                    continue
+                if difflib.SequenceMatcher(None, rep, norm).ratio() >= 0.62:
+                    matched_rep = rep
+                    break
+            if matched_rep is not None:
+                key_pages[matched_rep].add(p_idx)
+            else:
+                key_pages[norm] = {p_idx}
+
+    return [rep for rep, pages in key_pages.items() if len(pages) >= min_pages]
+
+
+def _matches_hf_cluster(text: str, clusters: Sequence[str]) -> bool:
+    norm = _normalize_hf_key(text)
+    if len(norm) < 3 or len(norm) > 60:
+        return False
+    for rep in clusters:
+        if abs(len(rep) - len(norm)) > max(4, int(max(len(rep), len(norm)) * 0.45)):
+            continue
+        if difflib.SequenceMatcher(None, rep, norm).ratio() >= 0.62:
+            return True
+    return False
+
+
+def _is_list_marker(text: str) -> bool:
+    return bool(re.match(r"^(?:[-*•]\s+|\d+[.)、]\s+)", text))
+
+
+def _ends_sentence(text: str) -> bool:
+    t = text.rstrip()
+    if not t:
+        return True
+    return t.endswith(SENTENCE_END_CHARS)
+
+
+def _should_insert_space(lhs: str, rhs: str) -> bool:
+    if not lhs or not rhs:
+        return False
+    a, b = ord(lhs[-1]), ord(rhs[0])
+    cjk_a = (0x4E00 <= a <= 0x9FFF) or (0x3400 <= a <= 0x4DBF) or (0x3000 <= a <= 0x303F)
+    cjk_b = (0x4E00 <= b <= 0x9FFF) or (0x3400 <= b <= 0x4DBF) or (0x3000 <= b <= 0x303F)
+    return not (cjk_a or cjk_b)
+
+
+def _join_wrapped_lines(lhs: str, rhs: str) -> str:
+    if len(lhs) >= 2 and lhs.endswith("-") and lhs[-2].isascii() and lhs[-2].isalpha() and rhs and rhs[0].isascii() and rhs[0].islower():
+        return lhs[:-1] + rhs
+    return lhs + (" " if _should_insert_space(lhs, rhs) else "") + rhs
+
+
+CAPTION_PREFIX_RE = re.compile(
+    r"^(?:fig(?:ure)?\.?|photo|plate|illustration|chart|table|image|图|表|插图)\s*[\dA-Za-z\-.:]*",
+    re.IGNORECASE,
+)
+
+
+def _save_jpeg_capped(
+    pix: "fitz.Pixmap",
+    out_path: Path,
+    max_edge: int = 1600,
+    quality: int = 88,
+) -> None:
+    """Save a PyMuPDF Pixmap as an RGB JPEG with its longest edge capped at max_edge."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Convert alpha / CMYK / grayscale cleanly to RGB
+    if pix.alpha or (pix.colorspace is not None and pix.colorspace.n != 3):
+        rgb = fitz.Pixmap(fitz.csRGB, pix)
+    else:
+        rgb = pix
+    try:
+        from PIL import Image  # type: ignore
+
+        img = Image.frombytes("RGB", (rgb.width, rgb.height), rgb.samples)
+        longest = max(img.width, img.height)
+        if max_edge > 0 and longest > max_edge:
+            scale = max_edge / float(longest)
+            img = img.resize(
+                (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+        img.save(out_path, format="JPEG", quality=quality, optimize=True)
+    except Exception:
+        rgb.save(str(out_path))
+
+
+def _clean_md_caption(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    return cleaned.replace("[", "\\[").replace("]", "\\]")
+
+
+def _is_garbage_ocr_line(text: str) -> bool:
+    """Detect pure photo-plate OCR noise lines like `\\\\ 1111111 u,111 J .'1 11`."""
+    t = text.strip()
+    if not t:
+        return True
+    alpha_digits = re.findall(r"[A-Za-z0-9]", t)
+    if len(alpha_digits) < 3:
+        return True
+    real_words = re.findall(r"[A-Za-z]{3,}", t)
+    if not real_words and len(t) >= 8:
+        return True
+    weird = len(WEIRD_OCR_SYMBOL_RE.findall(t))
+    if weird >= 2 and (weird / max(1, len(t))) >= 0.08:
+        return True
+    return False
+
+
+@dataclass
+class _ExtractedFigure:
+    y0: float
+    x0: float
+    y1: float
+    x1: float
+    rel_path: str
+    caption: str = ""
+    is_photo_plate: bool = False
+
+
+def _extract_native_page_images(
+    doc: "fitz.Document",
+    page: "fitz.Page",
+    page_1: int,
+    xref_page_counts: Dict[int, int],
+    has_text_layer: bool,
+    media_dir: Path,
+    media_prefix: str,
+    max_edge: int = 1600,
+) -> List[_ExtractedFigure]:
+    """Extract non-watermark, non-icon, non-fullpage-scan embedded images from a PDF page."""
+    rect = page.rect
+    page_area = max(1.0, rect.width * rect.height)
+    figures: List[_ExtractedFigure] = []
+    seen_rects: List[Tuple[float, float, float, float]] = []
+    img_counter = 0
+
+    try:
+        raw_images = page.get_images(full=True)
+    except Exception:
+        return figures
+
+    for img in raw_images:
+        xref = int(img[0])
+        img_w, img_h = int(img[2]), int(img[3])
+        if img_w < 96 or img_h < 96:
+            continue
+        # Skip repeated watermarks / running logos appearing across 3+ pages
+        if doc.page_count >= 3 and xref_page_counts.get(xref, 0) >= 3:
+            continue
+        try:
+            rects = page.get_image_rects(xref)
+        except Exception:
+            continue
+        for r in rects:
+            inter = r & rect
+            if inter.is_empty:
+                continue
+            cov = (inter.width * inter.height) / page_area
+            if cov < 0.015:
+                continue
+            if has_text_layer and cov >= 0.85:
+                continue
+            # Deduplicate identical placement rects
+            key = (round(inter.x0, 1), round(inter.y0, 1), round(inter.x1, 1), round(inter.y1, 1))
+            if key in seen_rects:
+                continue
+            seen_rects.append(key)
+
+            try:
+                pix = fitz.Pixmap(doc, xref)
+            except Exception:
+                continue
+            img_counter += 1
+            fname = f"p{page_1:04d}_img{img_counter:02d}.jpg"
+            _save_jpeg_capped(pix, media_dir / fname, max_edge=max_edge, quality=88)
+            prefix = media_prefix.rstrip("/")
+            rel = f"{prefix}/{fname}" if prefix else fname
+            figures.append(
+                _ExtractedFigure(
+                    y0=float(inter.y0),
+                    x0=float(inter.x0),
+                    y1=float(inter.y1),
+                    x1=float(inter.x1),
+                    rel_path=rel,
+                )
+            )
+    return figures
+
+
+def _bind_page_captions(
+    figures: List[_ExtractedFigure],
+    lines: List[_LineBox],
+    median_font_size: float,
+) -> Tuple[set[int], int]:
+    """Bind nearby caption lines to extracted figures; returns (consumed_line_indices, captions_bound)."""
+    if not figures or not lines:
+        return set(), 0
+    consumed: set[int] = set()
+    bound_count = 0
+    for fig in figures:
+        if fig.is_photo_plate:
+            continue
+        fw = max(1.0, fig.x1 - fig.x0)
+        page_h = max(1.0, lines[0].page_height)
+        best_idx: Optional[int] = None
+        best_score = float("inf")
+        for idx, ln in enumerate(lines):
+            if idx in consumed:
+                continue
+            txt = ln.text.strip()
+            if not txt or len(txt) > 180:
+                continue
+            lw = max(1.0, ln.x1 - ln.x0)
+            overlap_x = min(fig.x1, ln.x1) - max(fig.x0, ln.x0)
+            if overlap_x <= 0 or (overlap_x / min(fw, lw)) < 0.25:
+                continue
+            is_below = ln.y0 >= fig.y1 - 8.0 and (ln.y0 - fig.y1) <= 0.08 * page_h
+            is_above = fig.y0 >= ln.y1 - 8.0 and (fig.y0 - ln.y1) <= 0.05 * page_h
+            if not (is_below or is_above):
+                continue
+            v_dist = max(0.0, (ln.y0 - fig.y1) if is_below else (fig.y0 - ln.y1))
+            has_cap_prefix = bool(CAPTION_PREFIX_RE.match(txt))
+            is_smaller = ln.font_size > 0 and ln.font_size <= median_font_size * 0.96
+            is_short = len(txt) <= 100
+            if not (has_cap_prefix or is_smaller or (is_short and not _ends_sentence(txt)) or (is_short and is_below and v_dist <= 0.035 * page_h)):
+                continue
+            score = v_dist + (0.0 if is_below else 20.0) - (18.0 if has_cap_prefix else 0.0)
+            if score < best_score:
+                best_score = score
+                best_idx = idx
+        if best_idx is not None:
+            consumed.add(best_idx)
+            fig.caption = _clean_md_caption(lines[best_idx].text)
+            bound_count += 1
+    return consumed, bound_count
+
+
+def extract_pdf_to_markdown(
+    pdf_path: str,
+    out_path: str,
+    skip_headers_footers: bool = True,
+    ocr_override_json: Optional[str] = None,
+    start_page: Optional[int] = None,
+    end_page: Optional[int] = None,
+    media_dir: Optional[str] = None,
+    embed_photo_plates: bool = False,
+    media_prefix: str = "media",
+    image_max_edge: int = 1600,
+) -> Dict[str, object]:
+    """Extract PDF into clean Markdown using PyMuPDF coordinates, fuzzy header removal, images & captions."""
+    if fitz is None:
+        raise ImportError("PyMuPDF (fitz) is not installed.")
+    t0 = time.perf_counter()
+    target = Path(pdf_path).expanduser()
+    if not target.is_file():
+        raise FileNotFoundError(f"File not found: {target}")
+
+    media_path = Path(media_dir).expanduser() if media_dir else None
+    if media_path is not None:
+        media_path.mkdir(parents=True, exist_ok=True)
+
+    overrides: Dict[int, str] = {}
+    if ocr_override_json:
+        ov_path = Path(ocr_override_json).expanduser()
+        if ov_path.is_file():
+            raw_ov = json.loads(ov_path.read_text(encoding="utf-8"))
+            if isinstance(raw_ov, dict):
+                for k, v in raw_ov.items():
+                    try:
+                        overrides[int(k)] = str(v)
+                    except (TypeError, ValueError):
+                        pass
+
+    doc = fitz.open(str(target))
+    try:
+        total_pages = doc.page_count
+        p_start = max(0, (start_page - 1) if start_page else 0)
+        p_end = min(total_pages, end_page if end_page else total_pages)
+
+        # Pre-scan xref page occurrences to filter repeated watermarks/logos & identify photo-plate pages.
+        xref_pages: Dict[int, set] = {}
+        page_char_counts: List[int] = []
+        page_covs: List[float] = []
+        page_noises: List[float] = []
+        if media_path is not None or embed_photo_plates:
+            for idx in range(total_pages):
+                pg = doc[idx]
+                txt = pg.get_text("text") or ""
+                cc, _, ns, _ = _compute_page_text_metrics(txt)
+                page_char_counts.append(cc)
+                page_noises.append(ns)
+                page_covs.append(_page_max_image_coverage(pg))
+                try:
+                    for im in pg.get_images(full=True):
+                        xref_pages.setdefault(int(im[0]), set()).add(idx)
+                except Exception:
+                    pass
+        xref_page_counts = {x: len(s) for x, s in xref_pages.items()}
+        substantial_ccs = [c for c in page_char_counts if c >= 100]
+        has_overall_text_layer = len(substantial_ccs) >= max(1, int(total_pages * 0.2)) if total_pages > 0 else False
+        median_text_chars = float(statistics.median(substantial_ccs)) if substantial_ccs else 0.0
+        photo_char_cap = max(160.0, min(550.0, median_text_chars * 0.32)) if median_text_chars >= 600.0 else 160.0
+        photo_plate_set: set[int] = set()
+        if page_char_counts:
+            for idx in range(total_pages):
+                cc, ns, cov = page_char_counts[idx], page_noises[idx], page_covs[idx]
+                if cc < 30 and has_overall_text_layer and cov >= 0.55:
+                    photo_plate_set.add(idx + 1)
+                elif has_overall_text_layer and cov >= 0.60 and (cc < photo_char_cap or (cc < median_text_chars * 0.50 and ns >= 0.10)):
+                    photo_plate_set.add(idx + 1)
+
+        # Build TOC lookup: 0-based page -> list of (level, normalized_title, raw_title)
+        toc_by_page: Dict[int, List[Tuple[int, str, str]]] = {}
+        toc_used = 0
+        for level, title, page_num in doc.get_toc(simple=True):
+            p_idx = int(page_num) - 1
+            if p_start <= p_idx < p_end:
+                t_clean = str(title).strip()
+                if t_clean:
+                    toc_by_page.setdefault(p_idx, []).append((max(1, min(3, int(level))), _normalize_hf_key(t_clean), t_clean))
+
+        raw_pages: List[List[_LineBox]] = []
+        for idx in range(p_start, p_end):
+            page_1 = idx + 1
+            if page_1 in overrides:
+                raw_pages.append([])
+            else:
+                raw_pages.append(_extract_page_lines(doc[idx], idx))
+
+        hf_clusters = _find_fuzzy_hf_clusters(raw_pages) if skip_headers_footers else []
+        headers_removed = 0
+        images_extracted = 0
+        captions_bound = 0
+        photo_plates_embedded = 0
+        skipped_photo_plates = 0
+
+        # Estimate global body font size, line gap, left/right margins from non-edge lines.
+        all_sizes: List[float] = []
+        all_gaps: List[float] = []
+        all_x0: List[float] = []
+        all_x1: List[float] = []
+
+        filtered_pages: List[Tuple[int, List[_LineBox]]] = []
+        for offset, lines in enumerate(raw_pages):
+            p_idx = p_start + offset
+            kept: List[_LineBox] = []
+            for ln in lines:
+                frac = ln.y_mid / max(1.0, ln.page_height)
+                if skip_headers_footers and (frac <= 0.11 or frac >= 0.89):
+                    if _is_page_number_like(ln.text):
+                        headers_removed += 1
+                        continue
+                    if hf_clusters and len(ln.text) <= 90 and _matches_hf_cluster(ln.text, hf_clusters):
+                        headers_removed += 1
+                        continue
+                kept.append(ln)
+
+            if kept:
+                prev_ln: Optional[_LineBox] = None
+                for ln in kept:
+                    if ln.font_size > 0:
+                        all_sizes.append(ln.font_size)
+                    if len(ln.text) >= 18:
+                        all_x0.append(ln.x0)
+                        all_x1.append(ln.x1)
+                    if prev_ln is not None and abs(ln.x0 - prev_ln.x0) < 40.0 and ln.y0 > prev_ln.y0:
+                        gap = ln.y0 - prev_ln.y0
+                        if 4.0 <= gap <= 48.0:
+                            all_gaps.append(gap)
+                    prev_ln = ln
+            filtered_pages.append((p_idx, kept))
+
+        median_font_size = statistics.median(all_sizes) if all_sizes else 11.0
+        median_line_gap = statistics.median(all_gaps) if all_gaps else (median_font_size * 1.25)
+        if all_x0:
+            sorted_x0 = sorted(all_x0)
+            body_left_x = sorted_x0[int(len(sorted_x0) * 0.15)]
+        else:
+            body_left_x = 0.0
+        if all_x1:
+            sorted_x1 = sorted(all_x1)
+            body_right_x = sorted_x1[int(len(sorted_x1) * 0.90)]
+        else:
+            body_right_x = 500.0
+        body_width = max(120.0, body_right_x - body_left_x)
+        heading_font_thresh = median_font_size * 1.25
+        indent_thresh = max(8.0, 0.75 * median_font_size)
+
+        blocks: List[str] = []
+        block_is_heading: List[bool] = []
+        seen_first_heading = False
+
+        for p_idx, kept in filtered_pages:
+            page_1 = p_idx + 1
+            if page_1 in overrides:
+                ov_txt = overrides[page_1].strip()
+                if ov_txt:
+                    blocks.append(ov_txt)
+                    block_is_heading.append(ov_txt.startswith("#"))
+                continue
+
+            is_plate = page_1 in photo_plate_set
+            if is_plate:
+                clean_plate_lines = [ln.text.strip() for ln in kept if not _is_garbage_ocr_line(ln.text)]
+                if embed_photo_plates and media_path is not None:
+                    pg = doc[p_idx]
+                    scale = 180.0 / 72.0
+                    pix = pg.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                    fname = f"p{page_1:04d}_plate.jpg"
+                    _save_jpeg_capped(pix, media_path / fname, max_edge=image_max_edge, quality=88)
+                    prefix = media_prefix.rstrip("/")
+                    rel = f"{prefix}/{fname}" if prefix else fname
+                    cap = _clean_md_caption(" ".join(clean_plate_lines)[:200]) if clean_plate_lines else ""
+                    blocks.append(f"![{cap}]({rel})")
+                    block_is_heading.append(True)
+                    photo_plates_embedded += 1
+                    images_extracted += 1
+                    if cap:
+                        captions_bound += 1
+                else:
+                    skipped_photo_plates += 1
+                    if clean_plate_lines:
+                        blocks.append(" ".join(clean_plate_lines))
+                        block_is_heading.append(False)
+                continue
+
+            # Extract native non-fullpage embedded figures & bind captions
+            page_figs: List[_ExtractedFigure] = []
+            consumed_caption_indices: set[int] = set()
+            if media_path is not None:
+                page_figs = _extract_native_page_images(
+                    doc=doc,
+                    page=doc[p_idx],
+                    page_1=page_1,
+                    xref_page_counts=xref_page_counts,
+                    has_text_layer=has_overall_text_layer,
+                    media_dir=media_path,
+                    media_prefix=media_prefix,
+                    max_edge=image_max_edge,
+                )
+                images_extracted += len(page_figs)
+                if page_figs and kept:
+                    consumed_caption_indices, bound = _bind_page_captions(page_figs, kept, median_font_size)
+                    captions_bound += bound
+                page_figs.sort(key=lambda f: f.y0)
+
+            if not kept and not page_figs:
+                continue
+
+            # Compute per-page left margin if available (odd/even pages often shift horizontally in scanned books!).
+            page_x0s = sorted(ln.x0 for ln in kept if len(ln.text) >= 18)
+            page_x1s = sorted(ln.x1 for ln in kept if len(ln.text) >= 18)
+            page_left_x = page_x0s[int(len(page_x0s) * 0.15)] if len(page_x0s) >= 4 else body_left_x
+            page_right_x = page_x1s[int(len(page_x1s) * 0.90)] if len(page_x1s) >= 4 else body_right_x
+            page_body_width = max(120.0, page_right_x - page_left_x)
+
+            toc_entries = toc_by_page.get(p_idx, [])
+            prev_ln: Optional[_LineBox] = None
+            fig_cursor = 0
+
+            def _emit_figs_before(y_limit: float) -> None:
+                nonlocal fig_cursor, prev_ln
+                while fig_cursor < len(page_figs) and page_figs[fig_cursor].y0 <= y_limit:
+                    fig = page_figs[fig_cursor]
+                    blocks.append(f"![{fig.caption}]({fig.rel_path})")
+                    block_is_heading.append(True)
+                    prev_ln = None
+                    fig_cursor += 1
+
+            for idx_in_page, ln in enumerate(kept):
+                if idx_in_page in consumed_caption_indices:
+                    continue
+                _emit_figs_before(ln.y0)
+                txt = ln.text.strip()
+                if not txt:
+                    continue
+
+                # Check TOC title match first
+                matched_toc_level: Optional[int] = None
+                if toc_entries and len(txt) <= 100:
+                    norm_ln = _normalize_hf_key(txt)
+                    for lvl, norm_t, _raw in toc_entries:
+                        if norm_t and norm_ln and (norm_ln == norm_t or difflib.SequenceMatcher(None, norm_ln, norm_t).ratio() >= 0.85):
+                            matched_toc_level = lvl
+                            toc_used += 1
+                            break
+
+                is_large_heading = (
+                    ln.font_size >= heading_font_thresh
+                    and len(txt) <= 80
+                    and not txt.endswith((".", "。", ",", "，", ";", "；"))
+                )
+
+                if matched_toc_level is not None or is_large_heading:
+                    lvl = matched_toc_level if matched_toc_level is not None else (1 if not seen_first_heading else 2)
+                    seen_first_heading = True
+                    blocks.append(f"{'#' * lvl} {txt}")
+                    block_is_heading.append(True)
+                    prev_ln = ln
+                    continue
+
+                is_indented = (ln.x0 - page_left_x) > indent_thresh
+                is_list = _is_list_marker(txt)
+
+                # Cross-page continuation merge
+                if idx_in_page == 0 and blocks and not block_is_heading[-1]:
+                    if not is_indented and not is_list and not _ends_sentence(blocks[-1]):
+                        blocks[-1] = _join_wrapped_lines(blocks[-1], txt)
+                        prev_ln = ln
+                        continue
+                    blocks.append(txt)
+                    block_is_heading.append(False)
+                    prev_ln = ln
+                    continue
+
+                if prev_ln is not None and blocks and not block_is_heading[-1]:
+                    vertical_gap = ln.y0 - prev_ln.y0
+                    large_gap = vertical_gap > (1.38 * median_line_gap)
+                    prev_short = prev_ln.x1 < (page_right_x - 0.16 * page_body_width)
+                    prev_ended = _ends_sentence(blocks[-1])
+
+                    if large_gap or is_indented or is_list or _is_list_marker(blocks[-1]) or (prev_short and prev_ended):
+                        blocks.append(txt)
+                        block_is_heading.append(False)
+                    else:
+                        blocks[-1] = _join_wrapped_lines(blocks[-1], txt)
+                else:
+                    blocks.append(txt)
+                    block_is_heading.append(False)
+
+                prev_ln = ln
+
+            _emit_figs_before(float("inf"))
+
+        markdown = "\n\n".join(blocks).strip()
+        out = Path(out_path).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(markdown, encoding="utf-8")
+
+        return {
+            "page_count": p_end - p_start,
+            "total_pages": total_pages,
+            "char_count": len(markdown),
+            "headers_removed": headers_removed,
+            "paragraphs_count": len(blocks),
+            "toc_headings_used": toc_used,
+            "images_extracted": images_extracted,
+            "captions_bound": captions_bound,
+            "photo_plates_embedded": photo_plates_embedded,
+            "skipped_photo_plates": skipped_photo_plates,
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+            "output_path": str(out),
+        }
+    finally:
+        doc.close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Picktype PyMuPDF inspector & coordinate extractor")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--inspect", dest="inspect_path", help="Inspect PDF quality and output JSON report")
+    group.add_argument("--extract", dest="extract_path", help="Extract PDF to structured Markdown")
+    parser.add_argument("--out", dest="out_path", help="Output Markdown path for --extract")
+    parser.add_argument("--skip-headers-footers", action="store_true", help="Remove fuzzy-clustered headers & footers")
+    parser.add_argument("--ocr-override-json", dest="ocr_override_json", help="JSON map {page_1based: text}")
+    parser.add_argument("--start-page", type=int, default=None, help="Optional 1-based start page")
+    parser.add_argument("--end-page", type=int, default=None, help="Optional 1-based end page")
+    parser.add_argument("--media-dir", dest="media_dir", default=None, help="Extract embedded images to this folder")
+    parser.add_argument("--media-prefix", dest="media_prefix", default="media", help="Markdown relative media prefix")
+    parser.add_argument("--embed-photo-plates", action="store_true", help="Embed full-page photo plates as HD images")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.inspect_path:
+            res = inspect_pdf(args.inspect_path)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if not args.out_path:
+            parser.error("--out is required with --extract")
+        res = extract_pdf_to_markdown(
+            args.extract_path,
+            args.out_path,
+            skip_headers_footers=args.skip_headers_footers,
+            ocr_override_json=args.ocr_override_json,
+            start_page=args.start_page,
+            end_page=args.end_page,
+            media_dir=args.media_dir,
+            embed_photo_plates=args.embed_photo_plates,
+            media_prefix=args.media_prefix,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except ImportError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    except Exception as exc:  # pragma: no cover
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

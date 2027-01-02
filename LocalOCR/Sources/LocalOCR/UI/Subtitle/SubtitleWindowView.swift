@@ -35,6 +35,9 @@ struct SubtitleWindowView: View {
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
 
     private var isDropTargeted: Bool { uiState.subtitleDropTargeted }
+    private var isSubtitleOnlyQueue: Bool {
+        !subtitleManager.items.isEmpty && subtitleManager.items.allSatisfy(\.isSubtitleFile)
+    }
 
     private var whisperChoices: [DiscoveredModel] {
         var list = uiState.installedModels.models(for: .transcribe)
@@ -196,41 +199,50 @@ struct SubtitleWindowView: View {
 
     private var optionsGrid: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Text(t("识别语言", "Source Lang"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: $settings.subtitleLanguage) {
-                        ForEach(SubtitleLanguage.allCases) { item in
-                            Text(item.localizedDisplayName(lang)).tag(item)
+            if isSubtitleOnlyQueue {
+                StatusLine(
+                    t("当前队列仅含已有字幕文件，将跳过语音转写，直接执行纠错、精校与翻译", "Subtitle files only — skipping audio transcription and running proofread/translate directly"),
+                    kind: .info
+                )
+            } else {
+                HStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        Text(t("识别语言", "Source Lang"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $settings.subtitleLanguage) {
+                            ForEach(SubtitleLanguage.allCases) { item in
+                                Text(item.localizedDisplayName(lang)).tag(item)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(width: 116)
+                        .disabled(subtitleManager.jobState.isRunning)
                     }
-                    .labelsHidden()
-                    .frame(width: 116)
-                    .disabled(subtitleManager.jobState.isRunning)
-                }
 
-                HStack(spacing: 8) {
-                    Text(t("Whisper 模型", "Whisper Model"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: $settings.subtitleModel) {
-                        ForEach(whisperChoices) { m in
-                            Text(m.pickerLabel).tag(m.id)
+                    HStack(spacing: 8) {
+                        Text(t("Whisper 模型", "Whisper Model"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $settings.subtitleModel) {
+                            ForEach(whisperChoices) { m in
+                                Text(m.pickerLabel).tag(m.id)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(1)
+                        .disabled(subtitleManager.jobState.isRunning)
                     }
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(1)
-                    .disabled(subtitleManager.jobState.isRunning)
                 }
+                .id("subTranscribe")
+                .searchHighlight(uiState.subtitleHighlightedSection == "subTranscribe")
             }
-            .id("subTranscribe")
-            .searchHighlight(uiState.subtitleHighlightedSection == "subTranscribe")
 
             VStack(alignment: .leading, spacing: 8) {
-                SpeakerLabelsControl(settings: settings, disabled: subtitleManager.jobState.isRunning, onOpenModels: openModels)
+                if !isSubtitleOnlyQueue {
+                    SpeakerLabelsControl(settings: settings, disabled: subtitleManager.jobState.isRunning, onOpenModels: openModels)
+                }
 
                 HStack(spacing: 8) {
                     Text(t("这次用的词", "Terms for this job"))
@@ -682,7 +694,8 @@ struct SubtitleWindowView: View {
             settings: settings,
             ffmpegReady: uiState.envStatusFFmpegOK,
             whisperReady: uiState.envStatusWhisperOK || !whisperChoices.isEmpty,
-            lexiconCount: lexCount
+            lexiconCount: lexCount,
+            subtitleFilesOnly: isSubtitleOnlyQueue
         )
         let snap = uiState.pipelineTelemetry.snapshot(for: .subtitles)
         return InteractivePipelineView(

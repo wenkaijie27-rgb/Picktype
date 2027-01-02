@@ -29,6 +29,7 @@ public final class DocumentConverterUIState {
     public var previewDetectedLanguage = ""
     public var previewIsLoading = false
     public var previewError: String? = nil
+    public var inspectedReportItemID: UUID? = nil
     public var excludedChapterLinesByPath: [String: Set<Int>] = [:]
     public var excludedChapterLines: Set<Int> {
         get { excludedChapterLinesByPath[previewSourcePath] ?? [] }
@@ -230,6 +231,7 @@ public struct DocumentConverterWorkbenchView: View {
     public let onOpenTranslationSettings: (() -> Void)?
     public let onOpenPolishSettings: (() -> Void)?
     public let onRoutedMediaURLs: (([URL]) -> Void)?
+    public let onSendToBatchOCR: (([URL]) -> Void)?
     public let pipelineTelemetry: PipelineTelemetryStore?
     public let pipelineUI: PipelineStripUIState?
     private let toolInstaller = ToolBinaryInstaller.shared
@@ -247,7 +249,8 @@ public struct DocumentConverterWorkbenchView: View {
         pipelineUI: PipelineStripUIState? = nil,
         onOpenTranslationSettings: (() -> Void)? = nil,
         onOpenPolishSettings: (() -> Void)? = nil,
-        onRoutedMediaURLs: (([URL]) -> Void)? = nil
+        onRoutedMediaURLs: (([URL]) -> Void)? = nil,
+        onSendToBatchOCR: (([URL]) -> Void)? = nil
     ) {
         self.service = service
         self.uiState = uiState
@@ -262,6 +265,7 @@ public struct DocumentConverterWorkbenchView: View {
         self.onOpenTranslationSettings = onOpenTranslationSettings
         self.onOpenPolishSettings = onOpenPolishSettings
         self.onRoutedMediaURLs = onRoutedMediaURLs
+        self.onSendToBatchOCR = onSendToBatchOCR
     }
 
     private var lang: AppLanguage { settings.appLanguage }
@@ -327,6 +331,16 @@ public struct DocumentConverterWorkbenchView: View {
         }
         .sheet(isPresented: $uiState.showChapterPreviewSheet) {
             chapterPreviewSheet
+        }
+        .sheet(isPresented: Binding(
+            get: { uiState.inspectedReportItemID != nil },
+            set: { if !$0 { uiState.inspectedReportItemID = nil } }
+        )) {
+            if let id = uiState.inspectedReportItemID,
+               let item = service.items.first(where: { $0.id == id }),
+               let report = item.qualityReport {
+                qualityReportSheet(item: item, report: report)
+            }
         }
     }
 
@@ -605,6 +619,12 @@ public struct DocumentConverterWorkbenchView: View {
                     )
                     .toggleStyle(.checkbox)
                 }
+
+                Toggle(
+                    t("将 PDF 整页照片图版作为高清插图嵌入 EPUB", "Embed full-page PDF photo plates as HD figures"),
+                    isOn: $uiState.options.pdfEmbedFullPagePhotoPlates
+                )
+                .toggleStyle(.checkbox)
 
                 Toggle(
                     t("网页输入仅提取正文（过滤导航与脚本）", "Extract main article from HTML inputs"),
@@ -1120,62 +1140,168 @@ public struct DocumentConverterWorkbenchView: View {
     }
 
     private func queueRow(_ item: DocumentConversionItem) -> some View {
-        HStack(spacing: DS.Space.m) {
-            Image(systemName: "doc.text.fill")
-                .foregroundStyle(.secondary)
-                .frame(width: 20)
-
-            VStack(alignment: .leading, spacing: DS.Space.xs) {
-                Text(item.inputURL.lastPathComponent)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                HStack(spacing: DS.Space.s) {
-                    if let probe = item.probe {
-                        Text(probe.localizedSummary(lang))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    statusLabel(item.status)
-                }
-            }
-
-            Spacer(minLength: DS.Space.s)
-
-            if case .completed(let outURL, _, _, let route) = item.status {
-                TagLabel(route.badgeLabel(lang), color: .green)
-                Button {
-                    NSWorkspace.shared.open(outURL)
-                } label: {
-                    Image(systemName: "arrow.up.right.square")
-                }
-                .buttonStyle(.borderless)
-                .help(t("打开文件", "Open file"))
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([outURL])
-                } label: {
-                    Image(systemName: "folder")
-                }
-                .buttonStyle(.borderless)
-                .help(t("在 Finder 中显示", "Reveal in Finder"))
-            }
-
-            Button {
-                if item.status.isBusy {
-                    service.cancelItem(id: item.id)
-                } else {
-                    service.removeItem(id: item.id)
-                }
-            } label: {
-                Image(systemName: item.status.isBusy ? "stop.circle" : "xmark.circle")
+        VStack(alignment: .leading, spacing: DS.Space.s) {
+            HStack(spacing: DS.Space.m) {
+                Image(systemName: "doc.text.fill")
                     .foregroundStyle(.secondary)
+                    .frame(width: 20)
+
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text(item.inputURL.lastPathComponent)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    HStack(spacing: DS.Space.s) {
+                        if let probe = item.probe {
+                            Text(probe.localizedSummary(lang))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        statusLabel(item.status)
+                    }
+                }
+
+                Spacer(minLength: DS.Space.s)
+
+                if case .completed(let outURL, _, _, let route) = item.status {
+                    if let report = item.qualityReport, report.hasNotableDetails {
+                        Button {
+                            uiState.inspectedReportItemID = item.id
+                        } label: {
+                            HStack(spacing: DS.Space.xs) {
+                                Image(systemName: "checkmark.seal")
+                                Text(report.compactBadgeText(lang))
+                            }
+                            .font(.caption2.weight(.medium))
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .help(t("查看转换质检报告", "View conversion report"))
+                    }
+                    TagLabel(route.badgeLabel(lang), color: .green)
+                    Button {
+                        NSWorkspace.shared.open(outURL)
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(t("打开文件", "Open file"))
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([outURL])
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(t("在 Finder 中显示", "Reveal in Finder"))
+                }
+
+                Button {
+                    if item.status.isBusy {
+                        service.cancelItem(id: item.id)
+                    } else {
+                        service.removeItem(id: item.id)
+                    }
+                } label: {
+                    Image(systemName: item.status.isBusy ? "stop.circle" : "xmark.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
             }
-            .buttonStyle(.borderless)
+
+            if let report = item.pdfInspection, report.needsUserAttention {
+                pdfInspectionBanner(item: item, report: report)
+            }
         }
         .padding(.horizontal, DS.Space.m)
         .padding(.vertical, DS.Space.s)
         .background(Color.primary.opacity(DS.Surface.fill), in: RoundedRectangle(cornerRadius: DS.Radius.medium, style: .continuous))
+    }
+
+    private func pdfInspectionBanner(item: DocumentConversionItem, report: PDFInspectionReport) -> some View {
+        let tint: Color = report.verdict == .scannedUnOCRd ? .red : .orange
+        let metrics = report.localizedMetricsSummary(lang)
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.s) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(tint)
+                Text(report.verdict.localizedTitle(lang))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                TagLabel(t("健康度 \(report.healthScore)/100", "Health \(report.healthScore)/100"), color: tint)
+                if !metrics.isEmpty {
+                    Text(metrics)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: DS.Space.s) {
+                Button {
+                    service.setPDFActionChoice(for: item.id, choice: .reOCRAbnormalPages)
+                } label: {
+                    Label(PDFInspectionActionChoice.reOCRAbnormalPages.localizedTitle(lang), systemImage: "doc.viewfinder")
+                        .font(.caption2.weight(.semibold))
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .tint(item.pdfActionChoice == .reOCRAbnormalPages ? .accentColor : .secondary)
+
+                Button {
+                    service.setPDFActionChoice(for: item.id, choice: .deepCleanTextLayer)
+                } label: {
+                    Label(PDFInspectionActionChoice.deepCleanTextLayer.localizedTitle(lang), systemImage: "sparkles")
+                        .font(.caption2.weight(.semibold))
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .tint(item.pdfActionChoice == .deepCleanTextLayer ? .accentColor : .secondary)
+
+                if let onSendToBatchOCR {
+                    Button {
+                        onSendToBatchOCR([item.inputURL])
+                        service.removeItem(id: item.id)
+                    } label: {
+                        Label(PDFInspectionActionChoice.sendToBatchOCR.localizedTitle(lang), systemImage: "arrow.up.forward.square")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer(minLength: 0)
+                if item.pdfActionChoice == nil && settings.docConvertAutoOCRMissingPages && !report.emptyPages.isEmpty {
+                    Text(t("转换时自动补跑缺字页", "Auto-OCR on convert"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !report.photoPlatePages.isEmpty && !uiState.options.pdfEmbedFullPagePhotoPlates {
+                Text(t(
+                    "含 \(report.photoPlatePages.count) 页图版：默认仅留文字，可在上方开启整页嵌入",
+                    "\(report.photoPlatePages.count) photo plates: text only; enable plate embed above"
+                ))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .help(t(
+                    "逐张裁图请使用完整版「内置视觉版面」解析框架",
+                    "Use Full Layout Vision to split individual photos"
+                ))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, DS.Space.s)
+        .padding(.vertical, DS.Space.xs)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+        }
     }
 
     @ViewBuilder
@@ -1270,6 +1396,19 @@ public struct DocumentConverterWorkbenchView: View {
 
     // MARK: - File Pickers & Drop
 
+    private var activeSourceKind: DocumentSourceKind {
+        if let busy = service.items.first(where: { $0.status.isBusy }) {
+            return DocumentSourceKind.infer(fromExtension: busy.inputURL.pathExtension)
+        }
+        if let pending = service.items.first(where: { !$0.status.isCompleted }) {
+            return DocumentSourceKind.infer(fromExtension: pending.inputURL.pathExtension)
+        }
+        if let first = service.items.first {
+            return DocumentSourceKind.infer(fromExtension: first.inputURL.pathExtension)
+        }
+        return .structured
+    }
+
     private func documentPipelineStrip(ui: PipelineStripUIState) -> some View {
         let bp = PipelineBlueprintFactory.documentConvert(
             settings: settings,
@@ -1277,6 +1416,7 @@ public struct DocumentConverterWorkbenchView: View {
             isLite: isLite,
             pandocReady: service.isPandocAvailable,
             typstReady: service.isTypstAvailable,
+            sourceKind: activeSourceKind,
             lang: lang
         )
         let snap = pipelineTelemetry?.snapshot(for: .documentConvert) ?? .idle
@@ -1288,6 +1428,15 @@ public struct DocumentConverterWorkbenchView: View {
             hoverStyle: settings.buttonHoverStyle,
             onToggleNode: { stage, enabled in
                 switch stage {
+                case .docClean:
+                    uiState.options.cleanConvertedMarkdown = enabled
+                    return .applied()
+                case .docStructure:
+                    if uiState.options.outputFormat == .epub {
+                        uiState.options.epubAutoDetectChapters = enabled
+                        return .applied()
+                    }
+                    return .blocked(reason: t("仅 EPUB 输出可关闭分章", "Only EPUB output can toggle chapters"))
                 case .docPolish:
                     if enabled && !isPolishBackendAvailable {
                         let reason: String = {
@@ -1317,7 +1466,7 @@ public struct DocumentConverterWorkbenchView: View {
             },
             onSelectNode: { node in
                 switch node.id {
-                case .docParse:
+                case .docInspect, .docExtract, .docClean, .docStructure, .docParse:
                     uiState.showParseSection = true
                     uiState.focusSection("docParse")
                 case .docPolish, .docTranslate:
@@ -1556,6 +1705,104 @@ public struct DocumentConverterWorkbenchView: View {
         }
         .padding(DS.Space.l)
         .frame(width: 620, height: 480)
+    }
+
+    // MARK: - Quality Report Sheet
+
+    private func qualityReportSheet(item: DocumentConversionItem, report: DocumentConversionQualityReport) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.m) {
+            HStack(spacing: DS.Space.m) {
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text(t("转换质检报告", "Conversion Quality Report"))
+                        .font(.headline)
+                    Text(item.inputURL.lastPathComponent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Button(t("完成", "Done")) {
+                    uiState.inspectedReportItemID = nil
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: DS.Space.s) {
+                    if let enc = report.detectedEncoding {
+                        reportRow(t("源编码", "Encoding"), enc)
+                    }
+                    if report.chaptersDetected > 0 {
+                        reportRow(t("识别章节", "Chapters"), "\(report.chaptersDetected)")
+                    }
+                    if report.reOCRdPagesCount > 0 {
+                        reportRow(t("补跑 OCR 页数", "Re-OCR pages"), "\(report.reOCRdPagesCount)")
+                    }
+                    if report.headersRemoved > 0 {
+                        reportRow(t("移除页眉页脚", "Headers removed"), "\(report.headersRemoved)")
+                    }
+                    if report.ocrWordsRepaired > 0 {
+                        reportRow(t("离线修复词数", "OCR words fixed"), "\(report.ocrWordsRepaired)")
+                    }
+                    if report.blankLinesCollapsed > 0 {
+                        reportRow(t("折叠多余空行", "Blanks collapsed"), "\(report.blankLinesCollapsed)")
+                    }
+                    if report.imagesExtracted > 0 {
+                        reportRow(t("提取内嵌插图", "Images extracted"), "\(report.imagesExtracted)")
+                    }
+                    if report.captionsBound > 0 {
+                        reportRow(t("绑定图注数量", "Captions bound"), "\(report.captionsBound)")
+                    }
+                    if report.photoPlatesEmbedded > 0 {
+                        reportRow(t("嵌入整页图版", "Photo plates"), "\(report.photoPlatesEmbedded)")
+                    }
+                    if report.obsidianImagesResolved > 0 {
+                        reportRow(t("解析双链图片", "Wiki images"), "\(report.obsidianImagesResolved)")
+                    }
+                    if report.remoteImagesLocalized > 0 {
+                        reportRow(t("下载网页图片", "Web images"), "\(report.remoteImagesLocalized)")
+                    }
+                    if report.l2PolishedBlocks > 0 {
+                        reportRow(t("L2 精修段落", "L2 polished"), "\(report.l2PolishedBlocks)")
+                    }
+                    if report.l2SkippedCleanBlocks > 0 {
+                        reportRow(t("直通干净段落", "Clean kept verbatim"), "\(report.l2SkippedCleanBlocks)")
+                    }
+
+                    if !report.warnings.isEmpty {
+                        Divider()
+                        Text(t("提示", "Notes"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        ForEach(Array(report.warnings.enumerated()), id: \.offset) { _, msg in
+                            StatusLine(msg, kind: .warning)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .macOSScrollGutter(leading: DS.Space.xs, bottom: DS.Space.s)
+        }
+        .padding(DS.Space.l)
+        .frame(width: 440, height: 360)
+    }
+
+    private func reportRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.callout.monospacedDigit().weight(.medium))
+        }
+        .padding(.horizontal, DS.Space.s)
+        .padding(.vertical, DS.Space.xs)
+        .background(Color.primary.opacity(DS.Surface.fill), in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous))
     }
 
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {

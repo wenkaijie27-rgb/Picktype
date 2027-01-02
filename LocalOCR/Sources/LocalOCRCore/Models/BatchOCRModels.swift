@@ -1,5 +1,35 @@
 import Foundation
 
+public enum BatchWorkbenchMode: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case documentOCR
+    case comicTranslate
+
+    public var id: String { rawValue }
+
+    public var systemImage: String {
+        switch self {
+        case .documentOCR: "doc.text.viewfinder"
+        case .comicTranslate: "rectangle.3.group.bubble"
+        }
+    }
+
+    public func localizedTitle(_ lang: AppLanguage) -> String {
+        switch self {
+        case .documentOCR: L10n.t("文档 / 书籍 OCR", "Documents & Books OCR", lang)
+        case .comicTranslate: L10n.t("漫画 / 图文原位翻译", "Manga & In-place Translation", lang)
+        }
+    }
+
+    public func localizedSubtitle(_ lang: AppLanguage) -> String {
+        switch self {
+        case .documentOCR:
+            L10n.t("识别 PDF、扫描书籍与图片，输出双层 PDF、Markdown 或 Word", "Recognize PDFs, scanned books and images into searchable PDF, Markdown or Word", lang)
+        case .comicTranslate:
+            L10n.t("识别漫画气泡与小字、擦字补画并原位回填译文（支持 .cbz）", "Detect comic bubbles, erase source lettering and typeset translations (.cbz supported)", lang)
+        }
+    }
+}
+
 public enum BatchEngineMode: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
     case auto
     case vision
@@ -51,6 +81,24 @@ public enum BatchExportFormat: String, CaseIterable, Codable, Hashable, Sendable
     case json = "json"
 
     public var id: String { rawValue }
+
+    public static let documentFormats: [BatchExportFormat] = [
+        .searchablePDF,
+        .markdown,
+        .plainText,
+        .docx,
+        .html,
+        .json,
+    ]
+
+    public static let comicFormats: [BatchExportFormat] = [
+        .translatedPDF,
+        .translatedCBZ,
+    ]
+
+    public var isComicInPlaceFormat: Bool {
+        self == .translatedPDF || self == .translatedCBZ
+    }
 
     public var displayName: String {
         switch self {

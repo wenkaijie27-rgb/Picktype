@@ -14,7 +14,7 @@ RUN_AFTER_BUILD=false
 ADHOC_ONLY=false
 LITE_INTEL=false
 RELEASE_DIR=""
-RELEASE_VERSION="v2.5.0"
+RELEASE_VERSION="v2.6.0"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --version)
-            RELEASE_VERSION="${2:-v2.5.0}"
+            RELEASE_VERSION="${2:-v2.6.0}"
             shift 2
             ;;
         *)
@@ -88,7 +88,7 @@ stage_runtime_bundle() {
     local target_bin="$target_runtime/bin"
     mkdir -p "$target_runtime" "$target_bin"
 
-    for f in ocr_server.py ocr_mlx.py doc_parser.py translator.py lexicon.py mlx_memory.py comic_translator.py pdf_translator.py subtitle_worker.py speech_worker.py download_model.py model_smoke.py onnx_inpaint.py crop_reader.py web_ui.html requirements.txt requirements.lock; do
+    for f in ocr_server.py ocr_mlx.py doc_parser.py pdf_converter.py translator.py lexicon.py mlx_memory.py comic_translator.py pdf_translator.py subtitle_worker.py speech_worker.py download_model.py model_smoke.py onnx_inpaint.py crop_reader.py web_ui.html requirements.txt requirements.lock; do
         cp -X "$ROOT_DIR/$f" "$target_runtime/$f"
     done
     for tool in vision-ocr searchable-pdf translated-pdf; do

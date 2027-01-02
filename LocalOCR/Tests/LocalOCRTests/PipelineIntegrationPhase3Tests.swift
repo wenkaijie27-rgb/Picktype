@@ -49,10 +49,10 @@ struct PipelineIntegrationPhase3Tests {
         #expect(subBP.isStageEnabled(.subPhoneticFix) == false)
         #expect(subBP.isStageEnabled(.subSpeakers) == true)
 
-        // Batch OCR optional nodes
-        settings.selectedLayoutModel = ""
+        // Comic translation optional nodes
+        settings.selectedTextRegionsModel = ""
         settings.selectedInpaintModel = ""
-        let batchBP = PipelineBlueprintFactory.batchOCR(settings: settings, mlxReady: true, lexiconCount: 0)
+        let batchBP = PipelineBlueprintFactory.batchOCR(settings: settings, mode: .comicTranslate, mlxReady: true, lexiconCount: 0)
         #expect(batchBP.isStageEnabled(.batchLayout) == false)
         #expect(batchBP.isStageEnabled(.batchInpaint) == false)
 

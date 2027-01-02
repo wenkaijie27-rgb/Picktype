@@ -844,6 +844,97 @@ class OcrEngine:
             return f"## {text}"
         return text
 
+    def _save_figure_crop(
+        self,
+        crop_img: Image.Image,
+        media_dir: Path,
+        filename: str,
+        max_edge: int = 1600,
+    ) -> Path:
+        media_dir.mkdir(parents=True, exist_ok=True)
+        out_path = media_dir / filename
+        img = crop_img.convert("RGB") if crop_img.mode != "RGB" else crop_img
+        w, h = img.size
+        longest = max(w, h)
+        if max_edge > 0 and longest > max_edge:
+            scale = max_edge / float(longest)
+            new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+            img = img.resize(new_size, Image.Resampling.LANCZOS)
+        img.save(out_path, format="JPEG", quality=88, optimize=True)
+        return out_path
+
+    @staticmethod
+    def _clean_caption_text(raw: str) -> str:
+        text = re.sub(r"\s+", " ", (raw or "")).strip()
+        # Escape brackets so Markdown ![caption](path) stays well-formed
+        return text.replace("[", "\\[").replace("]", "\\]")
+
+    @staticmethod
+    def _bind_captions_to_images(
+        valid_crops: List[tuple[dict, Image.Image]],
+        results_by_idx: dict[int, tuple[str, str]],
+    ) -> tuple[dict[int, str], set[int]]:
+        """Bind nearest `figure_title` regions to `image`/`chart` regions by spatial proximity."""
+        img_indices: List[int] = []
+        cap_indices: List[int] = []
+        for idx, (reg, _) in enumerate(valid_crops):
+            label = str(reg.get("label", "text"))
+            if label in {"image", "chart"}:
+                img_indices.append(idx)
+            elif label == "figure_title":
+                cap_text = results_by_idx.get(idx, ("", ""))[1].strip()
+                if cap_text and len(cap_text) <= 320:
+                    cap_indices.append(idx)
+
+        bound_captions: dict[int, str] = {}
+        consumed_caps: set[int] = set()
+        if not img_indices or not cap_indices:
+            return bound_captions, consumed_caps
+
+        def _bbox(i: int) -> tuple[float, float, float, float]:
+            b = valid_crops[i][0].get("bbox", [0, 0, 1000, 1000])
+            return float(b[0]), float(b[1]), float(b[2]), float(b[3])  # y0, x0, y1, x1
+
+        for img_i in img_indices:
+            iy0, ix0, iy1, ix1 = _bbox(img_i)
+            iw = max(1.0, ix1 - ix0)
+            best_cap: Optional[int] = None
+            best_score = float("inf")
+            for cap_i in cap_indices:
+                if cap_i in consumed_caps:
+                    continue
+                cy0, cx0, cy1, cx1 = _bbox(cap_i)
+                cw = max(1.0, cx1 - cx0)
+                overlap_x = min(ix1, cx1) - max(ix0, cx0)
+                if overlap_x <= 0:
+                    continue
+                overlap_ratio = overlap_x / min(iw, cw)
+                if overlap_ratio < 0.25:
+                    continue
+                # Vertical gap: caption immediately below (preferred) or immediately above image
+                if cy0 >= iy1 - 20.0:
+                    v_dist = max(0.0, cy0 - iy1)
+                    penalty = 0.0
+                elif iy0 >= cy1 - 20.0:
+                    v_dist = max(0.0, iy0 - cy1)
+                    penalty = 18.0
+                else:
+                    continue
+                if v_dist > 120.0:
+                    continue
+                score = v_dist + penalty
+                if score < best_score:
+                    best_score = score
+                    best_cap = cap_i
+            if best_cap is not None:
+                consumed_caps.add(best_cap)
+                raw_cap = results_by_idx.get(best_cap, ("", ""))[1]
+                cleaned = OcrEngine._clean_caption_text(raw_cap)
+                if cleaned:
+                    bound_captions[img_i] = cleaned
+
+        return bound_captions, consumed_caps
+
     def process_image(
         self,
         image: Image.Image,
@@ -851,6 +942,9 @@ class OcrEngine:
         custom_prompt: Optional[str] = None,
         skip_headers_footers: bool = False,
         term_hints: Optional[List[str]] = None,
+        media_dir: Optional[Path] = None,
+        media_rel_prefix: str = "media",
+        image_max_edge: int = 1600,
     ) -> PageResult:
         self.ensure_loaded()
         rgb_image = image if image.mode == "RGB" else image.convert("RGB")
@@ -902,9 +996,24 @@ class OcrEngine:
                             text = _otsl_to_table(text)
                         results_by_idx[idx] = (prompt, text)
 
-                for idx, (reg, _) in enumerate(valid_crops):
+                bound_captions: dict[int, str] = {}
+                consumed_caps: set[int] = set()
+                fig_counter = 0
+                if media_dir is not None:
+                    bound_captions, consumed_caps = self._bind_captions_to_images(valid_crops, results_by_idx)
+
+                for idx, (reg, crop_img) in enumerate(valid_crops):
                     label = str(reg.get("label", "text"))
                     prompt, text = results_by_idx[idx]
+                    if media_dir is not None and label in {"image", "chart"}:
+                        fig_counter += 1
+                        fname = f"p{page_num:04d}_fig{fig_counter:02d}.jpg"
+                        self._save_figure_crop(crop_img, Path(media_dir), fname, max_edge=image_max_edge)
+                        caption = bound_captions.get(idx, "")
+                        prefix = media_rel_prefix.rstrip("/")
+                        rel_path = f"{prefix}/{fname}" if prefix else fname
+                        text = f"![{caption}]({rel_path})"
+
                     regions_out.append(
                         RegionResult(
                             label=label,
@@ -915,6 +1024,8 @@ class OcrEngine:
                             text=text,
                         )
                     )
+                    if idx in consumed_caps:
+                        continue
                     formatted = self._format_region_markdown(label, text)
                     if formatted:
                         md_blocks.append(formatted)
@@ -958,15 +1069,22 @@ class OcrEngine:
         custom_prompt: Optional[str] = None,
         skip_headers_footers: bool = False,
         term_hints: Optional[List[str]] = None,
+        media_dir: Optional[Path] = None,
+        media_rel_prefix: str = "media",
+        image_max_edge: int = 1600,
+        pages: Optional[List[int]] = None,
     ) -> DocumentResult:
         t0 = time.perf_counter()
         pages_out: List[PageResult] = []
         ext = file_path.suffix.lower()
+        target_pages = set(p for p in pages if p >= 1) if pages else None
 
         if ext == ".pdf":
             with tempfile.TemporaryDirectory(prefix="ocr_pdf_") as tmp_str:
                 page_images = render_pdf_to_images(file_path, Path(tmp_str), dpi=dpi)
                 for idx, img_path in enumerate(page_images, start=1):
+                    if target_pages is not None and idx not in target_pages:
+                        continue
                     with Image.open(img_path) as im:
                         pages_out.append(
                             self.process_image(
@@ -975,6 +1093,9 @@ class OcrEngine:
                                 custom_prompt=custom_prompt,
                                 skip_headers_footers=skip_headers_footers,
                                 term_hints=term_hints,
+                                media_dir=media_dir,
+                                media_rel_prefix=media_rel_prefix,
+                                image_max_edge=image_max_edge,
                             )
                         )
         elif ext in SUPPORTED_IMAGE_EXTS:
@@ -986,6 +1107,9 @@ class OcrEngine:
                         custom_prompt=custom_prompt,
                         skip_headers_footers=skip_headers_footers,
                         term_hints=term_hints,
+                        media_dir=media_dir,
+                        media_rel_prefix=media_rel_prefix,
+                        image_max_edge=image_max_edge,
                     )
                 )
         else:

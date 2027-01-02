@@ -24,6 +24,7 @@ def probe_doc_frameworks() -> Dict[str, bool]:
     return {
         "markitdown": importlib.util.find_spec("markitdown") is not None,
         "docling": importlib.util.find_spec("docling") is not None,
+        "pymupdf": (importlib.util.find_spec("pymupdf") is not None) or (importlib.util.find_spec("fitz") is not None),
     }
 
 

@@ -88,23 +88,23 @@ struct PipelineCorePhase2Tests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let settings = AppSettings(defaults: defaults)
-        settings.selectedLayoutModel = ""
+        settings.selectedTextRegionsModel = ""
         settings.selectedCropTextModel = ""
         settings.selectedInpaintModel = ""
         settings.batchTranslateEnabled = false
         settings.batchFormats = [.searchablePDF]
         settings.translationMemoryEnabled = false
 
-        let bp = PipelineBlueprintFactory.batchOCR(settings: settings, mlxReady: true, lexiconCount: 0)
+        let bp = PipelineBlueprintFactory.batchOCR(settings: settings, mode: .comicTranslate, mlxReady: true, lexiconCount: 0)
         let compact = PipelineTrackLayoutMetrics(nodes: bp.nodes, expanded: false)
         let expanded = PipelineTrackLayoutMetrics(nodes: bp.nodes, expanded: true)
 
         #expect(expanded.totalWidth > compact.totalWidth)
         #expect(compact.segments.allSatisfy { $0.toX > $0.fromX })
-        // Skipping cropText + lexiconTM + inpaint + translate creates ONE contiguous bypass arc directly to batchExport.
+        // Skipping cropText + lexiconTM + inpaint creates ONE contiguous bypass arc directly to batchTranslate (core in comic mode).
         let arcSegments = compact.segments.filter(\.isBypassArc)
         #expect(arcSegments.contains(where: { $0.targetStageID == .batchRecognize }))
-        #expect(arcSegments.contains(where: { $0.targetStageID == .batchExport }))
+        #expect(arcSegments.contains(where: { $0.targetStageID == .batchTranslate }))
     }
 
     @Test("PipelineStripUIState.shouldDropNode enforces optionality and threshold")

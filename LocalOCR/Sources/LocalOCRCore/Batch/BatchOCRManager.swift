@@ -164,8 +164,14 @@ public final class BatchOCRManager {
 
         if !jobState.isRunning {
             var existing = Set(items.map(\.id))
+            var addedCBZ = false
             for file in files where existing.insert(file.path).inserted {
-                items.append(BatchQueueItem(sourceURL: file, status: .queued))
+                let item = BatchQueueItem(sourceURL: file, status: .queued)
+                if item.isCBZ { addedCBZ = true }
+                items.append(item)
+            }
+            if addedCBZ && settings.batchWorkbenchMode == .documentOCR {
+                settings.batchWorkbenchMode = .comicTranslate
             }
         }
     }
@@ -182,15 +188,27 @@ public final class BatchOCRManager {
     }
 
     public func toggleFormat(_ format: BatchExportFormat) {
-        var next = settings.batchFormats
-        if next.contains(format) {
-            if next.count > 1 {
-                next.remove(format)
+        if format.isComicInPlaceFormat {
+            var next = settings.comicBatchFormats.filter(\.isComicInPlaceFormat)
+            if next.contains(format) {
+                if next.count > 1 {
+                    next.remove(format)
+                }
+            } else {
+                next.insert(format)
             }
+            settings.comicBatchFormats = next.isEmpty ? [.translatedPDF] : next
         } else {
-            next.insert(format)
+            var next = settings.batchFormats.filter { !$0.isComicInPlaceFormat }
+            if next.contains(format) {
+                if next.count > 1 {
+                    next.remove(format)
+                }
+            } else {
+                next.insert(format)
+            }
+            settings.batchFormats = next.isEmpty ? [.searchablePDF] : next
         }
-        settings.batchFormats = next
     }
 
     public func startBatch() {
@@ -339,8 +357,10 @@ public final class BatchOCRManager {
     }
 
     private func runBatchFlow() async {
+        let activeMode = settings.batchWorkbenchMode
         let blueprint = PipelineBlueprintFactory.batchOCR(
             settings: settings,
+            mode: activeMode,
             mlxReady: true,
             lexiconCount: lexiconStore?.selectedCount(scope: .ocr) ?? 0
         )
@@ -355,15 +375,18 @@ public final class BatchOCRManager {
             let mode = effectiveLayout.isEmpty ? "fullpage" : "layout"
             let vlmModel = ModelResolver.modelArgument(.fineOCR, settings: settings)
             let outDir: String? = settings.batchUseCustomOutputDir ? settings.batchCustomOutputDir : nil
+            let selectedFormats = settings.activeBatchFormats(for: activeMode)
             let formats = BatchExportFormat.allCases
-                .filter { settings.batchFormats.contains($0) }
+                .filter { selectedFormats.contains($0) }
                 .map(\.rawValue)
+            let fallbackFormats = activeMode == .comicTranslate ? ["translated_pdf"] : ["searchable_pdf", "md"]
+            let isComicMode = (activeMode == .comicTranslate)
 
             let activeGlossary = lexiconStore?.translationGlossaryPayload() ?? ""
 
             let payload = BatchStartPayload(
                 inputs: items.map { $0.sourceURL.path },
-                formats: formats.isEmpty ? ["searchable_pdf", "md"] : formats,
+                formats: formats.isEmpty ? fallbackFormats : formats,
                 out_dir: outDir,
                 model: vlmModel.isEmpty ? settings.selectedVLMModel : vlmModel,
                 layout_model: effectiveLayout.isEmpty ? nil : effectiveLayout,
@@ -384,10 +407,10 @@ public final class BatchOCRManager {
                 comic_sfx_strategy: settings.comicSFXStrategy.rawValue,
                 comic_vertical_typesetting: settings.comicVerticalTypesetting,
                 comic_pdf_compression: settings.comicPDFCompressionEnabled,
-                text_regions_model: ModelResolver.loadablePath(.textRegions, settings: settings)?.path ?? "",
-                inpaint_model: ModelResolver.loadablePath(.inpaint, settings: settings)?.path ?? "",
-                crop_reader_model: ModelResolver.loadablePath(.cropText, settings: settings)?.path ?? "",
-                second_text_regions_model: ModelResolver.secondTextRegionsPath(settings: settings)?.path ?? ""
+                text_regions_model: isComicMode ? (ModelResolver.loadablePath(.textRegions, settings: settings)?.path ?? "") : "",
+                inpaint_model: isComicMode ? (ModelResolver.loadablePath(.inpaint, settings: settings)?.path ?? "") : "",
+                crop_reader_model: isComicMode ? (ModelResolver.loadablePath(.cropText, settings: settings)?.path ?? "") : "",
+                second_text_regions_model: isComicMode ? (ModelResolver.secondTextRegionsPath(settings: settings)?.path ?? "") : ""
             )
 
             var req = URLRequest(url: baseURL.appendingPathComponent("api/batch_local"))

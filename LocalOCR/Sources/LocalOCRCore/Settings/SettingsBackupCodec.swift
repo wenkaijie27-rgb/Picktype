@@ -48,8 +48,11 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
     public var subtitleSpeakerCount: Int?
     public var meetingOutputDir: String
 
+    public var batchWorkbenchMode: BatchWorkbenchMode?
     public var batchFormats: [BatchExportFormat]
+    public var comicBatchFormats: [BatchExportFormat]?
     public var batchEngineMode: BatchEngineMode
+    public var docConvertAutoOCRMissingPages: Bool?
     public var batchUseCustomOutputDir: Bool
     public var batchCustomOutputDir: String
 
@@ -323,8 +326,11 @@ extension AppSettings {
             subtitleSpeakerLabels: subtitleSpeakerLabels,
             subtitleSpeakerCount: subtitleSpeakerCount,
             meetingOutputDir: meetingOutputDir,
+            batchWorkbenchMode: batchWorkbenchMode,
             batchFormats: Array(batchFormats).sorted { $0.rawValue < $1.rawValue },
+            comicBatchFormats: Array(comicBatchFormats).sorted { $0.rawValue < $1.rawValue },
             batchEngineMode: batchEngineMode,
+            docConvertAutoOCRMissingPages: docConvertAutoOCRMissingPages,
             batchUseCustomOutputDir: batchUseCustomOutputDir,
             batchCustomOutputDir: batchCustomOutputDir,
             subtitleModel: subtitleModel,
@@ -454,8 +460,11 @@ extension AppSettings {
             subtitleSpeakerLabels: false,
             subtitleSpeakerCount: 0,
             meetingOutputDir: docsDir.appendingPathComponent("LocalOCR Meetings", isDirectory: true).path,
+            batchWorkbenchMode: .documentOCR,
             batchFormats: [.markdown, .searchablePDF],
+            comicBatchFormats: [.translatedPDF],
             batchEngineMode: .auto,
+            docConvertAutoOCRMissingPages: false,
             batchUseCustomOutputDir: false,
             batchCustomOutputDir: ("~/Downloads/LocalOCR-Output" as NSString).expandingTildeInPath,
             subtitleModel: Self.unchosenTranscribeModel(transcribeBasePath: current.transcribeBasePath),
@@ -579,8 +588,11 @@ extension AppSettings {
             next.computeDeviceMode = def.computeDeviceMode
             next.mlxIdleTimeoutMinutes = def.mlxIdleTimeoutMinutes
             next.prewarmMLXOnLaunch = def.prewarmMLXOnLaunch
+            next.batchWorkbenchMode = def.batchWorkbenchMode
             next.batchFormats = def.batchFormats
+            next.comicBatchFormats = def.comicBatchFormats
             next.batchEngineMode = def.batchEngineMode
+            next.docConvertAutoOCRMissingPages = def.docConvertAutoOCRMissingPages
             next.batchUseCustomOutputDir = def.batchUseCustomOutputDir
             next.batchCustomOutputDir = def.batchCustomOutputDir
         case .translation:
@@ -752,8 +764,14 @@ extension AppSettings {
             subtitleSpeakerLabels = s.subtitleSpeakerLabels ?? false
             subtitleSpeakerCount = max(0, s.subtitleSpeakerCount ?? 0)
 
+            if let wb = s.batchWorkbenchMode { batchWorkbenchMode = wb }
             if !s.batchFormats.isEmpty { batchFormats = Set(s.batchFormats) }
+            if let comics = s.comicBatchFormats {
+                let filtered = Set(comics).filter(\.isComicInPlaceFormat)
+                if !filtered.isEmpty { comicBatchFormats = filtered }
+            }
             batchEngineMode = s.batchEngineMode
+            if let autoOCR = s.docConvertAutoOCRMissingPages { docConvertAutoOCRMissingPages = autoOCR }
             batchUseCustomOutputDir = s.batchUseCustomOutputDir
 
             if !s.subtitleModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

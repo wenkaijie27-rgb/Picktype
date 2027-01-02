@@ -37,6 +37,7 @@ public struct FormatConverterWorkbenchView: View {
     public let onOpenTranslationSettings: (() -> Void)?
     public let onOpenPolishSettings: (() -> Void)?
     public let onSendToSubtitles: ((URL) -> Void)?
+    public let onSendToBatchOCR: (([URL]) -> Void)?
     public let undoCenter: DestructiveActionCenter?
     public let pipelineTelemetry: PipelineTelemetryStore?
     public let mediaPipelineUI: PipelineStripUIState?
@@ -56,7 +57,8 @@ public struct FormatConverterWorkbenchView: View {
         documentPipelineUI: PipelineStripUIState? = nil,
         onOpenTranslationSettings: (() -> Void)? = nil,
         onOpenPolishSettings: (() -> Void)? = nil,
-        onSendToSubtitles: ((URL) -> Void)? = nil
+        onSendToSubtitles: ((URL) -> Void)? = nil,
+        onSendToBatchOCR: (([URL]) -> Void)? = nil
     ) {
         self.mediaService = mediaService
         self.documentService = documentService
@@ -72,6 +74,7 @@ public struct FormatConverterWorkbenchView: View {
         self.onOpenTranslationSettings = onOpenTranslationSettings
         self.onOpenPolishSettings = onOpenPolishSettings
         self.onSendToSubtitles = onSendToSubtitles
+        self.onSendToBatchOCR = onSendToBatchOCR
     }
 
     private var lang: AppLanguage { settings.appLanguage }
@@ -119,7 +122,8 @@ public struct FormatConverterWorkbenchView: View {
                     onRoutedMediaURLs: { urls in
                         mediaService.addInputsAsync(urls)
                         uiState.activeMode = .media
-                    }
+                    },
+                    onSendToBatchOCR: onSendToBatchOCR
                 )
             }
         }

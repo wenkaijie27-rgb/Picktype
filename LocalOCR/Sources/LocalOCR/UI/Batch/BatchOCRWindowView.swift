@@ -15,6 +15,12 @@ struct BatchOCRWindowView: View {
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
 
     private var isDropTargeted: Bool { uiState.batchDropTargeted }
+    private var isComicMode: Bool { settings.batchWorkbenchMode == .comicTranslate }
+
+    private var secondRegionChoices: [DiscoveredModel] {
+        let first = settings.selectedTextRegionsModel.lowercased()
+        return uiState.installedModels.models(for: .textRegions).filter { $0.id.lowercased() != first }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -26,6 +32,7 @@ struct BatchOCRWindowView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        modeSwitcherBar
                         batchPipelineStrip
                         dropZone
                         engineModeSection
@@ -34,6 +41,11 @@ struct BatchOCRWindowView: View {
                         translationOptionsSection
                             .id("batchTranslate")
                             .searchHighlight(uiState.batchHighlightedSection == "batchTranslate")
+                        if isComicMode {
+                            comicOptionsSection
+                                .id("batchComicSettings")
+                                .searchHighlight(uiState.batchHighlightedSection == "batchComicSettings")
+                        }
                         formatSelectionSection
                             .id("batchExport")
                             .searchHighlight(uiState.batchHighlightedSection == "batchExport")
@@ -74,11 +86,12 @@ struct BatchOCRWindowView: View {
     private var headerRow: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text(t("批量 OCR", "Batch OCR"))
+                Text(isComicMode ? t("漫画 / 图文原位翻译", "Manga & In-place Translation") : t("批量 OCR", "Batch OCR"))
                     .font(.title3.weight(.semibold))
-                Text(t("支持多个 PDF、图片、.cbz 漫画归档或文件夹递归识别", "Batch process PDFs, images, .cbz manga archives, or folders"))
+                Text(settings.batchWorkbenchMode.localizedSubtitle(lang))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer()
             if let lexiconStore {
@@ -102,25 +115,43 @@ struct BatchOCRWindowView: View {
             }
             Button(t("恢复默认", "Reset")) {
                 let prevEngine = settings.batchEngineMode
-                let prevFormats = settings.batchFormats
+                let prevDocFormats = settings.batchFormats
+                let prevComicFormats = settings.comicBatchFormats
                 let prevTranslate = settings.batchTranslateEnabled
                 let prevUseCustom = settings.batchUseCustomOutputDir
                 let prevDir = settings.batchCustomOutputDir
                 let prevSFX = settings.comicSFXStrategy
+                let prevVertical = settings.comicVerticalTypesetting
+                let prevCompress = settings.comicPDFCompressionEnabled
+                let prevSecondRegion = settings.secondTextRegionsModel
                 let targetSettings = settings
+                let resetComic = isComicMode
                 targetSettings.batchEngineMode = .auto
-                targetSettings.batchFormats = [.searchablePDF]
-                targetSettings.batchTranslateEnabled = false
                 targetSettings.batchUseCustomOutputDir = false
                 targetSettings.batchCustomOutputDir = ""
-                targetSettings.comicSFXStrategy = .sideNote
-                uiState.historyActions.offerActionUndo(message: t("已恢复批量识别默认设置", "Reset batch OCR defaults")) {
+                if resetComic {
+                    targetSettings.comicBatchFormats = [.translatedPDF]
+                    targetSettings.comicSFXStrategy = .sideNote
+                    targetSettings.comicVerticalTypesetting = true
+                    targetSettings.comicPDFCompressionEnabled = true
+                    targetSettings.secondTextRegionsModel = ""
+                } else {
+                    targetSettings.batchFormats = [.searchablePDF, .markdown]
+                    targetSettings.batchTranslateEnabled = false
+                }
+                uiState.historyActions.offerActionUndo(
+                    message: resetComic ? t("已恢复漫画翻译默认设置", "Reset manga translation defaults") : t("已恢复批量识别默认设置", "Reset batch OCR defaults")
+                ) {
                     targetSettings.batchEngineMode = prevEngine
-                    targetSettings.batchFormats = prevFormats
+                    targetSettings.batchFormats = prevDocFormats
+                    targetSettings.comicBatchFormats = prevComicFormats
                     targetSettings.batchTranslateEnabled = prevTranslate
                     targetSettings.batchUseCustomOutputDir = prevUseCustom
                     targetSettings.batchCustomOutputDir = prevDir
                     targetSettings.comicSFXStrategy = prevSFX
+                    targetSettings.comicVerticalTypesetting = prevVertical
+                    targetSettings.comicPDFCompressionEnabled = prevCompress
+                    targetSettings.secondTextRegionsModel = prevSecondRegion
                     return true
                 }
             }
@@ -140,15 +171,47 @@ struct BatchOCRWindowView: View {
         }
     }
 
+    private var modeSwitcherBar: some View {
+        HStack(spacing: DS.Space.m) {
+            OptionButtons(
+                t("处理模式", "Workflow Mode"),
+                options: BatchWorkbenchMode.allCases.map { .init($0, $0.localizedTitle(lang), systemImage: $0.systemImage) },
+                selection: $settings.batchWorkbenchMode
+            )
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(batchManager.jobState.isRunning)
+
+            Spacer(minLength: 0)
+
+            Text(isComicMode
+                 ? t("仅展示漫画原位翻译所需步骤", "Shows only comic in-place steps")
+                 : t("不含漫画气泡与擦字步骤", "No comic bubble or inpaint steps"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, DS.Space.m)
+        .padding(.vertical, DS.Space.s)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: DS.Radius.medium, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.medium, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
+
     private var dropZone: some View {
         Button {
             pickFilesAndFolders()
         } label: {
             VStack(spacing: 8) {
-                Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : "tray.and.arrow.down")
+                Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : (isComicMode ? "rectangle.3.group.bubble" : "tray.and.arrow.down"))
                     .font(.title2)
                     .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary)
-                Text(isDropTargeted ? t("松开添加到批量队列", "Release to add to batch queue") : t("点击选择或拖放 PDF、图片、.cbz 漫画包到这里", "Click or drop PDFs, images, .cbz manga archives, or folders here"))
+                Text(isDropTargeted
+                     ? t("松开添加到批量队列", "Release to add to batch queue")
+                     : (isComicMode
+                        ? t("点击选择或拖放 .cbz 漫画包、扫描 PDF 或漫画图片到这里", "Click or drop .cbz manga archives, scanned PDFs, or comic images here")
+                        : t("点击选择或拖放 PDF、图片或文件夹到这里（拖入 .cbz 会自动切到漫画模式）", "Click or drop PDFs, images, or folders here (.cbz auto-switches to Manga mode)")))
                     .font(.callout.weight(.medium))
                 Text(t("结果放在原文件旁边，不覆盖原件", "Saved next to the original, never overwriting it"))
                     .font(.caption2)
@@ -192,14 +255,16 @@ struct BatchOCRWindowView: View {
     }
 
     private var formatSelectionSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(t("导出格式（可多选）", "Export Formats (Multi-select)"))
+        let formatPool = isComicMode ? BatchExportFormat.comicFormats : BatchExportFormat.documentFormats
+        let activeFormats = settings.activeBatchFormats(for: settings.batchWorkbenchMode)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(isComicMode ? t("漫画导出格式（可多选）", "Manga Export Formats (Multi-select)") : t("文档导出格式（可多选）", "Document Export Formats (Multi-select)"))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
             WrappingFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                ForEach(BatchExportFormat.allCases) { fmt in
-                    let isSelected = settings.batchFormats.contains(fmt)
+                ForEach(formatPool) { fmt in
+                    let isSelected = activeFormats.contains(fmt)
                     Button {
                         batchManager.toggleFormat(fmt)
                     } label: {
@@ -259,17 +324,6 @@ struct BatchOCRWindowView: View {
             .frame(width: 112)
             .disabled(batchManager.jobState.isRunning)
 
-            if settings.batchFormats.contains(.translatedPDF) || settings.batchFormats.contains(.translatedCBZ) {
-                Picker("", selection: $settings.comicSFXStrategy) {
-                    ForEach(ComicSFXStrategy.allCases) { sfx in
-                        Text("SFX: \(sfx.shortLabel)").tag(sfx)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 138)
-                .disabled(batchManager.jobState.isRunning)
-            }
-
             if settings.translationPersona != .general {
                 Text(settings.translationPersona.shortBadge)
                     .font(.caption2.weight(.semibold))
@@ -283,6 +337,74 @@ struct BatchOCRWindowView: View {
         .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
+
+    private var comicOptionsSection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s) {
+            HStack {
+                Text(t("漫画排版与拟声词", "Manga Typesetting & SFX"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(t("配置漫画模型…", "Manga Models…")) {
+                    openModelsForRole?(.textRegions)
+                }
+                .controlSize(.mini)
+            }
+
+            HStack(spacing: DS.Space.m) {
+                HStack(spacing: DS.Space.xs) {
+                    Text(t("拟声词", "SFX"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $settings.comicSFXStrategy) {
+                        ForEach(ComicSFXStrategy.allCases) { sfx in
+                            Text(sfx.localizedDisplayName(lang)).tag(sfx)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 220)
+                    .disabled(batchManager.jobState.isRunning)
+                }
+
+                Spacer(minLength: DS.Space.s)
+
+                HStack(spacing: DS.Space.xs) {
+                    Text(t("第二区域模型", "2nd region"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $settings.secondTextRegionsModel) {
+                        Text(t("不使用", "Off")).tag("")
+                        ForEach(secondRegionChoices, id: \.id) { model in
+                            Text(ModelCatalog.entry(id: model.id)?.localizedName(lang) ?? model.displayName).tag(model.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                    .disabled(secondRegionChoices.isEmpty || batchManager.jobState.isRunning)
+                }
+            }
+
+            HStack(spacing: DS.Space.l) {
+                Toggle(t("细长气泡里竖排中文", "Vertical Chinese in tall bubbles"), isOn: $settings.comicVerticalTypesetting)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(batchManager.jobState.isRunning)
+
+                Toggle(t("压缩输出 PDF 的图片", "Compress images in output PDFs"), isOn: $settings.comicPDFCompressionEnabled)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(batchManager.jobState.isRunning)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, DS.Space.m)
+        .padding(.vertical, DS.Space.s)
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: DS.Radius.medium, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.medium, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         }
     }
@@ -527,7 +649,10 @@ struct BatchOCRWindowView: View {
                     Button {
                         batchManager.startBatch()
                     } label: {
-                        Label(t("开始批量 OCR", "Start Batch OCR"), systemImage: "play.fill")
+                        Label(
+                            isComicMode ? t("开始漫画原位翻译", "Start Manga Translation") : t("开始批量 OCR", "Start Batch OCR"),
+                            systemImage: "play.fill"
+                        )
                             .padding(.horizontal, 12)
                             .padding(.vertical, 4)
                     }
@@ -551,8 +676,10 @@ struct BatchOCRWindowView: View {
 
     private var batchPipelineStrip: some View {
         let lexCount = lexiconStore?.selectedCount(scope: .ocr) ?? 0
+        let mode = settings.batchWorkbenchMode
         let bp = PipelineBlueprintFactory.batchOCR(
             settings: settings,
+            mode: mode,
             mlxReady: uiState.envStatusPythonOK,
             lexiconCount: lexCount
         )
@@ -566,7 +693,11 @@ struct BatchOCRWindowView: View {
             onToggleNode: { stage, enabled in
                 switch stage {
                 case .batchLayout:
-                    settings.selectedLayoutModel = enabled ? AppSettings.defaultLayoutModel : ""
+                    if mode == .comicTranslate {
+                        settings.selectedTextRegionsModel = enabled ? ModelCatalog.defaultModelID(for: .textRegions) : ""
+                    } else {
+                        settings.selectedLayoutModel = enabled ? AppSettings.defaultLayoutModel : ""
+                    }
                     return .applied()
                 case .batchCropText:
                     settings.selectedCropTextModel = enabled ? ModelCatalog.defaultModelID(for: .cropText) : ""
@@ -585,13 +716,8 @@ struct BatchOCRWindowView: View {
                     settings.selectedInpaintModel = enabled ? ModelCatalog.defaultModelID(for: .inpaint) : ""
                     return .applied()
                 case .batchTranslate:
-                    let wantComicTr = settings.batchFormats.contains(.translatedPDF) || settings.batchFormats.contains(.translatedCBZ)
-                    if !enabled && wantComicTr {
-                        return .blocked(
-                            reason: t("当前勾选了原位翻译 PDF/CBZ，必须保留翻译步骤", "Translated PDF/CBZ is selected; uncheck it before skipping translation"),
-                            actionLabel: t("查看导出格式", "Export Formats"),
-                            actionID: "focusBatchExport"
-                        )
+                    if mode == .comicTranslate {
+                        return .blocked(reason: t("漫画原位翻译模式必须保留翻译步骤", "Manga translation mode requires translation"))
                     }
                     settings.batchTranslateEnabled = enabled
                     return .applied()
@@ -604,7 +730,7 @@ struct BatchOCRWindowView: View {
                 case .batchIngest, .batchRecognize:
                     uiState.focusBatchSection("batchEngine")
                 case .batchLayout:
-                    openModelsForRole?(.layout)
+                    openModelsForRole?(mode == .comicTranslate ? .textRegions : .layout)
                 case .batchCropText:
                     openModelsForRole?(.cropText)
                 case .batchLexiconTM:
@@ -612,7 +738,7 @@ struct BatchOCRWindowView: View {
                 case .batchInpaint:
                     openModelsForRole?(.inpaint)
                 case .batchTranslate:
-                    uiState.focusBatchSection("batchTranslate")
+                    uiState.focusBatchSection(mode == .comicTranslate ? "batchComicSettings" : "batchTranslate")
                 case .batchExport:
                     uiState.focusBatchSection("batchExport")
                 default:

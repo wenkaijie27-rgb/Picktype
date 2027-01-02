@@ -54,12 +54,6 @@ struct SettingsView: View {
         return URL(fileURLWithPath: id).lastPathComponent
     }
 
-    /// Installed text-region models other than the one in use, for the second-model picker.
-    private var secondRegionChoices: [DiscoveredModel] {
-        let first = settings.selectedTextRegionsModel.lowercased()
-        return uiState.installedModels.models(for: .textRegions).filter { $0.id.lowercased() != first }
-    }
-
     private var installedLowerIDs: Set<String> {
         Set(uiState.installedModels.all.map { $0.id.lowercased() })
     }
@@ -479,7 +473,11 @@ struct SettingsView: View {
                         settings: settings,
                         uiState: uiState,
                         noticeCenter: ModelNoticeCenter.shared,
-                        onSelectionChanged: { coordinator.notifyModelSelectionChanged() }
+                        onSelectionChanged: { coordinator.notifyModelSelectionChanged() },
+                        onModelsRootChanged: {
+                            uiState.refreshAllModels(settings: settings)
+                            Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
+                        }
                     )
                     .padding(.bottom, 8)
                 }
@@ -796,80 +794,6 @@ struct SettingsView: View {
                 }
             }
 
-            settingsCard(
-                title: t("模型存储库（支持外置硬盘）", "Model Storage Vault"),
-                subtitle: t("移动文件夹或插拔外置盘自动识别，不重下模型", "Tracks relocated folders and external drives")
-            ) {
-                let primaryHealth = ModelStorageVault.inspectHealth(of: settings.modelsDirectoryURL)
-                VStack(alignment: .leading, spacing: DS.Space.m) {
-                    HStack(spacing: DS.Space.s) {
-                        Text(t("主模型库", "Primary vault")).font(.callout).frame(width: 84, alignment: .leading)
-                        Text(settings.modelsDirectoryURL.path)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                        Spacer(minLength: DS.Space.xs)
-                        TagLabel(
-                            primaryHealth.localizedSummary(lang),
-                            color: primaryHealth.isAvailable ? .green : .orange
-                        )
-                    }
-                    HStack(spacing: DS.Space.s) {
-                        Button(t("更改位置…", "Move / Choose…")) {
-                            chooseDirectory { path in
-                                settings.setPrimaryModelsRoot(URL(fileURLWithPath: path, isDirectory: true))
-                                uiState.refreshAllModels(settings: settings)
-                                Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
-                            }
-                        }
-                        .controlSize(.small)
-                        if !settings.primaryModelsRootPath.isEmpty {
-                            Button(t("恢复默认", "Use Default")) {
-                                settings.setPrimaryModelsRoot(nil)
-                                uiState.refreshAllModels(settings: settings)
-                                Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
-                            }
-                            .controlSize(.small)
-                        }
-                        Button(t("添加额外目录…", "Add Extra Folder…")) {
-                            chooseDirectory { path in
-                                settings.addExtraModelRoot(URL(fileURLWithPath: path, isDirectory: true))
-                                uiState.refreshAllModels(settings: settings)
-                                Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
-                            }
-                        }
-                        .controlSize(.small)
-                        Spacer()
-                    }
-                    if !settings.extraModelRootPaths.isEmpty {
-                        GroupDivider()
-                        ForEach(settings.extraModelRootPaths, id: \.self) { extraPath in
-                            let health = ModelStorageVault.inspectHealth(of: URL(fileURLWithPath: (extraPath as NSString).expandingTildeInPath, isDirectory: true))
-                            HStack(spacing: DS.Space.s) {
-                                Text(extraPath)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: DS.Space.xs)
-                                TagLabel(health.localizedSummary(lang), color: health.isAvailable ? .green : .orange)
-                                Button {
-                                    settings.removeExtraModelRoot(extraPath)
-                                    uiState.refreshAllModels(settings: settings)
-                                    Task { await coordinator.mlxManager.syncModelsRootIfChanged() }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .help(t("移除此搜索目录（不删文件）", "Remove from search list"))
-                            }
-                        }
-                    }
-                }
-            }
-
             settingsCard(title: t("运行环境目录", "Runtime Folders"), subtitle: t("Python 环境、脚本与 whisper-cli 所在位置", "Python venv, scripts, and whisper-cli")) {
                 VStack(alignment: .leading, spacing: DS.Space.m) {
                     HStack(spacing: DS.Space.m) {
@@ -894,6 +818,22 @@ struct SettingsView: View {
                                 uiState.refreshEnvironmentStatus(ocrBasePath: settings.ocrBasePath, transcribeBasePath: newPath)
                             }
                         Button(t("浏览…", "Browse…")) { chooseDirectory { settings.transcribeBasePath = $0 } }
+                    }
+
+                    Divider()
+
+                    HStack(spacing: DS.Space.m) {
+                        Text(t("模型存储库", "Model vault")).font(.callout).frame(width: 90, alignment: .leading)
+                        Text(settings.modelsDirectoryURL.path)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: DS.Space.xs)
+                        Button(t("管理存储库…", "Manage Vault…")) {
+                            uiState.selectedSettingsTab = .models
+                        }
+                        .controlSize(.small)
                     }
                 }
             }
@@ -1500,10 +1440,17 @@ struct SettingsView: View {
                         Toggle(t("截屏时冻结屏幕画面", "Freeze screen while capturing"), isOn: $settings.freezeScreenOnCapture)
                         InfoButton(t("按快捷键或点弹窗截屏的瞬间定格画面，方便截取下拉菜单和悬停提示；需要屏幕录制权限，未授权时自动改用系统截屏。", "Freezes the screen the instant capture starts so dropdown menus and tooltips stay visible. Uses system capture automatically if Screen Recording is not granted."))
                     }
+
+                    Divider()
+
+                    HStack(spacing: DS.Space.xs) {
+                        Toggle(t("文档转换发现缺字页自动按需补跑 OCR", "Auto-OCR missing PDF pages during conversion"), isOn: $settings.docConvertAutoOCRMissingPages)
+                        InfoButton(t("开启后，转换半 OCR 或缺字 PDF 时自动只补跑缺字页，无需每次在队列中手动选择。", "When on, converting partial-OCR PDFs automatically runs OCR only on missing pages."))
+                    }
                 }
             }
 
-            settingsCard(title: t("计算设备", "Compute"), subtitle: t("本地模型在哪里运行", "Where local models run")) {
+            settingsCard(title: t("计算设备", "Compute"), subtitle: t("截屏、批量 OCR、翻译与文档转换共用", "Shared by screenshots, batch OCR, translation and conversion")) {
                 VStack(alignment: .leading, spacing: 8) {
                     settingRow(title: t("计算方式", "Compute on")) {
                         Picker("", selection: $settings.computeDeviceMode) {
@@ -1524,7 +1471,7 @@ struct SettingsView: View {
 
             settingsCard(
                 title: t("模型内存", "Model memory"),
-                subtitle: t("本地模型闲置时什么时候释放内存", "When idle local models free their memory"),
+                subtitle: t("截屏、批量 OCR、翻译与文档转换共用 · 闲置时释放", "Shared by OCR, translation and conversion · frees memory when idle"),
                 accessory: {
                     if coordinator.mlxManager.status.isWarm {
                         Button(t("释放内存", "Unload now")) {
@@ -1559,27 +1506,15 @@ struct SettingsView: View {
 
                 }
             }
-
-            settingsCard(title: t("PDF、漫画和整本书", "PDFs, manga and whole books")) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "doc.on.doc.fill").foregroundStyle(.tint)
-                    HelpText(t("多页 PDF、图片文件夹和漫画在「批量 OCR」里处理", "Multi-page PDFs, image folders and manga are handled in Batch OCR"))
-                    InfoButton(t("支持 PDF、图片文件夹和 .cbz 漫画。竖排日文会按从右上到左下的顺序重排，也可以直接生成保留原图的翻译版 PDF。", "PDFs, image folders and .cbz manga. Vertical Japanese is reordered right-to-left, and translated PDFs can keep the original images."))
-                    Spacer(minLength: 8)
-                    Button(t("打开批量 OCR", "Open Batch OCR")) { openWindow(id: "batch") }
-                        .controlSize(.small)
-                }
-            }
         }
     }
 
-    // MARK: - Tab 4: Clean Unified Translation & Manga Hub (Zero Void Layout!)
+    // MARK: - Tab 4: Clean Unified Translation Hub
 
     private var translationTab: some View {
         VStack(alignment: .leading, spacing: 16) {
             translationEngineCard
             translationPersonaAndBehaviorCard
-            comicTranslationCard
             lexiconLinkCard(
                 title: t("术语和指定译法", "Terms and required translations"),
                 detail: t("翻译时会带上段落里出现的术语", "Terms found in a paragraph are sent with it"),
@@ -1751,64 +1686,6 @@ struct SettingsView: View {
                     Toggle(t("复制译文而不是原文", "Copy the translation, not the source"), isOn: $settings.copyTranslationToClipboard)
                     Toggle(t("使用翻译记忆", "Use translation memory"), isOn: $settings.translationMemoryEnabled)
                 }
-            }
-        }
-    }
-
-    private var comicTranslationCard: some View {
-        settingsCard(title: t("漫画翻译", "Manga translation"), subtitle: t("拟声词和气泡怎么处理", "How sound effects and bubbles are handled")) {
-            VStack(alignment: .leading, spacing: 12) {
-                settingRow(title: t("拟声词怎么处理", "Sound effects")) {
-                    Picker("", selection: $settings.comicSFXStrategy) {
-                        ForEach(ComicSFXStrategy.allCases) { st in
-                            Text(st.localizedDisplayName(lang)).tag(st)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 280)
-                    .onChange(of: settings.comicSFXStrategy) { _, _ in
-                        Task { await lanProxy.syncArchiveDirectoryIfRunning() }
-                    }
-                }
-
-                HStack(spacing: 24) {
-                    Toggle(t("细长气泡里竖排中文", "Vertical Chinese in tall bubbles"), isOn: $settings.comicVerticalTypesetting)
-                        .font(.caption)
-                        .onChange(of: settings.comicVerticalTypesetting) { _, _ in
-                            Task { await lanProxy.syncArchiveDirectoryIfRunning() }
-                        }
-
-                    Toggle(t("压缩输出 PDF 的图片", "Compress images in output PDFs"), isOn: $settings.comicPDFCompressionEnabled)
-                        .font(.caption)
-                        .onChange(of: settings.comicPDFCompressionEnabled) { _, _ in
-                            Task { await lanProxy.syncArchiveDirectoryIfRunning() }
-                        }
-                }
-
-                Divider()
-
-                settingRow(title: t("找文字区域", "Find text regions")) {
-                    currentModelLink(currentModelLabel(.textRegions), capability: .recognizeText)
-                }
-                settingRow(title: t("第二个找文字区域模型", "Second text-region model")) {
-                    Picker("", selection: $settings.secondTextRegionsModel) {
-                        Text(t("不使用", "Off")).tag("")
-                        ForEach(secondRegionChoices, id: \.id) { model in
-                            Text(ModelCatalog.entry(id: model.id)?.localizedName(lang) ?? model.displayName).tag(model.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .disabled(secondRegionChoices.isEmpty)
-                }
-                HelpText(t("再用一个已装的区域模型补上第一个漏掉的框，比如拟声字；会慢一些", "Adds the boxes another installed region model finds and the first misses, such as sound effects; slower"))
-                settingRow(title: t("读小块文字", "Read small text")) {
-                    currentModelLink(currentModelLabel(.cropText), capability: .recognizeText)
-                }
-                settingRow(title: t("擦字补画", "Erase text")) {
-                    currentModelLink(currentModelLabel(.inpaint), capability: .imageRepair)
-                }
-                HelpText(t("这三项不用也能翻译，只是排版、拟声字和去字会粗一些", "All three are optional; without them layout, sound effects and text removal are rougher"))
             }
         }
     }
@@ -2102,7 +1979,7 @@ struct SettingsView: View {
                                 Button {
                                     uiState.selectedSettingsTab = .translation
                                 } label: {
-                                    Label(t("去「翻译与漫画」测试连接", "Test the connection in Translation"), systemImage: "character.bubble.fill")
+                                    Label(t("去「翻译引擎」测试连接", "Test the connection in Translation"), systemImage: "character.bubble.fill")
                                 }
                                 .controlSize(.small)
                             }

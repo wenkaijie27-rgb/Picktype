@@ -18,7 +18,7 @@
 
 ---
 
-## 下载与版本对比（`v2.5.0`）
+## 下载与版本对比（`v2.6.0`）
 
 前往 [**Releases 页面**](https://github.com/wenkaijie27-rgb/Picktype/releases/latest) 获取最新安装包及 `.sha256` 校验文件：
 
@@ -26,7 +26,7 @@
 | :--- | :---: | :---: |
 | **处理器架构** | Apple Silicon (`arm64`) | Intel (`x86_64`) |
 | **最低系统版本** | macOS 26+ | macOS 26+ |
-| **安装包** | `Picktype-AppleSilicon-v2.5.0-arm64.dmg/.zip` | `Picktype-Lite-v2.5.0-Intel-macOS26.dmg/.zip` |
+| **安装包** | `Picktype-AppleSilicon-v2.6.0-arm64.dmg/.zip` | `Picktype-Lite-v2.6.0-Intel-macOS26.dmg/.zip` |
 | **T=0 冻屏截屏识别 & 即时翻译** | ✅ Apple Vision + MLX 精识别 + Google / Microsoft / Apple 离线 / BYOK | ✅ Apple Vision + Google / Microsoft / Apple 离线 / BYOK |
 | **滚动长截屏 & 屏幕取色** | ✅ 多尺度防重影拼接、回滚续接、裁切导出、像素放大镜 | ✅ 100% 对等 |
 | **会议录制（`⌥⇧R`）** | ✅ ScreenCaptureKit 系统音 + 麦克风（无插件注入）+ 纪要导出 | ✅ 纯录制工作台 100% 对等 |
@@ -103,18 +103,21 @@ flowchart LR
 
 ---
 
-## `v2.5.0` 核心可靠性与稳定性加固
+## `v2.6.0` 核心升级：工作台与流水线分流 + 无损文档转换引擎
 
-- **长截屏重写与零重影体验**：全新 `ScrollStitchEngine` 采用多候选条带匹配与回滚无缝续接；滚动过快丢失重叠时**宁可暂停并高亮提示「滚太快，请稍微回滚一点」**，杜绝错位重复块与撕裂；修复截图、取色与会议录制在 Full & Lite 的 HUD 状态同步。
-- **外置硬盘多根目录模型库 & CoreML 防崩**：新增 `ModelStorageVault`（书签化主仓库 + 多个可选额外扫描根目录），自动合并内置与外置盘模型；`CoreMLPackageMaterializer` 自动解引用 Hugging Face 三级相对软链并按内容指纹缓存编译后的 `.mlmodelc`，彻底根除移动模型后 `weight.bin` 不存在的报错。
-- **全格式 EPUB 章节引擎 & 媒体转码防崩矩阵**：`TextEncodingDetector` 准确区分无 BOM UTF-16LE / GB18030 / Big5 / Shift-JIS；TXT / MD / DOCX / RTF / HTML / PDF 全格式统一支持多级章节识别、独立 `epubExcludedChapterLinesByPath` 勾选与 `page-progression-direction=rtl` 竖排 EPUB 3；修复 FFmpeg `loudnorm` 192 kHz 崩溃、`libopus` 采样率、奇数尺寸 `scale`、旋转后等比缩放、纯文本字幕流索引映射与封面图提取等全部 7 项 P0 问题。
-- **可交互流水线 & 快捷键 / 弹窗打磨**：补齐全部 6 条流水线 34 个节点的准确动作提示与只读/可切换标记；AppKit `.applicationDefined` 悬停桥接（240ms 宽限期）确保鼠标移入浮窗不消失；修复取消/报错/回退时遥测卡在 `.running` 的问题；录制快捷键期间暂停全部 Carbon 热键并保留冲突检测。
-- **后端并发、管道死锁、隐私与更新器全量加固**：
-  - 修复 `PicktypeLocalMCPServer` 在后台队列调用 `MainActor.assumeIsolated` 引发的必现 `SIGTRAP`（Full & Lite 均改为 `async` + `await MainActor.run`）。
-  - 彻底移除本地 MLX 提示词泄漏时静默回退 Google 的隐私泄漏路径；修复微软回退 Google 时的缓存键污染与 `httpx.Client` 并发关闭竞态。
-  - 修复 `comic_translator.py` 必现 `TypeError`、`mlx_memory.py` 锁内卸载 ABBA 死锁、`onnx_inpaint.py` CoreML 缓存与 `[-1, 1]` 反归一化、`speech_worker.py` 长录音显存增长、`translated_pdf.swift` `SIGPIPE` 与 `ocr_server.py` 任务表无限膨胀。
-  - 消除 `subtitle_worker.py`、`ocr_server.py`、`pdf_translator.py`、`SubtitleManager`、`ModelRuntimeAdapters` 与 `AppUpdateManager` 的 64 KB 管道死锁（统一 `SIGKILL` 升级与孤儿孙进程防阻塞）。
-  - `MLXServerManager` 改用带鉴权的 `/api/runtime/diagnostics` 探活；`BatchOCRManager` 遇 `404`/`401`/`403` 即时终止；`AppUpdateManager` 支持 `Range: bytes=0-0` 兜底与退出后安全原子替换；`web_ui.html` 补齐非 HTTPS 剪贴板回退、`subTrModel` 模型选择器与 `401` 刷新 / `404` 止损。
+- **工作台、流水线与设置全面解耦**
+  - **批量 OCR 与漫画原位翻译彻底拆分**：顶部双模式切换（`文档 / 书籍 OCR` 5 节点流水线 ｜ `漫画 / 图文原位翻译` 8 节点流水线，拖入 `.cbz` 自动切换），文档模式不再混入气泡检测、小字补读与擦字补画。
+  - **字幕工作台与格式转码自适应分流**：纯字幕文件队列自动收敛为 3 节点流水线并隐藏 Whisper/说话人控件；音视频转码按音频 / 动图 / 无损换壳 / 视频转码自动切换 4 套蓝图；设置页重命名为「翻译引擎」，外置硬盘模型库迁至「模型选择」顶部并去除重复卡片。
+- **PDF 健康体检与坐标级解析引擎（Full `PyMuPDF` + Lite 纯 Swift 双端）**
+  - 拖入 PDF 自动体检（文字覆盖率、噪点率、整页照片图版），输出 **0–100 健康度评分** 与 4 类诊断结论；异常页提供 **3 选 1 高亮引导条**（`补跑异常页 OCR` / `保留文字层深度清洗` / `转入批量 OCR`），并在设置中提供「发现缺字页自动按需补跑 OCR」开关。
+  - 双端支持基于坐标的多栏阅读顺序重排、模糊聚类去页眉页脚与页码、跨页断句/连字符合并及书签层级还原；`OCRTextRepairService` 新增离线词典 L1 纠错（断词重组、数字混淆修复、隔行空行清洗）。
+- **插图提取、图注绑定与 EPUB 3 图文并茂**
+  - Full 版 `PP-DocLayoutV3` 支持真实区域裁图并与 `figure_title` 语义绑定；Full（`PyMuPDF`）与 Lite（纯 Swift `CGPDFScanner`）原生提取 PDF 内嵌插图并过滤小图标、跨页水印与扫描底图。
+  - 提供「将 PDF 整页照片图版作为高清插图嵌入 EPUB」可选开关；EPUB 自动压缩图片（≤1600px）并内置 `<figure><figcaption>` 样式，Markdown 外置至 `<stem>_media/`，TXT 自动转为 `[插图：…]` 占位符。
+- **自适应三分流文档转换与非 PDF 无损升级**
+  - 文档转换流水线按源文件自动切换 **PDF（7 节点）/ TXT（5 节点）/ 结构化（4 节点）**。
+  - 支持完整 YAML Frontmatter（含封面字段）、Obsidian `![[...]]` 双链图片解析、HTML `data-src` 懒加载与安全远端图片本地化、保留 `[^1]` 脚注的 DOCX 加粗标题规范化、单语/双语图注翻译，以及仅针对残留噪点段落调用大模型的 **L2 定向精修**。
+  - 转换完成后在队列行展示 **质检胶囊与详情弹窗**（编码、章节、去页眉、离线修词、插图/图注、补跑 OCR 页数、精修与直通段数）。
 
 ---
 
@@ -128,7 +131,7 @@ cd Picktype
 python3 LocalOCR/scripts/ui_lint.py --check
 python3 LocalOCR/scripts/surface_check.py --check
 
-# 2. 运行 Python 与 Swift 全量测试（140 Python + 358 Swift）
+# 2. 运行 Python 与 Swift 全量测试（149 Python + 382 Swift）
 .venv/bin/python -m unittest discover -s tests
 swift test --package-path LocalOCR \
   -Xswiftc -plugin-path \
@@ -138,6 +141,6 @@ swift test --package-path LocalOCR \
 bash LocalOCR/build.sh --run
 
 # 4. 生成双架构公开 Release 制品（DMG / ZIP / SHA256）
-bash LocalOCR/build.sh --release-dir /tmp/picktype-release --version v2.5.0
-bash LocalOCR/build.sh --lite-intel --release-dir /tmp/picktype-release --version v2.5.0
+bash LocalOCR/build.sh --release-dir /tmp/picktype-release --version v2.6.0
+bash LocalOCR/build.sh --lite-intel --release-dir /tmp/picktype-release --version v2.6.0
 ```

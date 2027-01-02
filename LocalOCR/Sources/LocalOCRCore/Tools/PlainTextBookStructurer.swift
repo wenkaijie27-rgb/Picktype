@@ -426,14 +426,42 @@ public enum PlainTextBookStructurer {
         return (stripped.isEmpty ? url.deletingPathExtension().lastPathComponent : stripped, nil)
     }
 
-    public static func parseYAMLFrontmatter(_ markdown: String) -> (title: String?, author: String?, lang: String?, body: String) {
+    public struct ParsedYAMLFrontmatter: Equatable, Sendable {
+        public let title: String?
+        public let author: String?
+        public let lang: String?
+        public let subtitle: String?
+        public let date: String?
+        public let cover: String?
+        public let body: String
+
+        public init(
+            title: String? = nil,
+            author: String? = nil,
+            lang: String? = nil,
+            subtitle: String? = nil,
+            date: String? = nil,
+            cover: String? = nil,
+            body: String
+        ) {
+            self.title = title
+            self.author = author
+            self.lang = lang
+            self.subtitle = subtitle
+            self.date = date
+            self.cover = cover
+            self.body = body
+        }
+    }
+
+    public static func parseYAMLFrontmatterFull(_ markdown: String) -> ParsedYAMLFrontmatter {
         let normalized = TextEncodingDetector.normalizeLineEndings(TextEncodingDetector.stripLeadingBOM(markdown))
         guard normalized.hasPrefix("---\n") else {
-            return (nil, nil, nil, normalized)
+            return ParsedYAMLFrontmatter(body: normalized)
         }
         let lines = normalized.components(separatedBy: "\n")
         guard lines.count >= 3 else {
-            return (nil, nil, nil, normalized)
+            return ParsedYAMLFrontmatter(body: normalized)
         }
         let searchLimit = min(lines.count, 42)
         var closingIdx: Int? = nil
@@ -445,12 +473,15 @@ public enum PlainTextBookStructurer {
             }
         }
         guard let endIdx = closingIdx else {
-            return (nil, nil, nil, normalized)
+            return ParsedYAMLFrontmatter(body: normalized)
         }
 
         var title: String?
         var author: String?
         var lang: String?
+        var subtitle: String?
+        var date: String?
+        var cover: String?
 
         for i in 1..<endIdx {
             let line = lines[i]
@@ -467,12 +498,28 @@ public enum PlainTextBookStructurer {
             case "title": title = val
             case "author": author = val
             case "lang", "language": lang = val
+            case "subtitle": subtitle = val
+            case "date": date = val
+            case "cover", "cover-image", "cover_image": cover = val
             default: break
             }
         }
 
         let body = lines[(endIdx + 1)...].joined(separator: "\n")
-        return (title, author, lang, body)
+        return ParsedYAMLFrontmatter(
+            title: title,
+            author: author,
+            lang: lang,
+            subtitle: subtitle,
+            date: date,
+            cover: cover,
+            body: body
+        )
+    }
+
+    public static func parseYAMLFrontmatter(_ markdown: String) -> (title: String?, author: String?, lang: String?, body: String) {
+        let full = parseYAMLFrontmatterFull(markdown)
+        return (full.title, full.author, full.lang, full.body)
     }
 
     public static func analyzeTextStats(_ text: String) -> DocumentTextStats {
@@ -866,7 +913,10 @@ public enum PlainTextBookStructurer {
         paragraphMode: PlainTextParagraphMode = .auto,
         excludedLineIndices: Set<Int> = []
     ) -> (markdown: String, analysis: BookStructureAnalysis) {
-        let normalized = TextEncodingDetector.normalizeLineEndings(TextEncodingDetector.stripLeadingBOM(rawText))
+        var normalized = TextEncodingDetector.normalizeLineEndings(TextEncodingDetector.stripLeadingBOM(rawText))
+        if paragraphMode == .auto {
+            normalized = OCRTextRepairService.cleanDoubleSpacedPlainText(normalized).text
+        }
         let lines = normalized.components(separatedBy: "\n")
         let analysis = analyzeChapters(rawText: normalized, rulePreset: rulePreset, customRegex: customRegex)
         let resolvedMode = resolveParagraphMode(lines: lines, requested: paragraphMode)

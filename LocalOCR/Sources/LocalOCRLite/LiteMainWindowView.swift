@@ -239,7 +239,12 @@ struct LiteMainWindowView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         captureTrioDeck(isWide: isWideTrio)
-                        liteCapturePipelineStrip
+                        VStack(alignment: .leading, spacing: DS.Space.xs) {
+                            Text(t("截屏识别流程（滚动长截屏与屏幕取色独立运行，不经过此流水线）", "Screenshot OCR flow (Scrolling Capture & Color Picker run independently)"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            liteCapturePipelineStrip
+                        }
                         imageDropZone
                         translationAndColorsStrip
                         statusBanner
