@@ -537,6 +537,10 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
     public var reOCRdPagesCount: Int
     public var l2PolishedBlocks: Int
     public var l2SkippedCleanBlocks: Int
+    public var coremlReflowMergedBreaks: Int
+    public var coremlReflowHyphens: Int
+    public var coremlBoundariesEvaluated: Int
+    public var usedCoreMLReflow: Bool
     public var repairedSearchablePDFPath: String?
     public var warnings: [String]
 
@@ -554,6 +558,10 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
         reOCRdPagesCount: Int = 0,
         l2PolishedBlocks: Int = 0,
         l2SkippedCleanBlocks: Int = 0,
+        coremlReflowMergedBreaks: Int = 0,
+        coremlReflowHyphens: Int = 0,
+        coremlBoundariesEvaluated: Int = 0,
+        usedCoreMLReflow: Bool = false,
         repairedSearchablePDFPath: String? = nil,
         warnings: [String] = []
     ) {
@@ -570,6 +578,10 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
         self.reOCRdPagesCount = reOCRdPagesCount
         self.l2PolishedBlocks = l2PolishedBlocks
         self.l2SkippedCleanBlocks = l2SkippedCleanBlocks
+        self.coremlReflowMergedBreaks = coremlReflowMergedBreaks
+        self.coremlReflowHyphens = coremlReflowHyphens
+        self.coremlBoundariesEvaluated = coremlBoundariesEvaluated
+        self.usedCoreMLReflow = usedCoreMLReflow
         self.repairedSearchablePDFPath = repairedSearchablePDFPath
         self.warnings = warnings
     }
@@ -590,6 +602,9 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
             || reOCRdPagesCount > 0
             || l2PolishedBlocks > 0
             || l2SkippedCleanBlocks > 0
+            || usedCoreMLReflow
+            || coremlReflowMergedBreaks > 0
+            || coremlReflowHyphens > 0
     }
 
     public func compactBadgeText(_ lang: AppLanguage) -> String {
@@ -600,6 +615,9 @@ public struct DocumentConversionQualityReport: Equatable, Sendable {
         let totalImgs = imagesExtracted + remoteImagesLocalized + obsidianImagesResolved + photoPlatesEmbedded
         if totalImgs > 0 {
             highlights.append(L10n.t("\(totalImgs) 图", "\(totalImgs) img", lang))
+        }
+        if coremlReflowMergedBreaks > 0 {
+            highlights.append(L10n.t("合段 \(coremlReflowMergedBreaks)", "Reflow \(coremlReflowMergedBreaks)", lang))
         }
         if ocrWordsRepaired > 0 {
             highlights.append(L10n.t("修词 \(ocrWordsRepaired)", "Fix \(ocrWordsRepaired)", lang))
@@ -2617,7 +2635,13 @@ public final class DocumentConverterService {
                 throw DocumentConverterError.cancelled
             }
 
+            telemetry?.completeStage(
+                .documentConvert,
+                stage: .docInspect,
+                summary: L10n.t("健康度 \(inspection.healthScore) · \(inspection.pageCount) 页", "Health \(inspection.healthScore) · \(inspection.pageCount)p", lang)
+            )
             telemetry?.enterStage(.documentConvert, stage: .docExtract, blueprint: blueprint, progress: 0.30, detail: inputURL.lastPathComponent)
+            var usedExtractEngineLabel = isLite ? "PDFKit" : "PyMuPDF"
 
             if pagesToOCR.isEmpty,
                actionChoice != .deepCleanTextLayer,
@@ -2626,6 +2650,7 @@ public final class DocumentConverterService {
                !isLite,
                context?.mlxManager != nil {
                 effectiveRoute = .picktypeVLM
+                usedExtractEngineLabel = L10n.t("视觉版面 VLM", "Vision Layout VLM", lang)
                 markdown = try await extractWithPicktypeVLM(
                     itemID: itemID,
                     inputURL: inputURL,
@@ -2641,7 +2666,7 @@ public final class DocumentConverterService {
             } else if !isLite, let pyPaths, isPyMuPDFAvailable || FileManager.default.fileExists(atPath: pyPaths.scriptPath) {
                 markItemStatus(itemID, .converting(stage: L10n.t("坐标级解析 PDF…", "Extracting PDF with coordinates…", lang)))
                 let extractedMDURL = tempDir.appendingPathComponent("pdf_extracted.md")
-                var pyArgs = [pyPaths.scriptPath, "--extract", inputURL.path, "--out", extractedMDURL.path]
+                var pyArgs = [pyPaths.scriptPath, "--extract", inputURL.path, "--out", extractedMDURL.path, "--mark-ambiguous-breaks"]
                 if options.skipHeadersFooters {
                     pyArgs.append("--skip-headers-footers")
                 }
@@ -2678,6 +2703,7 @@ public final class DocumentConverterService {
                         }
                     }
                 } catch {
+                    usedExtractEngineLabel = "PDFKit"
                     let fallback = PDFDocumentInspector.extractPDFWithCoordinatesSwift(
                         at: inputURL,
                         skipHeadersFooters: options.skipHeadersFooters,
@@ -2694,6 +2720,7 @@ public final class DocumentConverterService {
                     }
                 }
             } else {
+                usedExtractEngineLabel = "PDFKit"
                 markItemStatus(itemID, .converting(stage: L10n.t("提取 PDF 文本…", "Extracting PDF text…", lang)))
                 let extracted = PDFDocumentInspector.extractPDFWithCoordinatesSwift(
                     at: inputURL,
@@ -2711,13 +2738,43 @@ public final class DocumentConverterService {
                 }
             }
 
+            telemetry?.completeStage(
+                .documentConvert,
+                stage: .docExtract,
+                summary: report.imagesExtracted > 0
+                    ? L10n.t("\(usedExtractEngineLabel) · 插图 \(report.imagesExtracted)", "\(usedExtractEngineLabel) · \(report.imagesExtracted) img", lang)
+                    : usedExtractEngineLabel
+            )
+
             if options.cleanConvertedMarkdown && !markdown.isEmpty {
-                telemetry?.enterStage(.documentConvert, stage: .docClean, blueprint: blueprint, progress: 0.42, detail: L10n.t("离线纠错", "L1 repair", lang))
+                telemetry?.enterStage(.documentConvert, stage: .docClean, blueprint: blueprint, progress: 0.42, detail: L10n.t("CoreML 断行重组", "CoreML reflow", lang))
+                let reflow = ClipboardPDFReflowService.reflowDocumentMarkdown(markdown, classifier: .shared)
+                markdown = reflow.markdown
+                report.coremlReflowMergedBreaks += reflow.mergedBreaks
+                report.coremlReflowHyphens += reflow.rejoinedHyphens
+                report.coremlBoundariesEvaluated += reflow.coremlBoundariesEvaluated
+                report.usedCoreMLReflow = report.usedCoreMLReflow || reflow.usedCoreML
+
                 let repaired = OCRTextRepairService.repairOCRTextSync(markdown, repairBrokenWords: true)
                 markdown = repaired.text
                 report.ocrWordsRepaired += repaired.stats.deSplitCount + repaired.stats.digitFixCount + repaired.stats.hyphenFixCount
                 report.blankLinesCollapsed += repaired.stats.blankLinesCollapsed
                 report.headersRemoved += repaired.stats.headersRemoved
+
+                let cleanSummary: String = {
+                    if reflow.usedCoreML && (reflow.coremlBoundariesEvaluated > 0 || reflow.mergedBreaks > 0) {
+                        return L10n.t(
+                            "CoreML 判边界 \(reflow.coremlBoundariesEvaluated) · 合段 \(reflow.mergedBreaks)",
+                            "CoreML \(reflow.coremlBoundariesEvaluated) checks · \(reflow.mergedBreaks) merged",
+                            lang
+                        )
+                    }
+                    if LineBreakCoreMLClassifier.shared.isLoaded {
+                        return L10n.t("CoreML 已就绪 · 无需合段", "CoreML ready · Clean", lang)
+                    }
+                    return L10n.t("修词 \(report.ocrWordsRepaired)", "Fixed \(report.ocrWordsRepaired)", lang)
+                }()
+                telemetry?.completeStage(.documentConvert, stage: .docClean, summary: cleanSummary)
             }
 
         default:
@@ -2773,13 +2830,24 @@ public final class DocumentConverterService {
         if options.outputFormat == .epub && options.epubAutoDetectChapters {
             let excluded = options.excludedChapterLines(for: inputURL)
             if ext == "txt" {
+                var txtWork = markdown
                 if sourceKind == .plainText && options.cleanConvertedMarkdown {
-                    let cleanedTXT = OCRTextRepairService.cleanDoubleSpacedPlainText(markdown)
+                    let reflow = ClipboardPDFReflowService.reflowDocumentMarkdown(txtWork, classifier: .shared)
+                    txtWork = reflow.markdown
+                    report.coremlReflowMergedBreaks += reflow.mergedBreaks
+                    report.coremlReflowHyphens += reflow.rejoinedHyphens
+                    report.coremlBoundariesEvaluated += reflow.coremlBoundariesEvaluated
+                    report.usedCoreMLReflow = report.usedCoreMLReflow || reflow.usedCoreML
+                    let cleanedTXT = OCRTextRepairService.cleanDoubleSpacedPlainText(txtWork)
                     report.blankLinesCollapsed += cleanedTXT.blankLinesCollapsed
                     report.headersRemoved += cleanedTXT.headersRemoved
+                    let cleanSummary = reflow.usedCoreML
+                        ? L10n.t("CoreML 判边界 \(reflow.coremlBoundariesEvaluated) · 合段 \(reflow.mergedBreaks)", "CoreML \(reflow.coremlBoundariesEvaluated) · \(reflow.mergedBreaks) merged", lang)
+                        : L10n.t("压空行 \(report.blankLinesCollapsed)", "Collapsed \(report.blankLinesCollapsed)", lang)
+                    telemetry?.completeStage(.documentConvert, stage: .docClean, summary: cleanSummary)
                 }
                 let structured = PlainTextBookStructurer.structureToMarkdown(
-                    rawText: markdown,
+                    rawText: txtWork,
                     rulePreset: options.epubChapterRule,
                     customRegex: options.epubCustomChapterRegex,
                     paragraphMode: options.epubParagraphMode,
@@ -2821,6 +2889,12 @@ public final class DocumentConverterService {
             if detectedLanguage == nil { detectedLanguage = structured.analysis.detectedLanguage }
         } else if detectedLanguage == nil {
             detectedLanguage = PlainTextBookStructurer.detectDocumentLanguage(markdown)
+        }
+        if sourceKind == .pdf || sourceKind == .plainText {
+            let structSummary = report.chaptersDetected > 0
+                ? L10n.t("\(report.chaptersDetected) 章", "\(report.chaptersDetected) ch", lang)
+                : L10n.t("已完成", "Done", lang)
+            telemetry?.completeStage(.documentConvert, stage: .docStructure, summary: structSummary)
         }
 
         // Stage 2: Optional 1-pass TOC review (EPUB) + Targeted L2 AI Layout Polishing
@@ -2949,6 +3023,7 @@ public final class DocumentConverterService {
 
         if options.outputFormat == .md {
             try fm.copyItem(at: processedMD, to: outputURL)
+            telemetry?.completeStage(.documentConvert, stage: .docExport, summary: "Markdown")
             return (effectiveRoute, report)
         }
 
@@ -2984,6 +3059,7 @@ public final class DocumentConverterService {
             lang: lang,
             qualityReport: &report
         )
+        telemetry?.completeStage(.documentConvert, stage: .docExport, summary: options.outputFormat.shortBadge)
         return (effectiveRoute, report)
     }
 
@@ -3523,14 +3599,21 @@ public final class DocumentConverterService {
         if ext == "txt" {
             let decoded = try TextEncodingDetector.readTextFile(at: inputURL)
             qualityReport.detectedEncoding = qualityReport.detectedEncoding ?? decoded.encodingName
+            var txtWork = decoded.text
+            if options.cleanConvertedMarkdown {
+                let reflow = ClipboardPDFReflowService.reflowDocumentMarkdown(txtWork, classifier: .shared)
+                txtWork = reflow.markdown
+                qualityReport.coremlReflowMergedBreaks += reflow.mergedBreaks
+                qualityReport.coremlReflowHyphens += reflow.rejoinedHyphens
+                qualityReport.coremlBoundariesEvaluated += reflow.coremlBoundariesEvaluated
+                qualityReport.usedCoreMLReflow = qualityReport.usedCoreMLReflow || reflow.usedCoreML
+                let cleaned = OCRTextRepairService.cleanDoubleSpacedPlainText(txtWork)
+                qualityReport.blankLinesCollapsed += cleaned.blankLinesCollapsed
+                qualityReport.headersRemoved += cleaned.headersRemoved
+            }
             if options.outputFormat == .epub && options.epubAutoDetectChapters {
-                if options.cleanConvertedMarkdown {
-                    let cleaned = OCRTextRepairService.cleanDoubleSpacedPlainText(decoded.text)
-                    qualityReport.blankLinesCollapsed += cleaned.blankLinesCollapsed
-                    qualityReport.headersRemoved += cleaned.headersRemoved
-                }
                 let structured = PlainTextBookStructurer.structureToMarkdown(
-                    rawText: decoded.text,
+                    rawText: txtWork,
                     rulePreset: options.epubChapterRule,
                     customRegex: options.epubCustomChapterRegex,
                     paragraphMode: options.epubParagraphMode,
@@ -3547,15 +3630,15 @@ public final class DocumentConverterService {
                 }
             } else if options.outputFormat == .txt {
                 let utf8URL = tempDir.appendingPathComponent("decoded.txt")
-                try decoded.text.write(to: utf8URL, atomically: true, encoding: .utf8)
+                try txtWork.write(to: utf8URL, atomically: true, encoding: .utf8)
                 effectiveInputURL = utf8URL
                 if resolvedLang.isEmpty {
-                    resolvedLang = PlainTextBookStructurer.detectDocumentLanguage(decoded.text)
+                    resolvedLang = PlainTextBookStructurer.detectDocumentLanguage(txtWork)
                 }
             } else {
                 // Structure prose paragraphs and escape Markdown triggers so TXT -> PDF/DOCX/HTML/MD is cleanly typeset.
                 let structured = PlainTextBookStructurer.structureToMarkdown(
-                    rawText: decoded.text,
+                    rawText: txtWork,
                     rulePreset: options.epubChapterRule,
                     customRegex: options.epubCustomChapterRegex,
                     paragraphMode: options.epubParagraphMode,

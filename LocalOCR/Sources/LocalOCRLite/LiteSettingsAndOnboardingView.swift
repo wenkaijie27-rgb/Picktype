@@ -576,6 +576,16 @@ struct LiteSettingsView: View {
                             )
                         }
 
+                        VStack(alignment: .leading, spacing: DS.Space.xs) {
+                            Toggle(
+                                t("预览等 PDF 阅读器复制时自动合段", "Auto-reflow copies from PDF viewers"),
+                                isOn: $settings.autoReflowPDFCopy
+                            )
+                            Text(t("预览复制 PDF 会按行换行，开启后用本地合段模型自动合并。", "Preview breaks lines on copy; local reflow model rejoins them."))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
                         HStack(spacing: DS.Space.xs) {
                             Toggle(t("录会议时在状态栏显示红点", "Show a red dot on the menu bar icon while recording a meeting"), isOn: $settings.showRecordingDot)
                             InfoButton(t("关掉后不影响录制。是否正在录，可以右键点状态栏图标查看。", "Recording works the same with it off. Right-click the menu bar icon to see whether a recording is running."))

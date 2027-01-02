@@ -92,6 +92,28 @@ public final class LineBreakCoreMLClassifier: @unchecked Sendable {
     }
 }
 
+public struct DocumentMarkdownReflowResult: Equatable, Sendable {
+    public let markdown: String
+    public let mergedBreaks: Int
+    public let rejoinedHyphens: Int
+    public let coremlBoundariesEvaluated: Int
+    public let usedCoreML: Bool
+
+    public init(
+        markdown: String,
+        mergedBreaks: Int,
+        rejoinedHyphens: Int,
+        coremlBoundariesEvaluated: Int,
+        usedCoreML: Bool
+    ) {
+        self.markdown = markdown
+        self.mergedBreaks = mergedBreaks
+        self.rejoinedHyphens = rejoinedHyphens
+        self.coremlBoundariesEvaluated = coremlBoundariesEvaluated
+        self.usedCoreML = usedCoreML
+    }
+}
+
 public struct ClipboardReflowResult: Equatable, Sendable {
     public let text: String
     public let mergedBreaks: Int
@@ -118,11 +140,13 @@ public final class ClipboardPDFReflowService {
     public private(set) var lastMergedCount: Int = 0
     public private(set) var lastHyphensRejoined: Int = 0
     public private(set) var lastUpdatedAt: Date?
+    public let autoReflowMonitor: PDFCopyAutoReflowMonitor
 
     @ObservationIgnored private let classifier: LineBreakCoreMLClassifier
 
     public init(classifier: LineBreakCoreMLClassifier = .shared) {
         self.classifier = classifier
+        self.autoReflowMonitor = PDFCopyAutoReflowMonitor(classifier: classifier)
     }
 
     public func reflowPasteboard(playSound: Bool, lang: AppLanguage) -> ClipboardReflowOutcome {
@@ -412,5 +436,259 @@ public final class ClipboardPDFReflowService {
             rejoinedHyphens: rejoinedHyphens,
             usedCoreML: usedCoreML
         )
+    }
+
+    /// Block-aware Markdown reflow powered by `LineBreakCoreMLClassifier`.
+    /// Preserves headings, images, tables, blockquotes, lists, HTML comments, and fenced code verbatim.
+    public nonisolated static func reflowDocumentMarkdown(
+        _ markdown: String,
+        classifier: LineBreakCoreMLClassifier? = .shared
+    ) -> DocumentMarkdownReflowResult {
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        let proseLengths = lines
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.count >= 12 && !isBlockBoundary($0) && !$0.hasPrefix("![") }
+            .map(\.count)
+            .sorted()
+        let medianLen: Double = proseLengths.isEmpty ? 64.0 : Double(proseLengths[proseLengths.count / 2])
+
+        var outBlocks: [String] = []
+        var paraBuf: String?
+        var prevRawTrimmed = ""
+        var inCodeFence = false
+        var mergedBreaks = 0
+        var rejoinedHyphens = 0
+        var evaluatedCount = 0
+        var usedCoreML = false
+
+        func isMarkdownProtectedLine(_ trimmed: String) -> Bool {
+            if isBlockBoundary(trimmed) { return true }
+            if trimmed.hasPrefix("![") || trimmed.hasPrefix("<") { return true }
+            return false
+        }
+
+        func flushPara() {
+            if let p = paraBuf {
+                outBlocks.append(p.trimmingCharacters(in: .whitespaces))
+                paraBuf = nil
+            }
+            prevRawTrimmed = ""
+        }
+
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                flushPara()
+                inCodeFence.toggle()
+                outBlocks.append(raw)
+                continue
+            }
+            if inCodeFence {
+                outBlocks.append(raw)
+                continue
+            }
+            if trimmed.isEmpty {
+                flushPara()
+                outBlocks.append("")
+                continue
+            }
+            if isMarkdownProtectedLine(trimmed) {
+                flushPara()
+                outBlocks.append(raw)
+                continue
+            }
+
+            if let currentBuf = paraBuf {
+                let isAmbiguous = endsSentence(prevRawTrimmed)
+                    || prevRawTrimmed.hasSuffix(":")
+                    || prevRawTrimmed.hasSuffix("：")
+                    || Double(prevRawTrimmed.count) < medianLen * 0.85
+                var shouldBreak = false
+
+                if isAmbiguous, let clf = classifier, clf.isLoaded {
+                    let feats = extractFeatures(prev: prevRawTrimmed, cur: trimmed, medianLen: medianLen)
+                    evaluatedCount += 1
+                    if let pred = clf.predict(feats), pred.confidence >= 0.55 {
+                        usedCoreML = true
+                        shouldBreak = (pred.decision == "BREAK")
+                    } else {
+                        let cLower = trimmed.first.map { $0.isASCII && $0.isLowercase } ?? false
+                        shouldBreak = endsSentence(prevRawTrimmed) && Double(prevRawTrimmed.count) < medianLen * 0.80 && !cLower
+                    }
+                } else if isAmbiguous {
+                    let cLower = trimmed.first.map { $0.isASCII && $0.isLowercase } ?? false
+                    shouldBreak = endsSentence(prevRawTrimmed) && Double(prevRawTrimmed.count) < medianLen * 0.80 && !cLower
+                }
+
+                if shouldBreak {
+                    flushPara()
+                    outBlocks.append("")
+                    paraBuf = trimmed
+                    prevRawTrimmed = trimmed
+                } else {
+                    let joined = joinPair(currentBuf, trimmed)
+                    paraBuf = joined.joined
+                    prevRawTrimmed = trimmed
+                    mergedBreaks += 1
+                    if joined.hyphenRejoined { rejoinedHyphens += 1 }
+                }
+            } else {
+                paraBuf = trimmed
+                prevRawTrimmed = trimmed
+            }
+        }
+        flushPara()
+
+        var collapsed: [String] = []
+        var prevBlank = false
+        for blk in outBlocks {
+            if blk.isEmpty {
+                if !prevBlank && !collapsed.isEmpty {
+                    collapsed.append("")
+                }
+                prevBlank = true
+            } else {
+                collapsed.append(blk)
+                prevBlank = false
+            }
+        }
+        while collapsed.last?.isEmpty == true { collapsed.removeLast() }
+
+        return DocumentMarkdownReflowResult(
+            markdown: collapsed.joined(separator: "\n"),
+            mergedBreaks: mergedBreaks,
+            rejoinedHyphens: rejoinedHyphens,
+            coremlBoundariesEvaluated: evaluatedCount,
+            usedCoreML: usedCoreML
+        )
+    }
+}
+
+// MARK: - Scoped Auto-Reflow Monitor for PDF Readers (Full & Lite Shared)
+
+@MainActor
+@Observable
+public final class PDFCopyAutoReflowMonitor {
+    public nonisolated static let allowedPDFReaderBundleIDs: Set<String> = [
+        "com.apple.Preview",
+        "com.readdle.PDFExpert-Mac",
+        "com.adobe.Reader",
+        "com.adobe.Acrobat.Pro",
+        "net.sourceforge.skim-app.skim",
+        "com.apple.iBooksX",
+        "com.apple.Books",
+    ]
+
+    public nonisolated static let ignoredPasteboardTypeNames: Set<String> = [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+        "org.nspasteboard.AutoGeneratedType",
+        "public.file-url",
+        "public.png",
+        "public.tiff",
+        "public.jpeg",
+    ]
+
+    public private(set) var isMonitoring = false
+    public private(set) var lastRawClipboardText: String?
+    public var canRestoreOriginal: Bool { lastRawClipboardText != nil }
+
+    @ObservationIgnored private var monitorTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSeenChangeCount: Int = 0
+    @ObservationIgnored private var lastWrittenChangeCount: Int = -1
+    @ObservationIgnored private let classifier: LineBreakCoreMLClassifier
+
+    public init(classifier: LineBreakCoreMLClassifier = .shared) {
+        self.classifier = classifier
+    }
+
+    public nonisolated static func shouldAutoReflow(
+        bundleID: String?,
+        text: String?,
+        pasteboardTypes: [String]
+    ) -> Bool {
+        guard let bundleID, allowedPDFReaderBundleIDs.contains(bundleID) else { return false }
+        for t in pasteboardTypes {
+            if ignoredPasteboardTypeNames.contains(t) { return false }
+        }
+        guard let text, !text.isEmpty, text.count <= 50_000 else { return false }
+        guard text.contains("\n") || text.contains("\r") else { return false }
+        if text.contains("```") { return false }
+        return true
+    }
+
+    public func start(
+        playSound: @escaping @MainActor () -> Bool,
+        onReflowed: @escaping @MainActor (ClipboardReflowOutcome) -> Void
+    ) {
+        guard monitorTask == nil else { return }
+        isMonitoring = true
+        lastSeenChangeCount = NSPasteboard.general.changeCount
+        lastWrittenChangeCount = -1
+
+        monitorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, let self else { break }
+                self.pollOnce(playSound: playSound(), onReflowed: onReflowed)
+            }
+        }
+    }
+
+    public func stop() {
+        monitorTask?.cancel()
+        monitorTask = nil
+        isMonitoring = false
+    }
+
+    private func pollOnce(
+        playSound: Bool,
+        onReflowed: @MainActor (ClipboardReflowOutcome) -> Void
+    ) {
+        let pb = NSPasteboard.general
+        let currentCount = pb.changeCount
+        guard currentCount != lastSeenChangeCount else { return }
+        lastSeenChangeCount = currentCount
+        if currentCount == lastWrittenChangeCount { return }
+
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let typeNames = (pb.types ?? []).map(\.rawValue)
+        let rawText = pb.string(forType: .string)
+
+        guard Self.shouldAutoReflow(bundleID: bundleID, text: rawText, pasteboardTypes: typeNames),
+              let raw = rawText else {
+            return
+        }
+
+        let result = ClipboardPDFReflowService.reflowPDFText(raw, classifier: classifier)
+        guard result.mergedBreaks > 0 || result.rejoinedHyphens > 0 else { return }
+        guard result.text != raw else { return }
+
+        lastRawClipboardText = raw
+        pb.clearContents()
+        pb.setString(result.text, forType: .string)
+        lastWrittenChangeCount = pb.changeCount
+        lastSeenChangeCount = lastWrittenChangeCount
+        SoundFeedbackService.shared.play(.copyClick, enabled: playSound)
+        onReflowed(.reflowed(
+            mergedBreaks: result.mergedBreaks,
+            rejoinedHyphens: result.rejoinedHyphens,
+            usedCoreML: result.usedCoreML
+        ))
+    }
+
+    @discardableResult
+    public func restoreLastOriginal() -> Bool {
+        guard let original = lastRawClipboardText else { return false }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(original, forType: .string)
+        lastWrittenChangeCount = pb.changeCount
+        lastSeenChangeCount = lastWrittenChangeCount
+        lastRawClipboardText = nil
+        return true
     }
 }

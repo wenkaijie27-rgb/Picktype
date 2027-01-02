@@ -344,7 +344,24 @@ class SearchablePDFBuilderTests(unittest.TestCase):
             chk.close()
 
     def test_winansi_smart_quotes_dashes_use_helvetica_not_cjk(self) -> None:
-        from searchable_pdf_builder import pick_font_for_text
+        from searchable_pdf_builder import _compute_uniform_line_font_sizes, pick_font_for_text
+
+        # Full-width noisy-height body line must snap back to uniform body_sy
+        rects = [
+            pymupdf.Rect(40, 100 + i * 16, 380, 112 + i * 16) for i in range(6)
+        ] + [
+            pymupdf.Rect(40, 220, 380, 236.5),  # 16.5pt tall (1.375x body_h) full-width body line!
+            pymupdf.Rect(40, 260, 200, 276.5),  # 16.5pt tall short heading line (< 88% body_w)
+        ]
+        texts = [
+            "Normal body text line spanning across the whole page width." for _ in range(6)
+        ] + [
+            "On May 3, there was a private event to which few insiders came",
+            "The Awesome Mac",
+        ]
+        sizes = _compute_uniform_line_font_sizes(rects, texts)
+        self.assertEqual(sizes[6], sizes[0], "Full-width noisy-height body line must snap to body_sy")
+        self.assertGreater(sizes[7], sizes[0], "Short tall heading should remain larger than body_sy")
 
         sample = '5. “The Guy from Corporate America” — it’s $10.'
         fname, ffile = pick_font_for_text(sample)

@@ -311,9 +311,17 @@ struct LitePopoverView: View {
                 span: span,
                 hotKeyLabel: settings.clipboardReflowHotKey.displayLabel,
                 service: clipboardReflowService,
+                autoReflowEnabled: settings.autoReflowPDFCopy,
+                canRestoreOriginal: clipboardReflowService.autoReflowMonitor.canRestoreOriginal,
                 parallaxStore: uiState.parallaxStore,
                 isEditMode: isEditMode,
-                lang: lang
+                lang: lang,
+                onToggleAutoReflow: {
+                    settings.autoReflowPDFCopy.toggle()
+                },
+                onRestoreOriginal: {
+                    _ = clipboardReflowService.autoReflowMonitor.restoreLastOriginal()
+                }
             ) {
                 _ = clipboardReflowService.reflowPasteboard(playSound: settings.playSound, lang: lang)
             }

@@ -278,6 +278,42 @@ def inspect_pdf(pdf_path: str) -> Dict[str, object]:
             elif ns >= 0.045 or sr >= 0.030:
                 dirty_pages.append(pg)
 
+        if has_overall_text_layer and photo_plate_pages:
+            try:
+                from toc_engine import parse_printed_contents
+
+                sample_lines: List[List[_LineBox]] = []
+                # Extract lines only for frontmatter (<=25) + candidate plates + ±2 neighbor pages for fast inspection
+                cand_set: set[int] = set(range(min(25, page_count)))
+                for p1 in photo_plate_pages:
+                    for d in (-2, -1, 0, 1, 2):
+                        idx_n = (p1 - 1) + d
+                        if 0 <= idx_n < page_count:
+                            cand_set.add(idx_n)
+                # Also sample evenly spaced pages across the book so HF cluster detection works reliably
+                step = max(1, page_count // 12)
+                for idx_s in range(0, page_count, step):
+                    cand_set.add(idx_s)
+                lines_by_idx: Dict[int, List[_LineBox]] = {}
+                for idx_c in sorted(cand_set):
+                    lines_by_idx[idx_c] = _extract_page_lines(doc[idx_c], idx_c)
+                front_lines = [lines_by_idx.get(i, []) for i in range(min(25, page_count))]
+                _, inspect_contents_idx = parse_printed_contents(front_lines)
+                sample_lines = [lines_by_idx.get(i, []) for i in range(page_count)]
+                cluster_input = [ln for idx_c, ln in sorted(lines_by_idx.items())]
+                inspect_hf = _find_fuzzy_hf_clusters(cluster_input)
+                cov_list = [float(p["max_img_coverage"]) for p in per_page]
+                refined_plates = _refine_photo_plate_set(
+                    set(photo_plate_pages),
+                    cov_list,
+                    sample_lines,
+                    inspect_hf,
+                    inspect_contents_idx,
+                )
+                photo_plate_pages = sorted(refined_plates)
+            except Exception:
+                pass
+
         total_chars = sum(int(p["char_count"]) for p in per_page)
         avg_chars = (total_chars / page_count) if page_count > 0 else 0.0
         non_empty_chars = [int(p["char_count"]) for p in per_page if int(p["char_count"]) > 0]
@@ -730,6 +766,75 @@ def _bind_page_captions(
     return consumed, bound_count
 
 
+def _refine_photo_plate_set(
+    initial_plates: set[int],
+    page_covs: Sequence[float],
+    page_lines: Sequence[Sequence[_LineBox]],
+    hf_clusters: Sequence[str],
+    contents_page_indices: set[int],
+) -> set[int]:
+    """Refines photo-plate candidates: protects Contents & short chapter ends, bridges insert gaps."""
+    total_pages = len(page_covs)
+    if total_pages == 0:
+        return set()
+
+    def _has_top_hf_match(p_idx: int) -> bool:
+        if not hf_clusters or p_idx >= len(page_lines):
+            return False
+        lines = page_lines[p_idx]
+        sizes = [ln.font_size for ln in lines if ln.font_size > 0]
+        med_fs = float(statistics.median(sizes)) if sizes else 11.0
+        for ln in lines:
+            frac = ln.y_mid / max(1.0, ln.page_height)
+            # Ignore huge cover/magazine display headlines (e.g. `APPLE'S` on BusinessWeek cover)
+            if ln.font_size > med_fs * 1.35:
+                continue
+            if frac <= 0.11 and 4 <= len(ln.text.strip()) <= 90 and _matches_hf_cluster(ln.text, hf_clusters):
+                return True
+        return False
+
+    refined: set[int] = set()
+    for p1 in initial_plates:
+        p_idx = p1 - 1
+        if p_idx in contents_page_indices:
+            continue
+        if p_idx < len(page_lines):
+            prose_lines = sum(1 for ln in page_lines[p_idx] if len(ln.text.strip()) >= 45)
+            if _has_top_hf_match(p_idx) and prose_lines >= 2:
+                continue
+        refined.add(p1)
+
+    # Bridge gaps inside contiguous mid-book photo inserts (e.g. magazine covers p.198-200, 202)
+    for _pass in range(2):
+        snapshot = set(refined)
+        added_any = False
+        for p_idx in range(total_pages):
+            p1 = p_idx + 1
+            if p1 in snapshot or p_idx in contents_page_indices:
+                continue
+            if page_covs[p_idx] < 0.80:
+                continue
+            if _has_top_hf_match(p_idx):
+                continue
+            left_plate = any((p1 - d) in snapshot for d in (1, 2, 3))
+            right_plate = any((p1 + d) in snapshot for d in (1, 2, 3))
+            if left_plate and right_plate:
+                refined.add(p1)
+                added_any = True
+                continue
+            nearby_plates = sum(1 for d in (-2, -1, 1, 2) if (p1 + d) in snapshot)
+            if nearby_plates >= 2 and p_idx < len(page_lines):
+                lines = page_lines[p_idx]
+                if lines:
+                    short_lines = sum(1 for ln in lines if len(ln.text.strip()) < 36)
+                    if short_lines / max(1, len(lines)) >= 0.55:
+                        refined.add(p1)
+                        added_any = True
+        if not added_any:
+            break
+    return refined
+
+
 def extract_pdf_to_markdown(
     pdf_path: str,
     out_path: str,
@@ -741,6 +846,7 @@ def extract_pdf_to_markdown(
     embed_photo_plates: bool = False,
     media_prefix: str = "media",
     image_max_edge: int = 1600,
+    mark_ambiguous_breaks: bool = False,
 ) -> Dict[str, object]:
     """Extract PDF into clean Markdown using PyMuPDF coordinates, fuzzy header removal, images & captions."""
     if fitz is None:
@@ -814,21 +920,10 @@ def extract_pdf_to_markdown(
             match_printed_contents_to_pages,
             merge_heading_texts,
             parse_printed_contents,
+            validate_pdf_toc,
         )
 
-        # Build TOC lookup: 0-based page -> list of (level, normalized_title, raw_title)
-        toc_by_page: Dict[int, List[Tuple[int, str, str]]] = {}
-        resolved_toc_entries: List[List[Any]] = []
-        toc_used = 0
-        has_existing_pdf_toc = False
-        for level, title, page_num in doc.get_toc(simple=True):
-            p_idx = int(page_num) - 1
-            if p_start <= p_idx < p_end:
-                t_clean = clean_heading_artifacts(str(title))
-                if t_clean:
-                    has_existing_pdf_toc = True
-                    toc_by_page.setdefault(p_idx, []).append((max(1, min(3, int(level))), _normalize_hf_key(t_clean), t_clean))
-
+        # Extract raw coordinate lines first so header clusters, Contents & photo plates agree.
         raw_pages: List[List[_LineBox]] = []
         for idx in range(p_start, p_end):
             page_1 = idx + 1
@@ -837,21 +932,62 @@ def extract_pdf_to_markdown(
             else:
                 raw_pages.append(_extract_page_lines(doc[idx], idx))
 
+        hf_clusters = _find_fuzzy_hf_clusters(raw_pages) if skip_headers_footers else []
+        hf_clusters_for_plates = hf_clusters if hf_clusters else _find_fuzzy_hf_clusters(raw_pages)
+
+        # Always detect printed Contents pages on full-book scans so they are protected from photo-plate tagging.
         contents_page_indices: set[int] = set()
-        if not has_existing_pdf_toc and p_start == 0 and p_end == total_pages:
+        printed_entries: List[Dict[str, Any]] = []
+        if p_start == 0 and p_end == total_pages:
             printed_entries, contents_page_indices = parse_printed_contents(raw_pages)
-            if printed_entries:
-                toc_by_page, resolved_toc_entries = match_printed_contents_to_pages(
+            photo_plate_set = _refine_photo_plate_set(
+                photo_plate_set,
+                page_covs,
+                raw_pages,
+                hf_clusters_for_plates,
+                contents_page_indices,
+            )
+
+        # Build TOC lookup: 0-based page -> list of (level, normalized_title, raw_title)
+        toc_by_page: Dict[int, List[Tuple[int, str, str]]] = {}
+        resolved_toc_entries: List[List[Any]] = []
+        existing_toc_raw: List[List[Any]] = []
+        toc_used = 0
+        has_existing_pdf_toc = False
+        for level, title, page_num in doc.get_toc(simple=True):
+            p_idx = int(page_num) - 1
+            if p_start <= p_idx < p_end:
+                t_clean = clean_heading_artifacts(str(title))
+                if t_clean:
+                    has_existing_pdf_toc = True
+                    existing_toc_raw.append([max(1, min(3, int(level))), t_clean, int(page_num)])
+                    toc_by_page.setdefault(p_idx, []).append((max(1, min(3, int(level))), _normalize_hf_key(t_clean), t_clean))
+
+        if p_start == 0 and p_end == total_pages:
+            use_printed = False
+            if not has_existing_pdf_toc and printed_entries:
+                use_printed = True
+            elif has_existing_pdf_toc and printed_entries and not validate_pdf_toc(
+                existing_toc_raw, raw_pages, contents_page_indices, photo_plate_set
+            ):
+                use_printed = True
+            if use_printed:
+                p_toc_map, p_resolved = match_printed_contents_to_pages(
                     printed_entries,
                     raw_pages,
                     contents_page_indices,
                     photo_plate_set,
                 )
+                if not has_existing_pdf_toc or len(p_resolved) >= 6:
+                    toc_by_page = p_toc_map
+                    resolved_toc_entries = p_resolved
+                    has_existing_pdf_toc = False
+
+        total_toc_count = sum(len(v) for v in toc_by_page.values())
         is_latin_dominant = is_latin_dominant_document(raw_pages)
         headings_merged = 0
         headings_rejected = 0
 
-        hf_clusters = _find_fuzzy_hf_clusters(raw_pages) if skip_headers_footers else []
         headers_removed = 0
         images_extracted = 0
         captions_bound = 0
@@ -983,6 +1119,7 @@ def extract_pdf_to_markdown(
             is_contents_page = p_idx in contents_page_indices
             prev_ln: Optional[_LineBox] = None
             fig_cursor = 0
+            page_block_start = len(blocks)
 
             def _emit_figs_before(y_limit: float) -> None:
                 nonlocal fig_cursor, prev_ln
@@ -1082,8 +1219,8 @@ def extract_pdf_to_markdown(
 
                 # 2) Non-TOC heuristic headings: strict gating + multi-line merge
                 v_gap_here = (ln.y0 - prev_ln.y0) if prev_ln is not None else 999.0
-                # If a trusted printed/PDF TOC already exists for the whole book, suppress noisy heuristic headings
-                allow_heuristic = not (toc_by_page and not has_existing_pdf_toc and len(resolved_toc_entries) >= 8)
+                # If a trusted printed or embedded PDF TOC already exists (>= 6 entries), suppress noisy heuristics.
+                allow_heuristic = total_toc_count < 6
                 is_large_heading = (
                     allow_heuristic
                     and ln.font_size >= heading_font_thresh
@@ -1170,11 +1307,21 @@ def extract_pdf_to_markdown(
                     vertical_gap = ln.y0 - prev_ln.y0
                     large_gap = vertical_gap > (1.38 * median_line_gap)
                     prev_short = prev_ln.x1 < (page_right_x - 0.16 * page_body_width)
-                    prev_ended = _ends_sentence(blocks[-1])
+                    last_line_text = blocks[-1].splitlines()[-1] if blocks[-1] else ""
+                    prev_ended = _ends_sentence(last_line_text)
+                    prev_colon = last_line_text.rstrip().endswith((":", "："))
 
-                    if large_gap or is_indented or is_list or _is_list_marker(blocks[-1]) or (prev_short and prev_ended):
+                    if large_gap or is_indented or is_list or _is_list_marker(last_line_text):
                         blocks.append(txt)
                         block_is_heading.append(False)
+                    elif prev_short and prev_ended:
+                        if mark_ambiguous_breaks:
+                            blocks[-1] = blocks[-1] + "\n" + txt
+                        else:
+                            blocks.append(txt)
+                            block_is_heading.append(False)
+                    elif mark_ambiguous_breaks and ((prev_ended and not is_indented) or (prev_short and not prev_ended) or prev_colon):
+                        blocks[-1] = blocks[-1] + "\n" + txt
                     else:
                         blocks[-1] = _join_wrapped_lines(blocks[-1], txt)
                 else:
@@ -1184,14 +1331,12 @@ def extract_pdf_to_markdown(
                 prev_ln = ln
                 idx_in_page += 1
 
-            # Emit anchored printed-TOC headings that didn't match an OCR line on the target page
+            # Emit anchored TOC headings that didn't match an OCR line on the target page
             if toc_entries and not has_existing_pdf_toc:
                 missing_anchors = [toc_entries[i] for i in range(len(toc_entries)) if i not in used_toc_keys_on_page]
                 if missing_anchors and not matched_toc_any_on_page:
-                    # Insert right before this page's first block? Simple & clean: already handled in order on clean books;
-                    # prepend before the first text block added for this page isn't tracked separately, so place safely.
                     lvl, _nt, raw_t = missing_anchors[0]
-                    insert_pos = max(0, len(blocks) - len(kept))
+                    insert_pos = min(page_block_start, len(blocks))
                     blocks.insert(insert_pos, f"{'#' * lvl} {raw_t}")
                     block_is_heading.insert(insert_pos, True)
                     toc_used += 1
@@ -1238,6 +1383,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--media-dir", dest="media_dir", default=None, help="Extract embedded images to this folder")
     parser.add_argument("--media-prefix", dest="media_prefix", default="media", help="Markdown relative media prefix")
     parser.add_argument("--embed-photo-plates", action="store_true", help="Embed full-page photo plates as HD images")
+    parser.add_argument("--mark-ambiguous-breaks", action="store_true", help="Keep uncertain line breaks as single newlines for CoreML reflow")
     parser.add_argument("--write-pdf-toc", dest="write_pdf_toc", default=None, help="Optionally write cleaned TOC bookmarks into target PDF")
     args = parser.parse_args(argv)
 
@@ -1258,6 +1404,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             media_dir=args.media_dir,
             embed_photo_plates=args.embed_photo_plates,
             media_prefix=args.media_prefix,
+            mark_ambiguous_breaks=args.mark_ambiguous_breaks,
         )
         if args.write_pdf_toc and fitz is not None:
             toc_list = res.get("toc_entries") or []

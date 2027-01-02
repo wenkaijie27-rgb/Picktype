@@ -348,6 +348,10 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         }
 
         registerAllGlobalHotKeys()
+        settings.onAutoReflowSettingChanged = { [weak self] enabled in
+            self?.syncAutoReflowMonitor(enabled: enabled)
+        }
+        syncAutoReflowMonitor(enabled: settings.autoReflowPDFCopy)
 
         statusBar.update(for: coordinator.status)
         Task { [weak self] in
@@ -451,6 +455,7 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         settings.flushPendingWrites()
+        clipboardReflowService.autoReflowMonitor.stop()
         localMCPServer.stop()
         hotKeyManager.unregister()
         subtitleManager.cancel()
@@ -875,6 +880,29 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
 
     func startColorPicker() {
         colorPickerService.startPicking(settings: settings)
+    }
+
+    private func syncAutoReflowMonitor(enabled: Bool) {
+        if enabled {
+            clipboardReflowService.autoReflowMonitor.start(
+                playSound: { [weak self] in self?.settings.playSound ?? true },
+                onReflowed: { [weak self] outcome in
+                    guard let self, case .reflowed(let merged, let hyphens, let usedML) = outcome else { return }
+                    let lang = self.settings.appLanguage
+                    let tag = usedML ? "CoreML" : L10n.t("规则", "rules", lang)
+                    let detail = hyphens > 0
+                        ? L10n.t("接回 \(hyphens) 处连字符 · 可在弹窗还原", "Rejoined \(hyphens) hyphens · Restore in popover", lang)
+                        : L10n.t("可在弹窗还原原文", "Restore original in popover", lang)
+                    self.hudController?.show(HUDNotice(
+                        title: L10n.t("\(tag) 已合段 \(merged) 处", "\(tag) merged \(merged) breaks", lang),
+                        detail: detail,
+                        tone: .success
+                    ))
+                }
+            )
+        } else {
+            clipboardReflowService.autoReflowMonitor.stop()
+        }
     }
 
     func triggerClipboardReflow() {

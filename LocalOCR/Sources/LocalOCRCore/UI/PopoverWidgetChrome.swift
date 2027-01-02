@@ -1053,71 +1053,128 @@ public struct ClipboardReflowPopoverWidget: View {
     public let span: PopoverWidgetSpan
     public let hotKeyLabel: String
     public let service: ClipboardPDFReflowService
+    public let autoReflowEnabled: Bool
+    public let canRestoreOriginal: Bool
     public let parallaxStore: ParallaxHoverStore
     public let isEditMode: Bool
     public let lang: AppLanguage
+    public let onToggleAutoReflow: (() -> Void)?
+    public let onRestoreOriginal: (() -> Void)?
     public let onReflow: () -> Void
 
     public init(
         span: PopoverWidgetSpan,
         hotKeyLabel: String,
         service: ClipboardPDFReflowService,
+        autoReflowEnabled: Bool = false,
+        canRestoreOriginal: Bool = false,
         parallaxStore: ParallaxHoverStore,
         isEditMode: Bool,
         lang: AppLanguage,
+        onToggleAutoReflow: (() -> Void)? = nil,
+        onRestoreOriginal: (() -> Void)? = nil,
         onReflow: @escaping () -> Void
     ) {
         self.span = span
         self.hotKeyLabel = hotKeyLabel
         self.service = service
+        self.autoReflowEnabled = autoReflowEnabled
+        self.canRestoreOriginal = canRestoreOriginal
         self.parallaxStore = parallaxStore
         self.isEditMode = isEditMode
         self.lang = lang
+        self.onToggleAutoReflow = onToggleAutoReflow
+        self.onRestoreOriginal = onRestoreOriginal
         self.onReflow = onReflow
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.t(zh, en, lang) }
 
     public var body: some View {
+        let modelLoaded = LineBreakCoreMLClassifier.shared.isLoaded
         let subtitle: String = service.lastMergedCount > 0
             ? t("上次合并 \(service.lastMergedCount) 处", "Last merged \(service.lastMergedCount)")
-            : t("合并断行与连字符", "Merge breaks & hyphens")
+            : (modelLoaded ? t("本地模型就绪 · 合并断行", "Reflow model ready") : t("合并断行与连字符", "Merge breaks & hyphens"))
 
         if span.cols >= 2 && span.rows >= 2 {
-            AppleTVParallaxButton(
-                id: "tile-reflow-expanded",
-                store: parallaxStore,
-                cornerRadius: 14,
-                accentGlow: .accentColor,
-                isEnabled: !isEditMode,
-                action: onReflow
-            ) { parallax, _ in
-                HStack(spacing: DS.Space.s) {
-                    Image(systemName: "text.alignleft")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .offset(x: parallax.width * 0.75, y: parallax.height * 0.75)
-                    VStack(alignment: .leading, spacing: DS.Space.xs) {
-                        Text(t("剪贴板去断行", "Reflow Clipboard"))
-                            .font(.callout.weight(.semibold))
-                            .lineLimit(1)
-                        Text(subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                AppleTVParallaxButton(
+                    id: "tile-reflow-expanded",
+                    store: parallaxStore,
+                    cornerRadius: DS.Radius.medium,
+                    accentGlow: .accentColor,
+                    isEnabled: !isEditMode,
+                    action: onReflow
+                ) { parallax, _ in
+                    HStack(spacing: DS.Space.s) {
+                        Image(systemName: "text.alignleft")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .offset(x: parallax.width * 0.75, y: parallax.height * 0.75)
+                        VStack(alignment: .leading, spacing: DS.Space.xs) {
+                            Text(t("剪贴板去断行", "Reflow Clipboard"))
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: DS.Space.xs)
+                        Text(hotKeyLabel)
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .padding(.horizontal, DS.Space.xs)
+                            .padding(.vertical, DS.Space.xs)
+                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous))
                     }
-                    Spacer(minLength: DS.Space.xs)
-                    Text(hotKeyLabel)
-                        .font(.caption2.monospaced().weight(.semibold))
-                        .padding(.horizontal, DS.Space.xs)
-                        .padding(.vertical, DS.Space.xs)
-                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: DS.Radius.small, style: .continuous))
+                    .padding(.horizontal, DS.Space.s)
+                    .padding(.vertical, DS.Space.xs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, DS.Space.m)
-                .padding(.vertical, DS.Space.s)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .tileCardSurface()
+
+                if onToggleAutoReflow != nil || (canRestoreOriginal && onRestoreOriginal != nil) {
+                    HStack(spacing: DS.Space.xs) {
+                        if let onToggleAutoReflow {
+                            Button(action: onToggleAutoReflow) {
+                                HStack(spacing: DS.Space.xs) {
+                                    Image(systemName: autoReflowEnabled ? "checkmark.circle.fill" : "circle")
+                                        .font(.caption2)
+                                    Text(t("PDF 自动", "Auto PDF"))
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, DS.Space.s)
+                                .padding(.vertical, DS.Space.xs)
+                                .foregroundStyle(autoReflowEnabled ? Color.accentColor : .secondary)
+                                .background(
+                                    (autoReflowEnabled ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isEditMode)
+                        }
+                        Spacer(minLength: DS.Space.xs)
+                        if canRestoreOriginal, let onRestoreOriginal {
+                            Button(action: onRestoreOriginal) {
+                                Text(t("还原原文", "Restore"))
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, DS.Space.s)
+                                    .padding(.vertical, DS.Space.xs)
+                                    .foregroundStyle(.orange)
+                                    .background(Color.orange.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isEditMode)
+                        }
+                    }
+                    .padding(.horizontal, DS.Space.s)
+                }
             }
+            .padding(.vertical, DS.Space.xs)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .tileCardSurface()
             .help("\(t("剪贴板去断行", "Reflow Clipboard")) (\(hotKeyLabel))")
         } else if span.cols == 1 {
             AppleTVParallaxButton(

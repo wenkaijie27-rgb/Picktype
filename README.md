@@ -18,7 +18,7 @@
 
 ---
 
-## 下载与版本对比（`v2.9.0`）
+## 下载与版本对比（`v2.9.1`）
 
 前往 [**Releases 页面**](https://github.com/wenkaijie27-rgb/Picktype/releases/latest) 获取最新安装包及 `.sha256` 校验文件：
 
@@ -26,7 +26,7 @@
 | :--- | :---: | :---: |
 | **处理器架构** | Apple Silicon (`arm64`) | Intel (`x86_64`) |
 | **最低系统版本** | macOS 26+ | macOS 26+ |
-| **安装包** | `Picktype-AppleSilicon-v2.9.0-arm64.dmg/.zip` | `Picktype-Lite-v2.9.0-Intel-macOS26.dmg/.zip` |
+| **安装包** | `Picktype-AppleSilicon-v2.9.1-arm64.dmg/.zip` | `Picktype-Lite-v2.9.1-Intel-macOS26.dmg/.zip` |
 | **T=0 冻屏截屏识别 & 即时翻译** | ✅ Apple Vision + MLX 精识别 + Google / Microsoft / Apple 离线 / BYOK | ✅ Apple Vision + Google / Microsoft / Apple 离线 / BYOK |
 | **滚动长截屏 & 屏幕取色** | ✅ 多尺度防重影拼接、回滚续接、裁切导出、像素放大镜 | ✅ 100% 对等 |
 | **会议录制（`⌥⇧R`）** | ✅ ScreenCaptureKit 系统音 + 麦克风（无插件注入）+ 纪要导出 | ✅ 纯录制工作台 100% 对等 |
@@ -100,6 +100,19 @@ flowchart LR
         Engine --> OutB["主题自适应 EPUB 3 · 书签 PDF\n定制 Word · 多轨音视频"]
     end
 ```
+
+---
+
+## `v2.9.1` 修复与增强：精准分段偏移 EPUB/PDF 目录、CoreML 文档转换接入与预览复制自动合段
+
+- **精准 EPUB / PDF 目录锚定与引号修复（Full & Lite 对齐）**
+  - 修复 [pdf_converter.py](pdf_converter.py) / [PDFDocumentInspector.swift](LocalOCR/Sources/LocalOCRCore/Tools/PDFDocumentInspector.swift) 中已有嵌入式目录时 `allow_heuristic` 反转导致对话/表格误判为章节的 bug；新增 `validate_pdf_toc` 自动识别偏移过期的旧目录并改用印刷目录重新锚定。
+  - [toc_engine.py](toc_engine.py) 新增页眉剥离、单调非递减分段偏移锚定（兼容中段图版插页跳变）、多行标题合并后再平衡引号（修复 `5. “The Guy from Corporate America”` 与 `Laying Claim to “Share of Mind”`），并收紧 [searchable_pdf_builder.py](searchable_pdf_builder.py) 全宽正文行字号吸附及标题准入规则；两遍桥接完整识别 *Odyssey* 中段 16 页插图插页。
+- **自研 `24 KB` CoreML 断行模型接入文档转换 & 预览复制自动合段（Full & Lite 共享）**
+  - 新增 `ClipboardPDFReflowService.reflowDocumentMarkdown` 与 `pdf_converter.py --mark-ambiguous-breaks`，在 PDF 与 TXT 文档转换中真正调用 `LineBreakReflowClassifier.mlmodelc` 重组段落并接回断行连字符，结果写入质检报告与流水线遥测摘要。
+  - 新增 `PDFCopyAutoReflowMonitor`（默认开启，仅在前台是预览/PDF 阅读器且非密码/非临时剪贴板时触发），设置页与 `2×2` 弹窗小组件提供开关及「还原原文」按钮，并接入备份与撤销/重做。
+- **文档转换流水线透明化**
+  - [PipelineBlueprintFactory.swift](LocalOCR/Sources/LocalOCRCore/Pipeline/PipelineBlueprintFactory.swift) 全面替换模糊文案，直接展示具体引擎（`PyMuPDF`/`PDFKit`、`自研 CoreML · 词典`、`印刷目录 · PDF 书签`、`Pandoc · EPUB 3` 与当前翻译引擎），并在 [InteractivePipelineView.swift](LocalOCR/Sources/LocalOCRCore/UI/InteractivePipelineView.swift) 节点卡片与悬停面板直出「本次结果」。
 
 ---
 

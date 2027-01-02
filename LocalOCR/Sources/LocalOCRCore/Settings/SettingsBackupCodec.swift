@@ -21,6 +21,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
     /// nil (a backup without it) keeps the current one, like `showRecordingDot`.
     public var meetingRecordingHotKey: HotKeyBinding?
     public var clipboardReflowHotKey: HotKeyBinding?
+    public var autoReflowPDFCopy: Bool?
     public var showRecordingDot: Bool?
     public var playSound: Bool
 
@@ -305,6 +306,7 @@ extension AppSettings {
             scrollCaptureHotKey: scrollCaptureHotKey,
             meetingRecordingHotKey: meetingRecordingHotKey,
             clipboardReflowHotKey: clipboardReflowHotKey,
+            autoReflowPDFCopy: autoReflowPDFCopy,
             showRecordingDot: showRecordingDot,
             playSound: playSound,
             popoverWidgets: popoverWidgets,
@@ -441,6 +443,7 @@ extension AppSettings {
             scrollCaptureHotKey: .defaultScrollCapture,
             meetingRecordingHotKey: .defaultMeetingRecording,
             clipboardReflowHotKey: .defaultClipboardReflow,
+            autoReflowPDFCopy: true,
             showRecordingDot: true,
             playSound: true,
             popoverWidgets: PopoverLayoutPreset.fullStudio.widgets,
@@ -567,6 +570,7 @@ extension AppSettings {
             next.scrollCaptureHotKey = def.scrollCaptureHotKey
             next.meetingRecordingHotKey = def.meetingRecordingHotKey
             next.clipboardReflowHotKey = def.clipboardReflowHotKey
+            next.autoReflowPDFCopy = def.autoReflowPDFCopy
             next.showRecordingDot = def.showRecordingDot
             next.playSound = def.playSound
             next.colorCopyFormat = def.colorCopyFormat
@@ -742,6 +746,7 @@ extension AppSettings {
             scrollCaptureHotKey = s.scrollCaptureHotKey
             if let hotKey = s.meetingRecordingHotKey { meetingRecordingHotKey = hotKey }
             if let hotKey = s.clipboardReflowHotKey { clipboardReflowHotKey = hotKey }
+            if let autoReflow = s.autoReflowPDFCopy { autoReflowPDFCopy = autoReflow }
             if let showDot = s.showRecordingDot { showRecordingDot = showDot }
             playSound = s.playSound
 

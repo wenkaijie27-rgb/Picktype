@@ -228,6 +228,42 @@ class PDFConverterTests(unittest.TestCase):
             self.assertGreater(after["health_score"], before["health_score"])
             self.assertGreaterEqual(after["health_score"], 95)
 
+    def test_existing_pdf_toc_suppresses_noisy_heuristics_and_photo_plate_gap_bridging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "embedded_toc.pdf"
+            out_md = Path(td) / "out.md"
+            doc = pymupdf.open()
+            for i in range(6):
+                pg = doc.new_page(width=420, height=660)
+                if i == 0:
+                    pg.insert_text((50, 120), "Prologue", fontsize=18)
+                    pg.insert_text((50, 160), "Opening body paragraph text right here.", fontsize=10)
+                else:
+                    pg.insert_text((50, 120), f"Chapter {i}", fontsize=18)
+                    pg.insert_text((50, 160), "Big False Noise Line", fontsize=16)
+            doc.set_toc([
+                [1, "Prologue", 1],
+                [1, "Chapter 1", 2],
+                [1, "Chapter 2", 3],
+                [1, "Chapter 3", 4],
+                [1, "Chapter 4", 5],
+                [1, "Chapter 5", 6],
+            ])
+            doc.save(str(pdf))
+            doc.close()
+
+            res = pdf_converter.extract_pdf_to_markdown(str(pdf), str(out_md), skip_headers_footers=True)
+            md = out_md.read_text(encoding="utf-8")
+            self.assertNotIn("# Big False Noise Line", md)
+            self.assertNotIn("## Big False Noise Line", md)
+            self.assertEqual(res["toc_headings_used"], 6)
+
+            # Photo plate gap bridging: cover page between plates gets bridged when cov>=0.80 & no HF header
+            covs = [0.1, 0.99, 0.99, 0.99, 0.1]
+            fake_lines = [[], [], [], [], []]
+            refined = pdf_converter._refine_photo_plate_set({2, 4}, covs, fake_lines, [], set())
+            self.assertEqual(refined, {2, 3, 4})
+
 
 if __name__ == "__main__":
     unittest.main()

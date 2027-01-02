@@ -614,7 +614,8 @@ public enum PDFDocumentInspector {
 
             let pageAnchors = tocByPage[pageIdx] ?? []
             var usedAnchorIndices = Set<Int>()
-            let suppressHeuristic = (!hasNativeOutline && tocByPage.count >= 8)
+            let totalTOCEntries = tocByPage.values.reduce(0) { $0 + $1.count }
+            let suppressHeuristic = (totalTOCEntries >= 6)
 
             var prevLine: SwiftPDFLine?
             var idxInPage = 0
@@ -852,6 +853,106 @@ public enum PDFDocumentInspector {
         return "\(a) \(b)"
     }
 
+    private static func balanceTitleQuotes(_ title: String, isNumbered: Bool = false) -> String {
+        let t = title.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return t }
+        var prefix = ""
+        var core = t
+        if let m = t.range(of: #"^\d{1,3}\.\s+"#, options: .regularExpression) {
+            prefix = String(t[m])
+            core = String(t[m.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        let openCnt = core.filter { $0 == "\u{201C}" }.count
+        let closeCnt = core.filter { $0 == "\u{201D}" }.count
+        let straightCnt = core.filter { $0 == "\"" }.count
+        let hasPrefix = isNumbered || !prefix.isEmpty
+        if straightCnt == 1 && openCnt == 0 && closeCnt == 0 {
+            if core.hasSuffix("\"") && !core.hasPrefix("\"") {
+                core = hasPrefix ? ("\u{201C}" + core.dropLast().trimmingCharacters(in: .whitespaces) + "\u{201D}") : String(core.dropLast()).trimmingCharacters(in: .whitespaces)
+            } else if core.hasPrefix("\"") && !core.hasSuffix("\"") {
+                core = String(core.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+        } else if openCnt == 0 && closeCnt == 1 && straightCnt == 0 && core.hasSuffix("\u{201D}") {
+            core = hasPrefix ? ("\u{201C}" + core) : String(core.dropLast()).trimmingCharacters(in: .whitespaces)
+        } else if openCnt == 1 && closeCnt == 0 && straightCnt == 0 && core.hasPrefix("\u{201C}") {
+            core = String(core.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        return (prefix + core).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static let dialogueVerbRegex = try! NSRegularExpression(
+        pattern: #"\b(?:asked|said|snapped|replied|explained|told|whispered|shouted|continued|added)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let internalSentenceSplitRegex = try! NSRegularExpression(
+        pattern: #"[.!?]["”’'\)]?\s+[A-Za-z"“‘]"#
+    )
+    private static let abbrevEndRegex = try! NSRegularExpression(
+        pattern: #"(?:\b(?:Mr|Mrs|Ms|Dr|St|Jr|Sr|vs|No|Ch|Pt|Vol|Inc|Co|Ltd)|\bU\.S|\bU\.K|\b[A-Z])\.$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func hasInternalSentenceBoundary(_ text: String) -> Bool {
+        let body = text.replacingOccurrences(of: #"^\d{1,3}\.\s+"#, with: "", options: .regularExpression)
+        let ns = body as NSString
+        let matches = internalSentenceSplitRegex.matches(in: body, range: NSRange(location: 0, length: ns.length))
+        for m in matches {
+            let prefixLen = min(ns.length, m.range.location + 1)
+            let prefix = ns.substring(to: prefixLen)
+            if abbrevEndRegex.firstMatch(in: prefix, range: NSRange(location: 0, length: (prefix as NSString).length)) != nil {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func isTableDumpRow(_ text: String) -> Bool {
+        let trimChars = CharacterSet.punctuationCharacters.union(.whitespaces).union(CharacterSet(charactersIn: "/"))
+        let words = text.split(whereSeparator: { $0.isWhitespace })
+            .map { $0.trimmingCharacters(in: trimChars) }
+            .filter { !$0.isEmpty && $0.contains(where: { $0.isLetter }) }
+        guard words.count >= 10 else { return false }
+        let titleCase = words.filter { $0.count >= 2 && ($0.first?.isASCII == true) && ($0.first?.isUppercase == true) }.count
+        let shortCols = words.filter { $0.count <= 12 }.count
+        if titleCase >= 6 && Double(shortCols) / Double(words.count) >= 0.75 {
+            let stops: Set<String> = ["the", "of", "and", "in", "to", "a", "for", "on", "with", "at", "by", "from", "as", "vs"]
+            let stopCount = words.filter { stops.contains($0.lowercased()) }.count
+            return stopCount <= 1
+        }
+        return false
+    }
+
+    private static func isAllCapsRunningHeader(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty, t.count <= 70 else { return false }
+        let letters = t.filter { $0.isASCII && $0.isLetter }
+        guard letters.count >= 3 else { return false }
+        let upper = letters.filter(\.isUppercase).count
+        return Double(upper) / Double(letters.count) >= 0.85
+    }
+
+    private static func stripRunningHeadersForTOC(_ pages: [[SwiftPDFLine]]) -> [[SwiftPDFLine]] {
+        let allSizes = pages.flatMap { $0.map(\.fontSize) }.filter { $0 > 0 }.sorted()
+        let medFS: CGFloat = allSizes.isEmpty ? 11.0 : allSizes[allSizes.count / 2]
+        let hfClusters = findFuzzyHFClusters(pages: pages)
+        return pages.map { lines in
+            lines.filter { ln in
+                let t = ln.text.trimmingCharacters(in: .whitespaces)
+                if ln.midYFromTopFrac <= 0.11 || ln.midYFromTopFrac >= 0.89 {
+                    if isPageNumberLike(t) { return false }
+                    if !hfClusters.isEmpty && matchesHFCluster(t, clusters: hfClusters) && (ln.fontSize <= 0 || ln.fontSize <= medFS * 1.25) {
+                        return false
+                    }
+                    if ln.midYFromTopFrac <= 0.11 && isAllCapsRunningHeader(t) && (ln.fontSize <= 0 || ln.fontSize <= medFS * 1.18) {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+    }
+
     public static func isValidHeadingCandidate(
         _ text: String,
         fontSize: CGFloat = 0,
@@ -866,6 +967,7 @@ public enum PDFDocumentInspector {
         guard !t.isEmpty, t.count <= 90 else { return false }
         guard t.range(of: #"[A-Za-z0-9\p{Han}]"#, options: .regularExpression) != nil else { return false }
         if t.range(of: #"^(?:1[5-9]|20)\d{2}$"#, options: .regularExpression) != nil { return false }
+        if t.hasSuffix("-") || t.hasSuffix("\u{2013}") { return false }
         let badEnds = CharacterSet(charactersIn: ".。,，;；?？!！")
         if let last = t.unicodeScalars.last, badEnds.contains(last) { return false }
         if t.hasSuffix(":") || t.hasSuffix("：") {
@@ -877,6 +979,23 @@ public enum PDFDocumentInspector {
             let secondIsUpper = t.count >= 2 && t[t.index(after: t.startIndex)].isASCII && t[t.index(after: t.startIndex)].isUppercase
             if !secondIsUpper { return false }
         }
+        if hasInternalSentenceBoundary(t) { return false }
+        if (t.contains("\"") || t.contains("\u{201C}") || t.contains("\u{201D}")) &&
+            dialogueVerbRegex.firstMatch(in: t, range: NSRange(location: 0, length: (t as NSString).length)) != nil {
+            return false
+        }
+        let latinWords = t.split(whereSeparator: { $0.isWhitespace }).filter { w in w.contains { $0.isASCII && $0.isLetter } }
+        if latinWords.count >= 9 {
+            let stripOpen = CharacterSet(charactersIn: "\"\u{201C}\u{2018}([")
+            let lowerAfter = latinWords.dropFirst().filter { w in
+                let trimmed = String(w).trimmingCharacters(in: stripOpen)
+                return trimmed.first.map { $0.isASCII && $0.isLowercase } ?? false
+            }.count
+            if Double(lowerAfter) / Double(max(1, latinWords.count - 1)) >= 0.55 {
+                return false
+            }
+        }
+        if isTableDumpRow(t) { return false }
         if isLatinDominant && isPureCJKFragment(t) { return false }
         let hasExplicitPrefix = isStandaloneChapterNumber(t) != nil ||
             t.range(of: #"^\d{1,3}\.\s+[A-Z\p{Han}]"#, options: .regularExpression) != nil
@@ -998,9 +1117,10 @@ public enum PDFDocumentInspector {
                         textTitle = String(textTitle[..<m.lowerBound]).trimmingCharacters(in: .whitespaces)
                     }
                 }
-                let cleaned = cleanHeadingArtifacts(textTitle)
+                let cleanedRaw = cleanHeadingArtifacts(textTitle)
+                let isNumbered = cleanedRaw.range(of: #"^\d{1,3}\.\s+"#, options: .regularExpression) != nil
+                let cleaned = balanceTitleQuotes(cleanedRaw, isNumbered: isNumbered)
                 guard cleaned.count >= 3, cleaned.count <= 90 else { continue }
-                let isNumbered = cleaned.range(of: #"^\d{1,3}\.\s+"#, options: .regularExpression) != nil
                 let bodyOnly = cleaned.replacingOccurrences(of: #"^\d{1,3}\.\s+"#, with: "", options: .regularExpression)
                 let bodyNorm = normalizeHFKey(bodyOnly).lowercased()
                 guard !bodyNorm.isEmpty else { continue }
@@ -1009,16 +1129,18 @@ public enum PDFDocumentInspector {
         }
         guard entries.count >= 3 else { return ([:], []) }
 
+        let cleanedPages = stripRunningHeadersForTOC(rawPages)
         let firstBody = (contentsPages.max() ?? 0) + 1
-        var offsets: [Int] = []
-        for e in entries {
+        var rawAnchors: [(entryIdx: Int, printedPage: Int, pdfPage: Int, offset: Int)] = []
+        for (eIdx, e) in entries.enumerated() {
             guard let pp = e.printedPage, e.bodyNorm.count >= 5 else { continue }
             var bestP: Int?
             var bestSc = 0.0
-            for p in firstBody..<rawPages.count where !contentsPages.contains(p) && !photoPlatePages.contains(p + 1) {
-                for ln in rawPages[p].prefix(8) where ln.midYFromTopFrac <= 0.55 || ln.fontSize >= 14.0 {
+            for p in firstBody..<cleanedPages.count where !contentsPages.contains(p) && !photoPlatePages.contains(p + 1) {
+                for ln in cleanedPages[p].prefix(8) where ln.midYFromTopFrac <= 0.55 || ln.fontSize >= 14.0 {
                     let kn = normalizeHFKey(ln.text).lowercased()
-                    let sc = normalizedSimilarity(e.bodyNorm, kn)
+                    var sc = normalizedSimilarity(e.bodyNorm, kn)
+                    if sc >= 0.78 && ln.fontSize >= 14.0 { sc += 0.06 }
                     if sc > bestSc {
                         bestSc = sc
                         bestP = p
@@ -1026,23 +1148,73 @@ public enum PDFDocumentInspector {
                 }
             }
             if let bp = bestP, bestSc >= 0.80 {
-                offsets.append((bp + 1) - pp)
+                rawAnchors.append((eIdx, pp, bp, (bp + 1) - pp))
             }
         }
-        offsets.sort()
-        let pageOffset: Int? = offsets.isEmpty ? nil : offsets[offsets.count / 2]
+        // Keep longest monotonically non-decreasing offset anchor chain
+        let sortedA = rawAnchors.sorted { $0.entryIdx < $1.entryIdx }
+        var anchors: [(entryIdx: Int, printedPage: Int, pdfPage: Int, offset: Int)] = []
+        if !sortedA.isEmpty {
+            var dp = Array(repeating: 1, count: sortedA.count)
+            var prev = Array(repeating: -1, count: sortedA.count)
+            for i in 0..<sortedA.count {
+                for j in 0..<i where sortedA[j].pdfPage < sortedA[i].pdfPage && sortedA[j].offset <= sortedA[i].offset && (sortedA[i].offset - sortedA[j].offset) <= 80 {
+                    if dp[j] + 1 > dp[i] {
+                        dp[i] = dp[j] + 1
+                        prev[i] = j
+                    }
+                }
+            }
+            var cur = dp.enumerated().max(by: { $0.element < $1.element })?.offset ?? 0
+            while cur >= 0 {
+                anchors.append(sortedA[cur])
+                cur = prev[cur]
+            }
+            anchors.reverse()
+        }
+        let anchorByEntry = Dictionary(uniqueKeysWithValues: anchors.map { ($0.entryIdx, $0) })
 
         var tocByPage: [Int: [(level: Int, title: String)]] = [:]
         var lastAssigned = firstBody - 1
-        for e in entries {
-            if let pp = e.printedPage, let off = pageOffset {
-                let expected = max(firstBody, min(rawPages.count - 1, pp + off - 1))
+        for (eIdx, e) in entries.enumerated() {
+            if let a = anchorByEntry[eIdx], a.pdfPage > lastAssigned {
+                if !contentsPages.contains(a.pdfPage) && !photoPlatePages.contains(a.pdfPage + 1) {
+                    tocByPage[a.pdfPage, default: []].append((e.level, e.title))
+                    lastAssigned = max(lastAssigned, a.pdfPage)
+                }
+                continue
+            }
+            if let pp = e.printedPage, !anchors.isEmpty {
+                let prevA = anchors.last { $0.printedPage <= pp }
+                let nextA = anchors.first { $0.printedPage >= pp }
+                let expected: Int
+                if let pA = prevA, let nA = nextA, pA.offset != nA.offset {
+                    let candP = max(firstBody, min(cleanedPages.count - 1, pp + pA.offset - 1))
+                    let candN = max(firstBody, min(cleanedPages.count - 1, pp + nA.offset - 1))
+                    var bestLocal = abs(pp - pA.printedPage) <= abs(nA.printedPage - pp) ? candP : candN
+                    var bestLSc = -1.0
+                    for baseIdx in [candP, candN] {
+                        for p in max(firstBody, baseIdx - 2)...min(cleanedPages.count - 1, baseIdx + 2) where !contentsPages.contains(p) && !photoPlatePages.contains(p + 1) {
+                            for ln in cleanedPages[p].prefix(8) {
+                                let sc = normalizedSimilarity(e.bodyNorm, normalizeHFKey(ln.text).lowercased())
+                                if sc > bestLSc { bestLSc = sc; bestLocal = p }
+                            }
+                        }
+                    }
+                    expected = bestLocal
+                } else if let pA = prevA {
+                    expected = max(firstBody, min(cleanedPages.count - 1, pp + pA.offset - 1))
+                } else if let nA = nextA {
+                    expected = max(firstBody, min(cleanedPages.count - 1, pp + nA.offset - 1))
+                } else {
+                    continue
+                }
                 let lo = max(lastAssigned, expected - 6)
-                let hi = min(rawPages.count - 1, expected + 6)
+                let hi = min(cleanedPages.count - 1, expected + 6)
                 var bestP: Int?
                 var bestSc = 0.0
                 for p in lo...hi where !contentsPages.contains(p) && !photoPlatePages.contains(p + 1) {
-                    let top = Array(rawPages[p].prefix(8))
+                    let top = Array(cleanedPages[p].prefix(8))
                     for i in top.indices {
                         let cand1 = normalizeHFKey(top[i].text).lowercased()
                         var sc = normalizedSimilarity(e.bodyNorm, cand1)

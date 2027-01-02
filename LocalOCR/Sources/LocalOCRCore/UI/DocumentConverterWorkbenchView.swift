@@ -1772,6 +1772,20 @@ public struct DocumentConverterWorkbenchView: View {
                     if report.ocrWordsRepaired > 0 {
                         reportRow(t("离线修复词数", "OCR words fixed"), "\(report.ocrWordsRepaired)")
                     }
+                    if report.usedCoreMLReflow || report.coremlBoundariesEvaluated > 0 || report.coremlReflowMergedBreaks > 0 {
+                        reportRow(
+                            t("自研 CoreML 断行判定", "CoreML boundary checks"),
+                            report.usedCoreMLReflow
+                                ? t("\(report.coremlBoundariesEvaluated) 处（已启用）", "\(report.coremlBoundariesEvaluated) (active)")
+                                : "\(report.coremlBoundariesEvaluated)"
+                        )
+                        if report.coremlReflowMergedBreaks > 0 {
+                            reportRow(t("CoreML 合并断行", "CoreML breaks merged"), "\(report.coremlReflowMergedBreaks)")
+                        }
+                        if report.coremlReflowHyphens > 0 {
+                            reportRow(t("词典接回连字符", "Hyphens rejoined"), "\(report.coremlReflowHyphens)")
+                        }
+                    }
                     if report.blankLinesCollapsed > 0 {
                         reportRow(t("折叠多余空行", "Blanks collapsed"), "\(report.blankLinesCollapsed)")
                     }

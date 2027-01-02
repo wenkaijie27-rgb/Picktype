@@ -205,6 +205,71 @@ class TOCEngineTests(unittest.TestCase):
             self.assertEqual(chk2.get_toc(simple=True), orig_toc)
             chk2.close()
 
+    def test_v291_heading_gates_quote_balance_and_validate_toc(self) -> None:
+        from toc_engine import (
+            _balance_title_quotes,
+            is_valid_heading_candidate,
+            match_printed_contents_to_pages,
+            validate_pdf_toc,
+        )
+
+        # Quote balancing
+        self.assertEqual(
+            _balance_title_quotes('5. The Guy from Corporate America"', is_numbered=True),
+            '5. \u201cThe Guy from Corporate America\u201d',
+        )
+        self.assertEqual(
+            _balance_title_quotes('Laying Claim to \u201cShare of Mind', is_numbered=False),
+            'Laying Claim to \u201cShare of Mind\u201d',
+        )
+
+        # Strengthened heading gates
+        for bad in [
+            "I'll find some-",
+            '\u201cWhat if this doesn\u2019t work out?\u201d I asked. \u201cWhat are my chances',
+            'Steve made every decision, from whether the computer should',
+            'None of Steve\u2019s behavior alarmed me, maybe because I so',
+            'Organization Hierarchy Network Output Market Share Market Creation Focus Institution Individual',
+        ]:
+            self.assertFalse(is_valid_heading_candidate(bad, font_size=13.0, median_font_size=9.5), f"Should reject: {bad}")
+
+        for good in [
+            '1. Boot Camp',
+            '5. \u201cThe Guy from Corporate America\u201d',
+            'The Awesome Mac',
+            'Epilogue: A Twenty-first Century Renaissance',
+        ]:
+            self.assertTrue(is_valid_heading_candidate(good, font_size=18.0, median_font_size=9.5), f"Should accept: {good}")
+
+        # Piecewise offset across mid-book photo insert (+10 -> +20) & running header stripping
+        def mk_line(text: str, y0: float, fs: float = 10.0) -> dict:
+            return {"text": text, "x0": 50.0, "y0": y0, "y1": y0 + fs, "font_size": fs, "page_height": 660.0, "page_width": 420.0}
+
+        pages = [[mk_line("ODYSSEY", 30, 9.5), mk_line("Regular body text line.", 120, 9.5)] for _ in range(80)]
+        # Contents on p.2 (idx 1)
+        pages[1] = [mk_line("Contents", 80, 16.0)]
+        # Chapter 1 printed p.1 -> PDF p.11 (idx 10, offset +10)
+        pages[10] = [mk_line("BOOT CAMP", 30, 9.5), mk_line("1", 100, 18.0), mk_line("Boot Camp", 125, 18.0)]
+        # Distractor running header `BOOT CAMP` on PDF p.25 (idx 24) must be ignored!
+        pages[24] = [mk_line("BOOT CAMP", 30, 9.5), mk_line("Middle paragraph of chapter one.", 120, 9.5)]
+        # Chapter 2 printed p.20 -> PDF p.30 (idx 29, offset +10)
+        pages[29] = [mk_line("THE COLA WARS", 30, 9.5), mk_line("2", 100, 18.0), mk_line("The Cola Wars", 125, 18.0)]
+        # Mid-book insert shifts offset to +20 after printed p.40
+        pages[59] = [mk_line("3", 100, 18.0), mk_line("The Dynamic Duo", 125, 18.0)]
+
+        entries = [
+            {"chapter_num": 1, "is_numbered": True, "body_title": "Boot Camp", "raw_title": "1. Boot Camp", "printed_page": 1, "level": 1},
+            {"chapter_num": 2, "is_numbered": True, "body_title": "The Cola Wars", "raw_title": "2. The Cola Wars", "printed_page": 20, "level": 1},
+            {"chapter_num": 3, "is_numbered": True, "body_title": "The Dynamic Duo", "raw_title": "3. The Dynamic Duo", "printed_page": 40, "level": 1},
+        ]
+        _, resolved = match_printed_contents_to_pages(entries, pages, {1}, set())
+        self.assertEqual([r[2] for r in resolved], [11, 30, 60])
+
+        # validate_pdf_toc catches stale shifted TOC
+        bad_toc = [[1, "1. Boot Camp", 25], [1, "2. The Cola Wars", 44], [1, "3. The Dynamic Duo", 72]]
+        self.assertFalse(validate_pdf_toc(bad_toc, pages, {1}, set()))
+        self.assertTrue(validate_pdf_toc(resolved, pages, {1}, set()))
+
 
 if __name__ == "__main__":
     unittest.main()

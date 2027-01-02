@@ -147,6 +147,83 @@ def _is_pure_cjk_fragment(text: str) -> bool:
     return all(_is_cjk_char(ch) for ch in t)
 
 
+def _balance_title_quotes(title: str, is_numbered: bool = False) -> str:
+    """Balances unmatched straight/curly double quotes in Contents/chapter titles."""
+    t = title.strip()
+    if not t:
+        return t
+    # Separate optional numeric prefix like `5. `
+    prefix = ""
+    core = t
+    m = re.match(r"^(\d{1,3}\.\s+)(.+)$", t)
+    if m:
+        prefix = m.group(1)
+        core = m.group(2).strip()
+    open_cnt = core.count("\u201c")
+    close_cnt = core.count("\u201d")
+    straight_cnt = core.count('"')
+
+    if straight_cnt == 1 and open_cnt == 0 and close_cnt == 0:
+        if core.endswith('"') and not core.startswith('"'):
+            if is_numbered or bool(prefix):
+                core = "\u201c" + core[:-1].rstrip() + "\u201d"
+            else:
+                core = core[:-1].rstrip()
+        elif core.startswith('"') and not core.endswith('"'):
+            core = core[1:].lstrip()
+    elif open_cnt == 0 and close_cnt == 1 and straight_cnt == 0:
+        if core.endswith("\u201d"):
+            if is_numbered or bool(prefix):
+                core = "\u201c" + core
+            else:
+                core = core[:-1].rstrip()
+    elif open_cnt == 1 and close_cnt == 0 and straight_cnt == 0:
+        if core.startswith("\u201c"):
+            core = core[1:].lstrip()
+        else:
+            core = core.rstrip() + "\u201d"
+    return f"{prefix}{core}".strip()
+
+
+_DIALOGUE_VERB_RE = re.compile(
+    r"\b(?:asked|said|snapped|replied|explained|told|whispered|shouted|continued|added)\b",
+    re.IGNORECASE,
+)
+_INTERNAL_SENTENCE_SPLIT_RE = re.compile(r"[.!?][\"”’'\)]?\s+[A-Za-z\"“‘]")
+_ABBREV_END_RE = re.compile(
+    r"(?:\b(?:Mr|Mrs|Ms|Dr|St|Jr|Sr|vs|No|Ch|Pt|Vol|Inc|Co|Ltd)|\bU\.S|\bU\.K|\b[A-Z])\.$",
+    re.IGNORECASE,
+)
+
+
+def _has_internal_sentence_boundary(text: str) -> bool:
+    """Returns True if text contains a genuine mid-heading sentence boundary (`. ` / `? ` / `! `)."""
+    # Ignore leading numbered chapter prefix (`5. Title`)
+    body = re.sub(r"^\d{1,3}\.\s+", "", text)
+    for m in _INTERNAL_SENTENCE_SPLIT_RE.finditer(body):
+        prefix = body[: m.start() + 1]
+        if _ABBREV_END_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _is_table_dump_row(text: str) -> bool:
+    """Detects multi-column table rows flattened into one line (e.g. `Organization Hierarchy Network Output`)."""
+    words = [w.strip(".,;:!?\"'“”‘’()[]/") for w in text.split()]
+    words = [w for w in words if w and any(ch.isalpha() for ch in w)]
+    if len(words) < 10:
+        return False
+    title_case = sum(1 for w in words if w[0].isascii() and w[0].isupper() and len(w) >= 2)
+    short_cols = sum(1 for w in words if len(w) <= 12)
+    if title_case >= 6 and short_cols / max(1, len(words)) >= 0.75:
+        stop_words = {"the", "of", "and", "in", "to", "a", "for", "on", "with", "at", "by", "from", "as", "vs"}
+        stops = sum(1 for w in words if w.lower() in stop_words)
+        if stops <= 1:
+            return True
+    return False
+
+
 def is_valid_heading_candidate(
     text: str,
     *,
@@ -167,6 +244,9 @@ def is_valid_heading_candidate(
     # Reject standalone 4-digit years (e.g. `1987`)
     if re.fullmatch(r"(?:1[5-9]|20)\d{2}", t):
         return False
+    # Reject broken hyphenated prose endings (e.g. `I'll find some-`)
+    if t.endswith("-") or t.endswith("\u2013"):
+        return False
     # Reject trailing sentence punctuation
     if t.endswith(_SENTENCE_BAD_END_CHARS):
         return False
@@ -182,6 +262,24 @@ def is_valid_heading_candidate(
     if t[0].isascii() and t[0].islower():
         if not (len(t) >= 2 and t[1].isascii() and t[1].isupper()):
             return False
+    # Reject internal sentence breaks (e.g. `"What if..." I asked. "What are...`)
+    if _has_internal_sentence_boundary(t):
+        return False
+    # Reject quoted dialogue containing reporting verbs
+    if ('"' in t or "\u201c" in t or "\u201d" in t) and _DIALOGUE_VERB_RE.search(t):
+        return False
+    # Reject lowercase prose sentences (>= 9 Latin words with >= 55% lowercase after word 0)
+    latin_words = [w for w in t.split() if re.search(r"[A-Za-z]", w)]
+    if len(latin_words) >= 9:
+        lower_after = sum(
+            1 for w in latin_words[1:]
+            if re.sub(r"^[\"'“‘(\[]+", "", w)[:1].islower()
+        )
+        if lower_after / max(1, len(latin_words) - 1) >= 0.55:
+            return False
+    # Reject flattened multi-column table rows
+    if _is_table_dump_row(t):
+        return False
     # Reject isolated 1-3 char pure CJK ornament hallucinations inside Latin-dominant books
     if is_latin_dominant and _is_pure_cjk_fragment(t):
         return False
@@ -292,7 +390,7 @@ def _parse_chapter_num_token(tok: str) -> Tuple[Optional[int], bool]:
     return None, False
 
 
-def _fix_contents_ocr_title(title: str) -> str:
+def _fix_contents_ocr_title(title: str, is_numbered: bool = False) -> str:
     """Applies minimal safe cleanup for obvious OCR artifacts inside Contents titles."""
     t = clean_heading_artifacts(title)
     t = re.sub(r"\s*\.{3,}\s*$", "…", t)
@@ -392,7 +490,7 @@ def parse_printed_contents(pages_lines: Sequence[Sequence[Any]]) -> Tuple[List[D
                     else:
                         title_parts = [first_txt]
 
-            body_title = _fix_contents_ocr_title(" ".join(title_parts))
+            body_title = _fix_contents_ocr_title(" ".join(title_parts), is_numbered=(chap_num is not None or is_ocr_s))
             if not body_title or len(body_title) > 90:
                 continue
             if not re.search(r"[A-Za-z\u4e00-\u9fff]{2,}", body_title):
@@ -414,7 +512,8 @@ def parse_printed_contents(pages_lines: Sequence[Sequence[Any]]) -> Tuple[List[D
                 prev_body = prev_e["body_title"]
                 # If previous ended inside a broken word (no closing quote/punct), join tightly when short prefix
                 sep = "" if (len(body_title.split()[0]) <= 3 and prev_body[-1].isascii() and prev_body[-1].isalpha()) else " "
-                prev_e["body_title"] = f"{prev_body}{sep}{body_title}"
+                merged_body = f"{prev_body}{sep}{body_title}"
+                prev_e["body_title"] = merged_body
                 prev_e["raw_title"] = (
                     f"{prev_e['chapter_num']}. {prev_e['body_title']}"
                     if prev_e["chapter_num"] is not None
@@ -454,6 +553,16 @@ def parse_printed_contents(pages_lines: Sequence[Sequence[Any]]) -> Tuple[List[D
             e["raw_title"] = f"5. {e['body_title']}"
             e["is_numbered"] = True
             e["level"] = 1
+
+    # Balance unmatched quotes only AFTER wrapped continuation lines have been merged
+    for e in raw_entries:
+        is_num = bool(e.get("is_numbered") or e.get("chapter_num") is not None)
+        e["body_title"] = _balance_title_quotes(e["body_title"], is_numbered=is_num)
+        e["raw_title"] = (
+            f"{e['chapter_num']}. {e['body_title']}"
+            if e.get("chapter_num") is not None
+            else e["body_title"]
+        )
 
     # Drop contents detection if fewer than 3 plausible entries found
     if len(raw_entries) < 3:
@@ -500,6 +609,97 @@ def parse_printed_contents(pages_lines: Sequence[Sequence[Any]]) -> Tuple[List[D
     return raw_entries, contents_pages
 
 
+def _is_all_caps_running_header(text: str) -> bool:
+    t = text.strip()
+    if not t or len(t) > 70:
+        return False
+    letters = [ch for ch in t if ch.isascii() and ch.isalpha()]
+    if len(letters) < 3:
+        return False
+    upper = sum(1 for ch in letters if ch.isupper())
+    return (upper / float(len(letters))) >= 0.85
+
+
+def _strip_running_headers_for_toc(pages_lines: Sequence[Sequence[Any]]) -> List[List[Any]]:
+    """Strips top/bottom running headers & page numbers so TOC anchoring never hits headers like `BOOT CAMP`."""
+    total_pages = len(pages_lines)
+    if total_pages == 0:
+        return []
+    all_sizes = [
+        _line_attr(ln, "font_size", 0.0)
+        for pg in pages_lines
+        for ln in pg
+        if _line_attr(ln, "font_size", 0.0) > 0
+    ]
+    med_fs = float(statistics.median(all_sizes)) if all_sizes else 11.0
+    min_cluster_pages = 3 if total_pages > 5 else 2
+
+    # Build lightweight fuzzy clusters from top/bottom 11% band
+    cluster_pages: Dict[str, Set[int]] = {}
+    for p_idx, lines in enumerate(pages_lines):
+        if not lines:
+            continue
+        page_h = max(1.0, _line_attr(lines[0], "page_height", 660.0))
+        for ln in lines:
+            y0 = _line_attr(ln, "y0")
+            y1 = _line_attr(ln, "y1", y0 + max(8.0, _line_attr(ln, "font_size", med_fs)))
+            frac = (0.5 * (y0 + y1)) / page_h
+            if not (frac <= 0.11 or frac >= 0.89):
+                continue
+            txt = _line_text(ln).strip()
+            if not txt or len(txt) > 90:
+                continue
+            norm = _norm_key(txt)
+            if len(norm) < 3 or len(norm) > 60:
+                continue
+            matched: Optional[str] = None
+            for rep in cluster_pages:
+                if abs(len(rep) - len(norm)) > max(4, int(max(len(rep), len(norm)) * 0.45)):
+                    continue
+                if difflib.SequenceMatcher(None, rep, norm).ratio() >= 0.62:
+                    matched = rep
+                    break
+            if matched is not None:
+                cluster_pages[matched].add(p_idx)
+            else:
+                cluster_pages[norm] = {p_idx}
+    hf_clusters = [rep for rep, pgs in cluster_pages.items() if len(pgs) >= min_cluster_pages]
+
+    cleaned_pages: List[List[Any]] = []
+    for lines in pages_lines:
+        if not lines:
+            cleaned_pages.append([])
+            continue
+        page_h = max(1.0, _line_attr(lines[0], "page_height", 660.0))
+        kept: List[Any] = []
+        for ln in lines:
+            y0 = _line_attr(ln, "y0")
+            y1 = _line_attr(ln, "y1", y0 + max(8.0, _line_attr(ln, "font_size", med_fs)))
+            frac = (0.5 * (y0 + y1)) / page_h
+            txt = _line_text(ln).strip()
+            fs = _line_attr(ln, "font_size", 0.0)
+            if frac <= 0.11 or frac >= 0.89:
+                # Drop pure page numbers in edge bands
+                if re.fullmatch(r"(?:[-–—\s]*\d{1,5}[-–—\s]*|[ivxlcdmIVXLCDM]{1,6})", txt):
+                    continue
+                norm = _norm_key(txt)
+                matches_cluster = False
+                if hf_clusters and 3 <= len(norm) <= 60:
+                    for rep in hf_clusters:
+                        if abs(len(rep) - len(norm)) > max(4, int(max(len(rep), len(norm)) * 0.45)):
+                            continue
+                        if difflib.SequenceMatcher(None, rep, norm).ratio() >= 0.62:
+                            matches_cluster = True
+                            break
+                if matches_cluster and (fs <= 0 or fs <= med_fs * 1.25):
+                    continue
+                if frac <= 0.11 and _is_all_caps_running_header(txt) and (fs <= 0 or fs <= med_fs * 1.18):
+                    continue
+            kept.append(ln)
+        cleaned_pages.append(kept)
+    return cleaned_pages
+
+
 def _build_page_candidate_strings(lines: Sequence[Any]) -> List[Tuple[str, float, float]]:
     """Returns `(candidate_text, norm_y_frac, font_size)` from the top portion of a body page."""
     if not lines:
@@ -540,64 +740,229 @@ def _title_match_score(entry_body_norm: str, cand_text: str) -> float:
     )
 
 
+def _longest_nondecreasing_offset_anchors(anchors: List[Tuple[int, int, int, int]]) -> List[Tuple[int, int, int, int]]:
+    """Selects the longest subsequence of `(entry_idx, printed_page, pdf_page_0, offset)` with non-decreasing offset."""
+    if len(anchors) <= 1:
+        return anchors
+    sorted_a = sorted(anchors, key=lambda x: (x[0], x[1]))
+    n = len(sorted_a)
+    dp = [1] * n
+    prev = [-1] * n
+    for i in range(n):
+        for j in range(i):
+            if (
+                sorted_a[j][2] < sorted_a[i][2]
+                and sorted_a[j][3] <= sorted_a[i][3]
+                and (sorted_a[i][3] - sorted_a[j][3]) <= 80
+            ):
+                if dp[j] + 1 > dp[i]:
+                    dp[i] = dp[j] + 1
+                    prev[i] = j
+    best_i = max(range(n), key=lambda k: dp[k])
+    chain: List[Tuple[int, int, int, int]] = []
+    cur = best_i
+    while cur >= 0:
+        chain.append(sorted_a[cur])
+        cur = prev[cur]
+    chain.reverse()
+    return chain
+
+
+def _page_has_chapter_number_opener(lines: Sequence[Any], chap_num: Optional[int]) -> bool:
+    if chap_num is None or not lines:
+        return False
+    target = str(chap_num)
+    for ln in sorted(lines, key=lambda x: (_line_attr(x, "y0"), _line_attr(x, "x0")))[:5]:
+        t = clean_heading_artifacts(_line_text(ln)).rstrip(".")
+        if t == target:
+            return True
+    return False
+
+
+def validate_pdf_toc(
+    toc_entries: Sequence[Sequence[Any]],
+    pages_lines: Sequence[Sequence[Any]],
+    contents_pages: Set[int],
+    photo_plate_pages: Set[int],
+) -> bool:
+    """Validates an existing embedded PDF TOC against header-stripped pages (±1 page tolerance).
+
+    Returns `False` when >= 40% of sampled entries do not appear near their target pages.
+    """
+    if not toc_entries or not pages_lines:
+        return False
+    stripped = _strip_running_headers_for_toc(pages_lines)
+    total = len(stripped)
+    usable = []
+    for row in toc_entries:
+        if len(row) < 3:
+            continue
+        title = clean_heading_artifacts(str(row[1]))
+        ek = _norm_key(re.sub(r"^\d{1,3}\.\s+", "", title))
+        try:
+            pg1 = int(row[2])
+        except (TypeError, ValueError):
+            continue
+        if len(ek) >= 4 and 1 <= pg1 <= total:
+            usable.append((ek, pg1 - 1))
+    if len(usable) < 3:
+        return True
+    if len(usable) > 15:
+        step = (len(usable) - 1) / 14.0
+        sampled = [usable[int(round(i * step))] for i in range(15)]
+    else:
+        sampled = usable
+
+    misses = 0
+    consecutive_misses = 0
+    max_consecutive_misses = 0
+    for ek, p_idx in sampled:
+        matched = False
+        for cand_p in range(max(0, p_idx - 1), min(total, p_idx + 2)):
+            if cand_p in contents_pages or (cand_p + 1) in photo_plate_pages:
+                continue
+            for cand_txt, _frac, _fs in _build_page_candidate_strings(stripped[cand_p]):
+                if _title_match_score(ek, cand_txt) >= 0.65:
+                    matched = True
+                    break
+            if matched:
+                break
+        if not matched:
+            misses += 1
+            consecutive_misses += 1
+            if consecutive_misses > max_consecutive_misses:
+                max_consecutive_misses = consecutive_misses
+        else:
+            consecutive_misses = 0
+    if max_consecutive_misses >= 3:
+        return False
+    return (misses / float(len(sampled))) < 0.25
+
+
 def match_printed_contents_to_pages(
     entries: Sequence[Dict[str, Any]],
     pages_lines: Sequence[Sequence[Any]],
     contents_pages: Set[int],
     photo_plate_pages: Set[int],
 ) -> Tuple[Dict[int, List[Tuple[int, str, str]]], List[List[Any]]]:
-    """Anchors printed Contents entries to 0-based PDF pages using fuzzy match + median offset."""
+    """Anchors printed Contents entries to 0-based PDF pages using header-stripped pages & piecewise offsets."""
     toc_by_page: Dict[int, List[Tuple[int, str, str]]] = {}
     resolved_list: List[List[Any]] = []
     if not entries:
         return toc_by_page, resolved_list
 
-    total_pages = len(pages_lines)
+    cleaned_pages = _strip_running_headers_for_toc(pages_lines)
+    all_sizes = [
+        _line_attr(ln, "font_size", 0.0)
+        for pg in cleaned_pages
+        for ln in pg
+        if _line_attr(ln, "font_size", 0.0) > 0
+    ]
+    med_fs = float(statistics.median(all_sizes)) if all_sizes else 11.0
+
+    total_pages = len(cleaned_pages)
     valid_pages = [p for p in range(total_pages) if p not in contents_pages and (p + 1) not in photo_plate_pages]
     page_cands: Dict[int, List[Tuple[str, float, float]]] = {
-        p: _build_page_candidate_strings(pages_lines[p]) for p in valid_pages
+        p: _build_page_candidate_strings(cleaned_pages[p]) for p in valid_pages
     }
     first_valid_after_toc = (max(contents_pages) + 1) if contents_pages else 0
 
-    # Pass 1: find high-confidence matches to infer global `pdf_page_1based - printed_page` offset
-    offsets: List[int] = []
-    for e in entries:
+    # Pass 1: find verified chapter opener anchors with running headers stripped
+    raw_anchors: List[Tuple[int, int, int, int]] = []  # (entry_idx, printed_page, pdf_page_0, offset)
+    for e_idx, e in enumerate(entries):
         pp = e.get("printed_page")
         if pp is None:
             continue
         ek = _norm_key(e["body_title"])
         if len(ek) < 5:
             continue
+        chap_num = e.get("chapter_num")
         best_p: Optional[int] = None
         best_score = 0.0
         for p in valid_pages:
             if p < first_valid_after_toc:
                 continue
+            has_num_opener = _page_has_chapter_number_opener(cleaned_pages[p], chap_num)
             for cand_txt, frac, fs in page_cands[p]:
-                if frac > 0.55 and fs < 13.0:
+                if frac > 0.55 and fs < med_fs * 1.25:
                     continue
                 sc = _title_match_score(ek, cand_txt)
-                if fs >= 15.0:
-                    sc += 0.04
+                if sc < 0.78:
+                    continue
+                if fs >= med_fs * 1.25:
+                    sc += 0.06
+                if has_num_opener:
+                    sc += 0.08
+                if frac <= 0.25:
+                    sc += 0.02
                 if sc > best_score:
                     best_score = sc
                     best_p = p
         if best_p is not None and best_score >= 0.80:
-            offsets.append((best_p + 1) - int(pp))
+            raw_anchors.append((e_idx, int(pp), best_p, (best_p + 1) - int(pp)))
 
-    page_offset: Optional[int] = int(round(statistics.median(offsets))) if offsets else None
+    verified_anchors = _longest_nondecreasing_offset_anchors(raw_anchors)
+    anchor_by_entry = {a[0]: a for a in verified_anchors}
+    global_fallback_offset: Optional[int] = (
+        int(round(statistics.median([a[3] for a in verified_anchors]))) if verified_anchors else None
+    )
 
-    # Pass 2: anchor every entry monotonically within window
+    def _local_expected_page(e_idx: int, pp: int) -> Optional[int]:
+        if not verified_anchors:
+            return None
+        prev_a = None
+        next_a = None
+        for a in verified_anchors:
+            if a[1] <= pp:
+                prev_a = a
+            if a[1] >= pp and next_a is None:
+                next_a = a
+        if prev_a is not None and next_a is not None:
+            if prev_a[3] == next_a[3]:
+                return pp + prev_a[3] - 1
+            # Spanning a mid-book insert (e.g. offset jumps +12 -> +26): test both bracketing offsets!
+            cand_prev = max(first_valid_after_toc, min(total_pages - 1, pp + prev_a[3] - 1))
+            cand_next = max(first_valid_after_toc, min(total_pages - 1, pp + next_a[3] - 1))
+            ek_local = _norm_key(entries[e_idx]["body_title"])
+            best_local = cand_prev if abs(pp - prev_a[1]) <= abs(next_a[1] - pp) else cand_next
+            best_sc = -1.0
+            for base_idx in (cand_prev, cand_next):
+                for p in range(max(first_valid_after_toc, base_idx - 2), min(total_pages, base_idx + 3)):
+                    if p in contents_pages or (p + 1) in photo_plate_pages:
+                        continue
+                    for cand_txt, frac, fs in page_cands.get(p, []):
+                        sc = _title_match_score(ek_local, cand_txt)
+                        if fs >= med_fs * 1.25:
+                            sc += 0.05
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_local = p
+            if best_sc >= 0.65:
+                return best_local
+            return cand_prev if abs(pp - prev_a[1]) <= abs(next_a[1] - pp) else cand_next
+        if prev_a is not None:
+            return pp + prev_a[3] - 1
+        if next_a is not None:
+            return pp + next_a[3] - 1
+        return pp + (global_fallback_offset or 0) - 1
+
+    # Pass 2: anchor every entry monotonically using local piecewise offset
     last_assigned_p = first_valid_after_toc - 1
-    for e in entries:
+    for e_idx, e in enumerate(entries):
         ek = _norm_key(e["body_title"])
         pp = e.get("printed_page")
         level = int(e.get("level", 1))
-        raw_title = clean_heading_artifacts(str(e.get("raw_title") or e["body_title"]))
+        raw_title = _balance_title_quotes(
+            clean_heading_artifacts(str(e.get("raw_title") or e["body_title"])),
+            is_numbered=bool(e.get("is_numbered") or e.get("chapter_num") is not None),
+        )
         assigned_p: Optional[int] = None
 
-        if pp is not None and page_offset is not None:
-            expected_idx = max(first_valid_after_toc, min(total_pages - 1, int(pp) + page_offset - 1))
+        if e_idx in anchor_by_entry and anchor_by_entry[e_idx][2] > last_assigned_p:
+            assigned_p = anchor_by_entry[e_idx][2]
+        elif pp is not None and verified_anchors:
+            raw_expected = _local_expected_page(e_idx, int(pp))
+            expected_idx = max(first_valid_after_toc, min(total_pages - 1, raw_expected if raw_expected is not None else first_valid_after_toc))
             lo = max(last_assigned_p + 1 if expected_idx > last_assigned_p else last_assigned_p, expected_idx - 6)
             hi = min(total_pages - 1, expected_idx + 6)
             best_p: Optional[int] = None
@@ -607,9 +972,8 @@ def match_printed_contents_to_pages(
                     continue
                 for cand_txt, frac, fs in page_cands.get(p, []):
                     sc = _title_match_score(ek, cand_txt)
-                    if fs >= 15.0:
+                    if fs >= med_fs * 1.25:
                         sc += 0.05
-                    # Prefer proximity to expected page
                     sc -= abs(p - expected_idx) * 0.015
                     if sc > best_sc:
                         best_sc = sc
@@ -619,7 +983,6 @@ def match_printed_contents_to_pages(
             elif lo <= expected_idx <= hi and expected_idx not in contents_pages and (expected_idx + 1) not in photo_plate_pages:
                 assigned_p = expected_idx
         else:
-            # No printed page number (e.g. Prologue / A Note to the Reader) or no offset yet
             search_lo = max(first_valid_after_toc, last_assigned_p + 1)
             search_hi = min(total_pages - 1, search_lo + 40)
             best_p = None
@@ -628,10 +991,10 @@ def match_printed_contents_to_pages(
                 if p in contents_pages or (p + 1) in photo_plate_pages:
                     continue
                 for cand_txt, frac, fs in page_cands.get(p, []):
-                    if frac > 0.60 and fs < 13.0:
+                    if frac > 0.60 and fs < med_fs * 1.25:
                         continue
                     sc = _title_match_score(ek, cand_txt)
-                    if fs >= 15.0:
+                    if fs >= med_fs * 1.25:
                         sc += 0.05
                     if sc > best_sc:
                         best_sc = sc

@@ -77,6 +77,7 @@ public final class AppSettings {
         static let scrollCaptureHotKey = "localocr.scrollCaptureHotKey"
         static let meetingRecordingHotKey = "localocr.meetingRecordingHotKey"
         static let clipboardReflowHotKey = "localocr.clipboardReflowHotKey"
+        static let autoReflowPDFCopy = "localocr.autoReflowPDFCopy"
         static let showRecordingDot = "localocr.showRecordingDot"
         static let colorCopyFormat = "localocr.colorCopyFormat"
         static let scrollCaptureIncludeShadow = "localocr.scrollCaptureIncludeShadow"
@@ -682,6 +683,16 @@ public final class AppSettings {
                 defaults.set(data, forKey: Keys.clipboardReflowHotKey)
             }
             notifySettingChanged("clipboardReflowHotKey")
+        }
+    }
+
+    @ObservationIgnored public var onAutoReflowSettingChanged: ((Bool) -> Void)?
+
+    public var autoReflowPDFCopy: Bool {
+        didSet {
+            defaults.set(autoReflowPDFCopy, forKey: Keys.autoReflowPDFCopy)
+            notifySettingChanged("autoReflowPDFCopy")
+            onAutoReflowSettingChanged?(autoReflowPDFCopy)
         }
     }
 
@@ -1511,6 +1522,7 @@ public final class AppSettings {
             .flatMap { try? JSONDecoder().decode(HotKeyBinding.self, from: $0) } ?? .defaultMeetingRecording
         self.clipboardReflowHotKey = defaults.data(forKey: Keys.clipboardReflowHotKey)
             .flatMap { try? JSONDecoder().decode(HotKeyBinding.self, from: $0) } ?? .defaultClipboardReflow
+        self.autoReflowPDFCopy = defaults.object(forKey: Keys.autoReflowPDFCopy) as? Bool ?? true
         self.showRecordingDot = defaults.object(forKey: Keys.showRecordingDot) as? Bool ?? true
 
         if let rawColorFmt = defaults.string(forKey: Keys.colorCopyFormat),

@@ -650,6 +650,44 @@ public enum PipelineBlueprintFactory {
             }()
         )
 
+        let coreMLReady = LineBreakCoreMLClassifier.shared.isLoaded
+        let activeTranslationEngine = settings.translationEngine.localizedShortLabel(activeLang)
+        let resolvedExtractEngine: String = {
+            switch options.parseFramework {
+            case .auto:
+                return isLite ? L10n.t("PDFKit 坐标引擎", "PDFKit Layout", activeLang) : L10n.t("PyMuPDF 坐标引擎", "PyMuPDF Layout", activeLang)
+            case .nativeFast:
+                return L10n.t("PDFKit 坐标引擎", "PDFKit Layout", activeLang)
+            case .picktypeVLM:
+                return L10n.t("视觉版面 VLM", "Vision Layout VLM", activeLang)
+            case .markitdown:
+                return "MarkItDown"
+            case .docling:
+                return "Docling"
+            }
+        }()
+        let resolvedExportEngine: String = {
+            switch options.outputFormat {
+            case .epub:
+                return "Pandoc · EPUB 3"
+            case .pdf:
+                if typstReady && options.pdfEngine == .typst {
+                    return "Typst · PDF"
+                }
+                return options.pdfGenerateBookmarks ? L10n.t("WebKit · 书签 PDF", "WebKit · Bookmarks", activeLang) : "WebKit · PDF"
+            case .docx:
+                return "Pandoc · Word"
+            case .md:
+                return "Markdown"
+            case .html:
+                return "HTML"
+            case .txt:
+                return "Plain Text"
+            case .rtf:
+                return "RTF"
+            }
+        }()
+
         let translateNode = PipelineNodeSpec(
             id: .docTranslate,
             titleZh: "转换并翻译", titleEn: "Translate",
@@ -660,11 +698,12 @@ public enum PipelineBlueprintFactory {
             systemImage: "character.bubble",
             category: .model,
             isOptional: true,
-            engineLabel: options.translateMode.localizedLabel(activeLang),
+            engineLabel: activeTranslationEngine,
             isReady: true,
             isEnabled: translateOn,
             currentSettings: [
-                PipelineSettingSummary(labelZh: "翻译模式", labelEn: "Mode", value: options.translateMode.localizedLabel(activeLang)),
+                PipelineSettingSummary(labelZh: "翻译引擎", labelEn: "Engine", value: activeTranslationEngine),
+                PipelineSettingSummary(labelZh: "输出模式", labelEn: "Mode", value: options.translateMode.localizedLabel(activeLang)),
                 PipelineSettingSummary(labelZh: "目标语言", labelEn: "Target", value: (options.useCustomTargetLanguage ? options.targetLanguage : settings.translationTargetLang).displayName),
             ]
         )
@@ -690,22 +729,11 @@ public enum PipelineBlueprintFactory {
             systemImage: "doc.richtext",
             category: .output,
             isOptional: false,
-            engineLabel: {
-                if typstReady && options.outputFormat == .pdf && options.pdfEngine == .typst {
-                    return "Typst"
-                }
-                if options.outputFormat == .pdf && options.pdfGenerateBookmarks {
-                    return L10n.t("PDF · 书签", "PDF · Bookmarks", activeLang)
-                }
-                if options.outputFormat == .epub {
-                    return "EPUB 3"
-                }
-                return options.outputFormat.shortBadge
-            }(),
+            engineLabel: resolvedExportEngine,
             isReady: true,
             isEnabled: true,
             currentSettings: [
-                PipelineSettingSummary(labelZh: "输出格式", labelEn: "Format", value: options.outputFormat.shortBadge),
+                PipelineSettingSummary(labelZh: "导出引擎", labelEn: "Engine", value: resolvedExportEngine),
                 PipelineSettingSummary(labelZh: "视觉风格", labelEn: "Style", value: options.stylePreset.localizedLabel(activeLang)),
                 PipelineSettingSummary(labelZh: "生成目录", labelEn: "TOC", value: options.includeTOC ? L10n.t("层级 \(options.tocDepth)", "Depth \(options.tocDepth)", activeLang) : L10n.t("关闭", "Off", activeLang)),
             ]
@@ -723,7 +751,7 @@ public enum PipelineBlueprintFactory {
                     systemImage: "stethoscope",
                     category: .tool,
                     isOptional: false,
-                    engineLabel: isLite ? "PDFKit" : "PyMuPDF",
+                    engineLabel: isLite ? L10n.t("PDFKit 文本体检", "PDFKit Inspect", activeLang) : L10n.t("PyMuPDF 文本体检", "PyMuPDF Inspect", activeLang),
                     isReady: true,
                     isEnabled: true,
                     currentSettings: [
@@ -741,50 +769,51 @@ public enum PipelineBlueprintFactory {
                     systemImage: "photo.on.rectangle.angled",
                     category: .tool,
                     isOptional: false,
-                    engineLabel: options.parseFramework.localizedLabel(activeLang),
+                    engineLabel: resolvedExtractEngine,
                     isReady: true,
                     isEnabled: true,
                     currentSettings: [
-                        PipelineSettingSummary(labelZh: "解析框架", labelEn: "Framework", value: options.parseFramework.localizedLabel(activeLang)),
+                        PipelineSettingSummary(labelZh: "解析引擎", labelEn: "Engine", value: resolvedExtractEngine),
                         PipelineSettingSummary(labelZh: "提取插图", labelEn: "Extract media", value: options.extractMedia ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
                     ]
                 ),
                 PipelineNodeSpec(
                     id: .docClean,
-                    titleZh: "去页眉与纠错", titleEn: "Clean & Repair",
-                    summaryZh: "模糊聚类去页眉并修复 OCR 错词", summaryEn: "Strip headers & repair OCR typos",
-                    detailZh: "自动识别跨页重复页眉页脚与页码，并用离线词典修复断词与数字混淆。",
-                    detailEn: "Removes clustered running headers/footers and fixes split words and OCR digit confusions.",
-                    bypassEffectZh: "保留原始抽取文本与页眉页脚。", bypassEffectEn: "Keeps raw extracted text and headers.",
+                    titleZh: "断行重组与清洗", titleEn: "Reflow & Clean",
+                    summaryZh: "CoreML 合段、接连字符与去页眉", summaryEn: "CoreML reflow, hyphens & headers",
+                    detailZh: "运行自研 LineBreakReflowClassifier (24 KB) 判定断行边界，并执行词典接连字符、去页眉和离线纠错。",
+                    detailEn: "Runs LineBreakReflowClassifier (24 KB) on ambiguous breaks plus dictionary hyphen and header repair.",
+                    bypassEffectZh: "保留原始抽取断行与页眉页脚。", bypassEffectEn: "Keeps raw extracted wraps and headers.",
                     systemImage: "wand.and.stars",
-                    category: .tool,
+                    category: coreMLReady ? .model : .tool,
                     isOptional: true,
-                    engineLabel: L10n.t("离线词典规则", "Offline Rules", activeLang),
+                    engineLabel: coreMLReady ? L10n.t("自研 CoreML · 词典", "CoreML · Dict", activeLang) : L10n.t("离线词典规则", "Offline Rules", activeLang),
                     isReady: true,
                     isEnabled: options.cleanConvertedMarkdown,
                     currentSettings: [
+                        PipelineSettingSummary(labelZh: "自研模型", labelEn: "CoreML", value: coreMLReady ? "LineBreak CoreML (24 KB)" : L10n.t("未加载（规则兜底）", "Unavailable (rules)", activeLang), isWarning: !coreMLReady),
                         PipelineSettingSummary(labelZh: "跳过页眉页脚", labelEn: "Skip headers", value: options.skipHeadersFooters ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
                         PipelineSettingSummary(labelZh: "离线纠错", labelEn: "L1 repair", value: options.cleanConvertedMarkdown ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
                     ]
                 ),
                 PipelineNodeSpec(
                     id: .docStructure,
-                    titleZh: "分章与图注", titleEn: "Structure",
-                    summaryZh: "绑定图注并识别电子书章节层级", summaryEn: "Bind captions & detect chapters",
-                    detailZh: "把图注与对应插图绑定为语义图片说明，并按书签或标题规则切分 EPUB 章节。",
-                    detailEn: "Pairs figure captions semantically and splits chapters for eBook output.",
+                    titleZh: "目录锚定与分章", titleEn: "TOC & Chapters",
+                    summaryZh: "锚定印刷目录、书签与图注说明", summaryEn: "Anchor printed TOC, bookmarks & captions",
+                    detailZh: "优先校验并锚定印刷目录或 PDF 书签（屏蔽页眉误判与图版标题），并绑定插图说明。",
+                    detailEn: "Validates and anchors printed Contents or PDF bookmarks while binding figure captions.",
                     bypassEffectZh: "按原始段落顺序输出，不拆分章节。", bypassEffectEn: "Keeps flat paragraph order without chapter splits.",
                     systemImage: "list.bullet.indent",
                     category: .tool,
                     isOptional: options.outputFormat == .epub,
                     engineLabel: options.outputFormat == .epub
-                        ? options.epubChapterRule.localizedLabel(activeLang)
+                        ? L10n.t("印刷目录 · PDF 书签", "Contents · Bookmarks", activeLang)
                         : L10n.t("图注绑定", "Captions", activeLang),
                     isReady: true,
                     isEnabled: options.outputFormat == .epub ? options.epubAutoDetectChapters : true,
                     currentSettings: [
-                        PipelineSettingSummary(labelZh: "章节切分", labelEn: "Chapters", value: options.epubAutoDetectChapters ? options.epubChapterRule.localizedLabel(activeLang) : L10n.t("关闭", "Off", activeLang)),
-                        PipelineSettingSummary(labelZh: "图注绑定", labelEn: "Captions", value: L10n.t("自动", "Auto", activeLang)),
+                        PipelineSettingSummary(labelZh: "目录来源", labelEn: "TOC source", value: options.epubAutoDetectChapters ? L10n.t("印刷目录 · 书签", "Contents · Bookmarks", activeLang) : L10n.t("关闭", "Off", activeLang)),
+                        PipelineSettingSummary(labelZh: "图注绑定", labelEn: "Captions", value: L10n.t("空间邻近绑定", "Spatial bind", activeLang)),
                     ]
                 ),
                 polishNode,
@@ -827,23 +856,24 @@ public enum PipelineBlueprintFactory {
                     isReady: true,
                     isEnabled: true,
                     currentSettings: [
-                        PipelineSettingSummary(labelZh: "编码检测", labelEn: "Encoding", value: L10n.t("自动侦测", "Auto", activeLang)),
+                        PipelineSettingSummary(labelZh: "编码检测", labelEn: "Encoding", value: L10n.t("多编码探测", "Multi-encoding", activeLang)),
                     ]
                 ),
                 PipelineNodeSpec(
                     id: .docClean,
-                    titleZh: "空行与断行清洗", titleEn: "Clean & Rebuild",
-                    summaryZh: "合并隔行空行、去页眉与断行重建", summaryEn: "Collapse blanks & rebuild paragraphs",
-                    detailZh: "识别并压缩旧版 OCR 隔行空行，清除全大写页眉并重连被截断的自然段。",
-                    detailEn: "Collapses double-spaced OCR blank lines, strips running headers, and rejoins paragraphs.",
+                    titleZh: "断行重组与清洗", titleEn: "Reflow & Clean",
+                    summaryZh: "CoreML 合段、压空行与去页眉", summaryEn: "CoreML reflow, blanks & headers",
+                    detailZh: "运行自研 LineBreakReflowClassifier (24 KB) 合并硬断行，压缩旧版隔行空行并去除重复页眉。",
+                    detailEn: "Runs LineBreakReflowClassifier (24 KB) to merge hard wraps, collapse blanks, and drop headers.",
                     bypassEffectZh: "按原文空行与换行原样分段。", bypassEffectEn: "Preserves original blank lines and breaks.",
                     systemImage: "wand.and.stars",
-                    category: .tool,
+                    category: coreMLReady ? .model : .tool,
                     isOptional: true,
-                    engineLabel: L10n.t("分段重建", "Rebuild", activeLang),
+                    engineLabel: coreMLReady ? L10n.t("自研 CoreML · 词典", "CoreML · Dict", activeLang) : L10n.t("分段重建规则", "Rebuild Rules", activeLang),
                     isReady: true,
                     isEnabled: options.cleanConvertedMarkdown,
                     currentSettings: [
+                        PipelineSettingSummary(labelZh: "自研模型", labelEn: "CoreML", value: coreMLReady ? "LineBreak CoreML (24 KB)" : L10n.t("未加载（规则兜底）", "Unavailable (rules)", activeLang), isWarning: !coreMLReady),
                         PipelineSettingSummary(labelZh: "分段方式", labelEn: "Paragraphs", value: options.epubParagraphMode.localizedLabel(activeLang)),
                         PipelineSettingSummary(labelZh: "隔行清洗", labelEn: "Clean blanks", value: options.cleanConvertedMarkdown ? L10n.t("开启", "On", activeLang) : L10n.t("关闭", "Off", activeLang)),
                     ]
@@ -858,7 +888,7 @@ public enum PipelineBlueprintFactory {
                     systemImage: "books.vertical",
                     category: .tool,
                     isOptional: options.outputFormat == .epub,
-                    engineLabel: options.epubChapterRule.localizedLabel(activeLang),
+                    engineLabel: L10n.t("多级章节规则", "Chapter Rules", activeLang),
                     isReady: true,
                     isEnabled: options.outputFormat == .epub ? options.epubAutoDetectChapters : true,
                     currentSettings: [

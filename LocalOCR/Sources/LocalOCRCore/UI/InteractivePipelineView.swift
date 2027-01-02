@@ -701,6 +701,9 @@ private struct PipelineNodeHoverCard: View {
                     value: node.engineLabel,
                     color: node.isReady ? .primary : .orange
                 )
+                if case .done(_, let summary) = status, let summary, !summary.isEmpty {
+                    ReadoutRow(t("本次结果", "Last run"), value: summary, color: .green)
+                }
                 ForEach(Array(node.currentSettings.enumerated()), id: \.offset) { _, row in
                     ReadoutRow(
                         row.localizedLabel(lang),
@@ -837,11 +840,19 @@ private struct PipelineModuleCard: View {
             }
 
             if expanded {
-                Text(node.engineLabel)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                if case .done(_, let summary) = status, let summary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    Text(node.engineLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
 
             HStack(spacing: DS.Space.xs) {

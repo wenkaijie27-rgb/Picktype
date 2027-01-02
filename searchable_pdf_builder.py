@@ -407,24 +407,31 @@ def _compute_uniform_line_font_sizes(rects: Sequence[fitz.Rect], texts: Sequence
     """Computes quantized uniform vertical font sizes so body text never jitters into false bold headings."""
     if not rects:
         return []
-    body_heights = [
-        float(r.height)
+    body_pairs = [
+        (float(r.height), float(r.width))
         for r, t in zip(rects, texts)
         if len(t.strip()) >= 12 and float(r.height) >= 4.0
     ]
-    if len(body_heights) < 3:
-        body_heights = [float(r.height) for r in rects if float(r.height) >= 4.0]
-    if not body_heights:
+    if len(body_pairs) < 3:
+        body_pairs = [(float(r.height), float(r.width)) for r in rects if float(r.height) >= 4.0]
+    if not body_pairs:
         return [10.0] * len(rects)
 
-    body_heights.sort()
+    body_heights = sorted(p[0] for p in body_pairs)
+    body_widths = sorted(p[1] for p in body_pairs)
     body_h = body_heights[len(body_heights) // 2]
+    body_w = body_widths[len(body_widths) // 2]
     body_sy = round(max(6.5, min(16.0, body_h * 0.82)) * 2.0) / 2.0
 
     sizes: List[float] = []
-    for r in rects:
+    for r, t in zip(rects, texts):
         h = float(r.height)
-        if h >= body_h * 1.25:
+        w = float(r.width)
+        t_len = len(t.strip())
+        is_heading_geom = h >= body_h * 1.55 or (
+            h >= body_h * 1.32 and t_len < 55 and w < body_w * 0.88
+        )
+        if is_heading_geom:
             sy = round(max(body_sy * 1.18, min(42.0, h * 0.82)) * 2.0) / 2.0
         elif h <= body_h * 0.72:
             sy = round(max(5.0, min(body_sy * 0.85, h * 0.82)) * 2.0) / 2.0
